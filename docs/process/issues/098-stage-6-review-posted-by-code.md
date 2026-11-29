@@ -1,7 +1,7 @@
 ---
 id: "098"
 title: "Stage 6 writes its review to a file; code posts it on the PR"
-status: open
+status: done
 priority: high
 area: pipeline
 ---
