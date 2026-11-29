@@ -1,5 +1,5 @@
 ---
-id: "098"
+id: "099"
 title: "Watch a week of scheduled runs for agent_prompt_stalled after an opencode 2 start"
 status: open
 priority: low

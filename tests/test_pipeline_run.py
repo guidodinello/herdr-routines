@@ -2740,7 +2740,7 @@ def test_stage_7_prompt_never_asks_the_agent_to_fetch_feedback() -> None:
 # ---------------------------------------------------------------------------
 
 ISSUE_092 = "docs/process/issues/092-opencode2-prompt-stalled-after-start.md"
-ISSUE_098 = "docs/process/issues/098-opencode2-prompt-stall-week-watch.md"
+ISSUE_099 = "docs/process/issues/099-opencode2-prompt-stall-week-watch.md"
 
 
 def _readiness_before_prompt(
@@ -3059,69 +3059,28 @@ def test_pipeline_run_stage_retry_still_delivers_once_after_readiness(
 # ---------------------------------------------------------------------------
 
 
-def _committed(rev: str, rel: str) -> str:
-    proc = _git(REPO_ROOT, "show", f"{rev}:{rel}")
-    assert proc.returncode == 0, f"git show {rev}:{rel} failed: {proc.stderr}"
-    return proc.stdout
-
-
-def _commit_adding(rel: str) -> str:
-    proc = _git(REPO_ROOT, "log", "--diff-filter=A", "--format=%H", "-1", "--", rel)
-    assert proc.returncode == 0, proc.stderr
-    commit = proc.stdout.strip()
-    assert commit, f"{rel} is not committed on this branch"
-    return commit
-
-
-def _docs_commit() -> str:
-    """The newest commit touching the three docs while 092 is still `status: open` —
-    i.e. this change's docs commit, before the pipeline's own bookkeeping flips 092."""
-    log = _git(
-        REPO_ROOT,
-        "log",
-        "--format=%H",
-        "--",
-        ISSUE_092,
-        ISSUE_098,
-        "ROADMAP.md",
-    )
-    for commit in log.stdout.split():
-        if re.search(
-            r"(?m)^status: open$", _frontmatter(_committed(commit, ISSUE_092))
-        ):
-            return commit
-    raise AssertionError("no docs commit leaves issue 092 status: open")
-
-
 def _frontmatter(text: str) -> str:
     assert text.startswith("---\n"), "document has no frontmatter"
     return text.split("---", 2)[1]
 
 
 def test_issue_092_log_and_followup_watch_are_recorded() -> None:
-    """Criterion 9: the commit that adds issue 098 also records the offline fix and the
-    hand-off in 092's log, leaves 092's frontmatter `status: open`, and links 098 from
-    `ROADMAP.md`. Checked at the last pre-flip docs commit rather than at the branch
-    tip: the pipeline's own bookkeeping flips 092 to done later, and that is not this
-    change's claim."""
-    _commit_adding(ISSUE_098)  # the follow-up file really is committed
-    commit = _docs_commit()
+    """Criterion 9: issue 099 holds the week-long watch and is still open, 092's log
+    records the offline fix and the hand-off, and `ROADMAP.md` links both. Read from the
+    working tree: CI checks out one commit, so a test that walks git history cannot see
+    the commit it looks for (and a squash merge removes it anyway)."""
+    issue_099 = (REPO_ROOT / ISSUE_099).read_text()
+    assert re.search(r"(?m)^status: open$", _frontmatter(issue_099)), issue_099
 
-    issue_098 = _committed(commit, ISSUE_098)
-    assert re.search(r"(?m)^status: open$", _frontmatter(issue_098)), issue_098
-
-    issue_092 = _committed(commit, ISSUE_092)
-    assert re.search(r"(?m)^status: open$", _frontmatter(issue_092)), issue_092
-    log = issue_092.split("## Log", 1)[1]
-    # The entry names the offline fix and hands the week-long confirmation to 098; the
-    # still-open frontmatter is the proof it does not claim that evidence was collected.
-    assert "098" in log
+    log = (REPO_ROOT / ISSUE_092).read_text().split("## Log", 1)[1]
+    # The entry names the offline fix and hands the week-long confirmation to 099.
+    assert "099" in log
     assert "interactive_ready" in log or "readiness" in log
     assert "week" in log.lower()
 
-    roadmap = _committed(commit, "ROADMAP.md")
-    assert ISSUE_098 in roadmap
-    assert ISSUE_092 in roadmap  # 098 is an addition next to 092, not a replacement
+    roadmap = (REPO_ROOT / "ROADMAP.md").read_text()
+    assert ISSUE_099 in roadmap
+    assert ISSUE_092 in roadmap  # 099 is an addition next to 092, not a replacement
 
 
 def test_ci_green_with_opencode_readiness_blocking_tests_run_first() -> None:

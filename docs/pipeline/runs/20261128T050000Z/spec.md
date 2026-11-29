@@ -37,7 +37,7 @@ a stall it absorbs, so absence of terminal failure is weaker evidence than absen
    `status: done` at bookkeeping (`pipeline_run.py:1244-1351`, `_flip_issue`), before the PR
    opens. Leaving 092's acceptance as "close after a week" would make this run close it a week
    early. v2 therefore closes only the offline-provable race and parks the time-gated watch in
-   a new follow-up issue, `098-opencode2-prompt-stall-week-watch.md`, linked from `ROADMAP.md`
+   a new follow-up issue, `099-opencode2-prompt-stall-week-watch.md`, linked from `ROADMAP.md`
    next to 092. 092 stays `status: open` in this file's edits; the pipeline owns the flip.
 
 3. **The retry whitelist is a safety boundary, not a knob.** `is_retryable_prompt_error`
@@ -68,7 +68,7 @@ a stall. A ready result changes nothing else: the existing whitelisted retry rem
 defence in depth, and a provably-early `agent_prompt_stalled` still resends at most twice
 without ever double-delivering.
 
-### 2. Record evidence over a week of scheduled runs (v1's plan, now issue 098)
+### 2. Record evidence over a week of scheduled runs (v1's plan, now issue 099)
 
 - Inspect production evidence on the Pi (not in this worktree): `history.jsonl` and
   `herdr-routines.log*` for `agent_prompt_stalled`, focusing on runs whose first prompt follows
@@ -77,9 +77,9 @@ without ever double-delivering.
   `agent_prompt_stalled` occurred on an opencode start.
 - After a week of scheduled runs with no such occurrence, flip the follow-up issue to
   `status: done` and note the closing evidence. Keep the ROADMAP entry pointing at 092 (now
-  code-fixed) and add one for 098; do not silently drop either issue.
+  code-fixed) and add one for 099; do not silently drop either issue.
 - Append one entry to 092's log stating that the offline race was fixed here and that the
-  time-gated confirmation moved to 098. Do **not** claim a week of evidence was inspected and
+  time-gated confirmation moved to 099. Do **not** claim a week of evidence was inspected and
   do **not** edit 092's frontmatter in this run.
 
 ### 3. If the stall still occurs, record and fix narrowly (unchanged from v1)
@@ -115,9 +115,9 @@ Expected for this run:
 - `tests/test_runner.py` — pin the unchanged retry whitelist across both call sites.
 - `docs/process/issues/092-opencode2-prompt-stalled-after-start.md` — append the offline-fix /
   follow-up log entry; leave `status: open` for the pipeline to flip.
-- `docs/process/issues/098-opencode2-prompt-stall-week-watch.md` — new issue holding the
+- `docs/process/issues/099-opencode2-prompt-stall-week-watch.md` — new issue holding the
   week-long production watch, with the same `status: open` frontmatter shape as 092.
-- `ROADMAP.md` — one new bullet linking 098 next to the existing 092 bullet.
+- `ROADMAP.md` — one new bullet linking 099 next to the existing 092 bullet.
 - `docs/pipeline/runs/20261128T050000Z/spec.md` — this spec (v2).
 
 Not touched: `src/herdr_routines/wait_loop.py`, `src/herdr_routines/herdr.py`,
@@ -128,7 +128,7 @@ Not touched: `src/herdr_routines/wait_loop.py`, `src/herdr_routines/herdr.py`,
 - **Prompt retry can hide real stalls.** A clean terminal history may mask retries that absorbed
   `agent_prompt_stalled`; evidence should look for the error in logs, not only failed outcomes.
   The readiness gate removes the common cause but does not make the log check unnecessary —
-  hence issue 098.
+  hence issue 099.
 - **Production evidence lives outside the worktree.** `history.jsonl` and system logs are on the
   Pi; this run can plan and document, but cannot honestly claim week-long production evidence it
   did not inspect. The 092-to-done flip is justified by the code fix only.
@@ -138,7 +138,7 @@ Not touched: `src/herdr_routines/wait_loop.py`, `src/herdr_routines/herdr.py`,
 - **Readiness waits can hide a different failure.** Waiting longer for `interactive_ready` may
   convert a fast failure into a timeout without fixing the underlying opencode startup problem;
   the wait is bounded by the existing `start_timeout_ms` and fails with a named reason, and the
-  root cause stays visible for issue 098's operator checks.
+  root cause stays visible for issue 099's operator checks.
 
 ## Acceptance criteria
 
@@ -185,7 +185,7 @@ exact function name; stage 4 implements the behaviour. Existing tests
    Test: `test_pipeline_run_stage_retry_still_delivers_once_after_readiness`
 9. **non-blocking** — confidence: medium — Issue 092's log records the offline fix and the
    hand-off without claiming a week of evidence, a follow-up issue
-   `docs/process/issues/098-opencode2-prompt-stall-week-watch.md` exists with `status: open`, and
+   `docs/process/issues/099-opencode2-prompt-stall-week-watch.md` exists with `status: open`, and
    `ROADMAP.md` links it; 092's own frontmatter is still `status: open` in the committed diff.
    Test: `test_issue_092_log_and_followup_watch_are_recorded`
 10. **non-blocking** — confidence: medium — Meta: lint, strict mypy and the full test suite are
@@ -199,8 +199,8 @@ exact function name; stage 4 implements the behaviour. Existing tests
 - blocking: 1-8 — the bounded readiness gate on every pipeline first prompt (1-5), an unchanged
   retry whitelist and no double-prompt on ambiguous delivery (6-8). These are the offline-provable
   part of 092 and the reason its flip to done is honest.
-- non-blocking: 9-10 — the evidence hand-off to 098/ROADMAP and the CI meta check. The week-long
-  watch itself is real work but belongs to issue 098, not to a code run.
+- non-blocking: 9-10 — the evidence hand-off to 099/ROADMAP and the CI meta check. The week-long
+  watch itself is real work but belongs to issue 099, not to a code run.
 - confidence: high — items 1-4, 6-8 are deterministic through fake `HerdrClient` probes and
   error bodies; the call order, timeout verdict, and retry classifications are all inspectable
   without the Pi.
@@ -208,7 +208,7 @@ exact function name; stage 4 implements the behaviour. Existing tests
   is a docs assertion, and item 10 depends on the host's CI toolchain. None of them claim that
   production evidence was collected here.
 - confidence: low — none. The remaining uncertainty (whether opencode 2 still stalls after a
-  week of scheduled runs) is explicitly outside this spec and tracked in issue 098.
+  week of scheduled runs) is explicitly outside this spec and tracked in issue 099.
 
 ## Changelog v1→v2
 
@@ -222,8 +222,8 @@ exact function name; stage 4 implements the behaviour. Existing tests
   prompt risk v1 itself flagged.
 - Reconciled "observational first" with the pipeline's mechanical issue flip: v2 implements the
   offline-provable readiness fix, appends a log entry to 092 without touching its frontmatter,
-  and moves the time-gated watch into a new issue 098 linked from `ROADMAP.md`. The ROADMAP entry
-  for 092 is kept as v1 asked; 098 is an addition, not a replacement.
+  and moves the time-gated watch into a new issue 099 linked from `ROADMAP.md`. The ROADMAP entry
+  for 092 is kept as v1 asked; 099 is an addition, not a replacement.
 - Added `## Acceptance criteria` with 10 numbered items, each ending in exactly one exact
   named-test anchor for stages 3-4 and gate 3. Every item carries a **blocking**/**non-
   blocking** tier and a `confidence:` tier; the `## Review` summary repeats the split.
@@ -237,4 +237,4 @@ exact function name; stage 4 implements the behaviour. Existing tests
   explicit not-touched list (`wait_loop.py`, `herdr.py`, `runner.py`'s poll body,
   `PROMPT_RETRY_DELAYS_S`, all retry classification).
 - Expanded `## Risks` with the v2 mitigations: the readiness wait is bounded and names its
-  failure, and the log check remains necessary (issue 098) even after the race is fixed offline.
+  failure, and the log check remains necessary (issue 099) even after the race is fixed offline.

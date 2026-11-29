@@ -37,5 +37,4 @@ completed without error (the prompt retry would hide a stall that it absorbed), 
   race observed in run `20261008T003531Z` is gated instead of relying on prompt retry.
   The retry whitelist is unchanged. This run did **not** inspect a week of production
   evidence: the time-gated watch and its log moved to
-  [`098`](098-opencode2-prompt-stall-week-watch.md), and this issue stays `status: open`
-  because the pipeline owns the flip to `done`.
+  [`099`](099-opencode2-prompt-stall-week-watch.md), so this issue closes with this PR.
