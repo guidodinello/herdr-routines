@@ -23,7 +23,7 @@ import json
 import os
 import shutil
 import subprocess
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -216,6 +216,21 @@ class FakeGh:
 
     def pr_view(self, *, owner: str, repo: str, number: int) -> dict[str, object]:
         return {}
+
+    def pr_add_label(self, *, owner: str, repo: str, number: int, label: str) -> None:
+        raise NotImplementedError
+
+    def pr_review_create(
+        self,
+        *,
+        owner: str,
+        repo: str,
+        number: int,
+        commit_id: str,
+        body: str,
+        comments: Sequence[Mapping[str, object]],
+    ) -> None:
+        raise NotImplementedError
 
     def pr_create(
         self, *, owner: str, repo: str, branch: str, title: str, body: str

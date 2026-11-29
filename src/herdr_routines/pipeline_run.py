@@ -60,6 +60,7 @@ from herdr_routines.auto_fix import (
 )
 from herdr_routines.config import DEFAULT_TRUSTED_REVIEW_AUTHORS
 from herdr_routines.gates import (
+    BLOCKING_SUMMARY_RE,
     GateVerdict,
     gate3_test_names,
     gate3_test_names_present,
@@ -96,6 +97,7 @@ from herdr_routines.signing import (
     resign_local_commits,
     resign_unsigned_branch,
 )
+from herdr_routines.verify import CODE_REVIEW_HEADER
 from herdr_routines.wait_loop import PROMPT_RETRY_DELAYS_S, prompt_with_watchdog
 
 log = get_logger(__name__)
@@ -471,6 +473,8 @@ def _prompt_values(
         # Stages 1-4 run before a PR exists; stages 6 and 7 are prompted with the number
         # stage 5 recorded, which is why this is "" rather than a placeholder.
         "PR_NUMBER": "" if state.pr_number is None else str(state.pr_number),
+        # Where stage 6 writes the review that code then posts (issue 098).
+        "REVIEW_FILE": str(_review_file(state_json)),
         # Inserted last, after the unresolved-placeholder check (`_DATA_PLACEHOLDERS`).
         "REVIEW_FEEDBACK": review_feedback,
     }
@@ -1860,6 +1864,150 @@ def _close_pane(client: HerdrClient, pane_id: str) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Stage 6's review, written by the agent and posted by code (issue 098)
+# ---------------------------------------------------------------------------
+
+# Next to `state.json` in the run's worktree: on opencode's `external_directory`
+# allowlist, gitignored like `state.json`, and stage 6 is never swept, so it is never
+# committed.
+REVIEW_FILE_NAME: Final = "pipeline-review.json"
+# `babysit-prs` counts a PR with neither `reviewed` nor `ready-to-merge` as unreviewed;
+# stage 7 swaps it for `ready-to-merge` once the findings are addressed.
+REVIEWED_LABEL: Final = "reviewed"
+_HEAD_SHA_RE = re.compile(r"[0-9a-f]{40}")
+
+
+def _review_file(state_json: Path) -> Path:
+    return state_json.parent / REVIEW_FILE_NAME
+
+
+@dataclass(frozen=True, slots=True)
+class _ReviewComment:
+    path: str
+    line: int
+    body: str
+
+
+@dataclass(frozen=True, slots=True)
+class _Review:
+    body: str
+    comments: tuple[_ReviewComment, ...]
+
+
+def _invalid_review(path: Path, why: str) -> _Abort:
+    return _Abort("review_file_invalid", detail=f"{path}: {why}")
+
+
+def _read_review_file(path: Path) -> _Review:
+    """Parse and check the review stage 6 wrote. Raises `_Abort("review_file_invalid")`
+    for anything code should not post: no file, not JSON, the wrong shape, or a body
+    without the skill's summary line (the phrase gate 6 accepts on a clean review)."""
+    try:
+        raw: object = json.loads(path.read_text())
+    except FileNotFoundError:
+        raise _invalid_review(path, "stage 6 wrote no review file") from None
+    except (OSError, json.JSONDecodeError) as e:
+        raise _invalid_review(path, str(e)) from e
+    if not isinstance(raw, dict):
+        raise _invalid_review(path, "not a JSON object")
+    body = raw.get("body")
+    if not isinstance(body, str) or not BLOCKING_SUMMARY_RE.search(body):
+        raise _invalid_review(
+            path, "body has no `Found N blocking issue(s)` summary line"
+        )
+    entries = raw.get("comments", [])
+    if not isinstance(entries, list):
+        raise _invalid_review(path, "comments is not a list")
+    comments: list[_ReviewComment] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise _invalid_review(path, f"comment is not an object: {entry!r}")
+        c_path, c_line, c_body = entry.get("path"), entry.get("line"), entry.get("body")
+        if not (
+            isinstance(c_path, str)
+            and c_path
+            and isinstance(c_line, int)
+            and not isinstance(c_line, bool)
+            and c_line > 0
+            and isinstance(c_body, str)
+            and c_body
+        ):
+            raise _invalid_review(path, f"comment needs path, line and body: {entry!r}")
+        comments.append(_ReviewComment(path=c_path, line=c_line, body=c_body))
+    if CODE_REVIEW_HEADER not in body:
+        # The header is how `oldest_unreviewed_pr` tells a review from a comment; without
+        # it a review job would review this PR a second time.
+        body = f"{CODE_REVIEW_HEADER}\n\n{body}"
+    return _Review(body=body, comments=tuple(comments))
+
+
+def _folded_body(review: _Review) -> str:
+    """The review body with every inline comment appended as a `path:line` item, for
+    the retry after GitHub rejected an inline anchor."""
+    items = "\n\n".join(f"- `{c.path}:{c.line}`: {c.body}" for c in review.comments)
+    return f"{review.body}\n\n#### Findings\n\n{items}"
+
+
+def _post_review(
+    state: _State, review_file: Path, *, gh: GhClient, owner: str, repo: str
+) -> list[str]:
+    """Post stage 6's review on the PR, label it `reviewed`, and return report notes
+    for anything degraded (comments folded into the body, the label not added).
+
+    Code, not the agent, does this: on 2026-11-28 the fallback reviewer wrote a sound
+    review and then failed three posts on a hand-typed `commit_id`. The head SHA comes
+    from `gh pr view` here. One retry with the inline comments folded into the body
+    covers the other common 422, a comment anchored on a line outside the diff; gate 6
+    accepts the tier tags in any body, so the folded review still passes it."""
+    review = _read_review_file(review_file)
+    pr = state.pr_number
+    if pr is None:
+        raise _Abort("review_post_failed", detail="no PR number recorded by stage 5")
+    try:
+        head = gh.pr_view(owner=owner, repo=repo, number=pr).get("headRefOid")
+    except RuntimeError as e:
+        raise _Abort("review_post_failed", detail=str(e)) from e
+    if not (isinstance(head, str) and _HEAD_SHA_RE.fullmatch(head)):
+        raise _Abort("review_post_failed", detail=f"PR head SHA unreadable: {head!r}")
+
+    def post(body: str, comments: Sequence[_ReviewComment]) -> None:
+        gh.pr_review_create(
+            owner=owner,
+            repo=repo,
+            number=pr,
+            commit_id=head,
+            body=body,
+            comments=[
+                {"path": c.path, "line": c.line, "side": "RIGHT", "body": c.body}
+                for c in comments
+            ],
+        )
+
+    notes: list[str] = []
+    try:
+        post(review.body, review.comments)
+    except RuntimeError as e:
+        if not review.comments:
+            raise _Abort("review_post_failed", detail=str(e)) from e
+        log.warning("stage %d: inline review rejected, folding: %s", PR_REVIEW_STAGE, e)
+        try:
+            post(_folded_body(review), ())
+        except RuntimeError as e2:
+            raise _Abort("review_post_failed", detail=str(e2)) from e2
+        notes.append(
+            f"stage {PR_REVIEW_STAGE}: inline review comments rejected ({e}); "
+            "posted them in the review body instead"
+        )
+    try:
+        gh.pr_add_label(owner=owner, repo=repo, number=pr, label=REVIEWED_LABEL)
+    except RuntimeError as e:
+        # The review is on the PR, which is what gate 6 checks; a missing label only
+        # risks a second review, so it is a note, not a failed run.
+        notes.append(f"stage {PR_REVIEW_STAGE}: could not add `{REVIEWED_LABEL}`: {e}")
+    return notes
+
+
+# ---------------------------------------------------------------------------
 # The loop
 # ---------------------------------------------------------------------------
 
@@ -2096,6 +2244,10 @@ def run_pipeline(
                         repo=repo,
                         configured_authors=trusted_review_authors,
                     )
+                if spec.stage == PR_REVIEW_STAGE:
+                    # A file left by an earlier attempt must never be posted as this
+                    # stage's review.
+                    _review_file(state_json).unlink(missing_ok=True)
                 pane_id, note = _run_agent_stage(
                     spec,
                     state,
@@ -2112,6 +2264,16 @@ def run_pipeline(
                 )
                 if note:
                     notes.append(note)
+                if spec.stage == PR_REVIEW_STAGE:
+                    notes.extend(
+                        _post_review(
+                            state,
+                            _review_file(state_json),
+                            gh=gh_client,
+                            owner=owner,
+                            repo=repo,
+                        )
+                    )
                 sweep_message = _sweep_message(state, spec.stage)
                 if sweep_message:
                     # Whatever the stage left uncommitted is committed by code before

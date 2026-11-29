@@ -12,6 +12,8 @@ wheels/
 # Pipeline orchestrator state (shared-worktree artifact — machine-specific paths,
 # session IDs; never commit to the repo, per review on PR #49)
 state.json
+# Stage 6's review before code posts it (issue 098), next to state.json
+pipeline-review.json
 
 # Internal-only notes (competitor research, private planning) — never committed
 docs/internal/

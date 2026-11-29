@@ -8,7 +8,7 @@ from __future__ import annotations
 import ast
 import inspect
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import ModuleType
@@ -149,6 +149,21 @@ class FakeGhClient:
         if self.raise_on == "pr_view":
             raise RuntimeError(f"gh pr view {number} failed")
         return self.pr_views.get(number, {})
+
+    def pr_add_label(self, *, owner: str, repo: str, number: int, label: str) -> None:
+        raise NotImplementedError
+
+    def pr_review_create(
+        self,
+        *,
+        owner: str,
+        repo: str,
+        number: int,
+        commit_id: str,
+        body: str,
+        comments: Sequence[Mapping[str, object]],
+    ) -> None:
+        raise NotImplementedError
 
     def pr_create(
         self, *, owner: str, repo: str, branch: str, title: str, body: str

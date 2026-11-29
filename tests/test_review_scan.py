@@ -13,6 +13,7 @@ import dataclasses
 import re
 import subprocess
 import warnings
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -197,6 +198,21 @@ class ReviewGh:
         self, *, owner: str, repo: str, state: str, limit: int
     ) -> list[dict[str, object]]:
         return []
+
+    def pr_add_label(self, *, owner: str, repo: str, number: int, label: str) -> None:
+        raise NotImplementedError
+
+    def pr_review_create(
+        self,
+        *,
+        owner: str,
+        repo: str,
+        number: int,
+        commit_id: str,
+        body: str,
+        comments: Sequence[Mapping[str, object]],
+    ) -> None:
+        raise NotImplementedError
 
     def pr_create(
         self, *, owner: str, repo: str, branch: str, title: str, body: str

@@ -247,12 +247,18 @@ def test_prune_reports_survives_per_entry_error(
 # claims.py is reviewed and allowed on the same terms: its only unlink is the
 # `tempfile.mkstemp` file `save_claims` created itself, removed only when the write or
 # `os.replace` fails.
+#
+# pipeline_run.py (issue 098) is reviewed and allowed: its only unlink is the run's own
+# `pipeline-review.json` next to `state.json`, removed before stage 6 starts so a review
+# left by an earlier attempt is never posted as this one's. It never names a report or a
+# history roll.
 _DELETE_CALL_RE = re.compile(r"\.(?:unlink|rmdir)\(|\bos\.remove\(|\bshutil\.rmtree\(")
 _EXPECTED_DELETERS = {
     "claims.py",
     "findings.py",
     "gc.py",
     "pipeline_prepare.py",
+    "pipeline_run.py",
     "reports_prune.py",
     "repos.py",
     "tmp_hygiene.py",
