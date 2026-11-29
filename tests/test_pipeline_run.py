@@ -27,7 +27,7 @@ import re
 import shutil
 import subprocess
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -65,6 +65,19 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 RUN_ID = "20261001T050000Z"
 BRANCH = f"auto/pipeline-{RUN_ID}"
+HEAD_SHA = "1e5b0da06400c749e4e1771515a747c54bd6b4e1"
+# What the fake stage 6 writes to `$REVIEW_FILE`: one tagged inline finding and the
+# skill's summary line, the two things gate 6 accepts.
+DEFAULT_REVIEW: dict[str, Any] = {
+    "body": "### Code review\n\nFound 1 blocking issue(s) and 0 non-blocking note(s).",
+    "comments": [
+        {
+            "path": "src/thing.py",
+            "line": 1,
+            "body": "**[blocking]** `THING` is never read.",
+        }
+    ],
+}
 SESSION_IDS = {
     1: "ses_aaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     2: "ses_bbbbbbbbbbbbbbbbbbbbbbbbbbbb",
@@ -372,6 +385,11 @@ class FakeHerdr:
             _write_and_commit(
                 worktree, {"src/thing.py": "THING = 1\n"}, "feat: the thing"
             )
+        elif stage == 6:
+            # The reviewer writes its review where `$REVIEW_FILE` points; code posts it.
+            (worktree / pipeline_run.REVIEW_FILE_NAME).write_text(
+                json.dumps(DEFAULT_REVIEW)
+            )
 
     def pane_close(self, pane_id: str) -> None:
         self.closed_panes.append(pane_id)
@@ -390,20 +408,19 @@ class FakeGh:
         self.head_ref = head_ref
         self.created: list[dict[str, Any]] = []
         self.viewed: list[int] = []
-        # Stage 5's model is what posts the review; the fake cannot run a model, so it
-        # starts from the review a tier-structured run leaves behind. Gate 5 then checks
-        # that structure rather than its absence.
-        self.reviews: list[dict[str, Any]] = [
-            {
-                "author": {"login": "tester"},
-                "body": (
-                    "### blocking\n\n"
-                    "[blocking] `pipeline_run` never re-reads state.json between stages\n\n"
-                    "### non-blocking\n\n"
-                    "[non-blocking] consider naming the heartbeat directory\n"
-                ),
-            }
-        ]
+        # What `pr_review_create` posted, and what gate 6 then reads back: the review
+        # bodies (`reviews`) and the inline comments (`inline_comments`).
+        self.reviews: list[dict[str, Any]] = []
+        self.inline_comments: list[dict[str, Any]] = []
+        self.posted: list[dict[str, Any]] = []
+        # The login a posted review is attributed to: the gh user, unless a test wants
+        # it to come from someone gate 6 does not trust.
+        self.poster_login = "tester"
+        # One error per failing `pr_review_create` call, in order; then calls succeed.
+        self.review_post_errors: list[str] = []
+        self.head_sha = HEAD_SHA
+        self.labels_added: list[tuple[int, str]] = []
+        self.label_error: str | None = None
         # The shape a PR with no review feedback returns. It answers both gate 7's
         # thread query and stage 7's review-feedback pre-fetch; a response without the
         # `pullRequest` object would (rightly) fail stage 7 closed.
@@ -454,6 +471,7 @@ class FakeGh:
             "state": "OPEN",
             "url": f"https://github.com/{owner}/{repo}/pull/{number}",
             "headRefName": self.head_ref,
+            "headRefOid": self.head_sha,
             "statusCheckRollup": [],
             "reviews": self.reviews,
         }
@@ -482,7 +500,38 @@ class FakeGh:
     ) -> list[dict[str, object]]:
         if self.inline_comments_error is not None:
             raise RuntimeError(self.inline_comments_error)
-        return []
+        return self.inline_comments
+
+    def pr_add_label(self, *, owner: str, repo: str, number: int, label: str) -> None:
+        if self.label_error is not None:
+            raise RuntimeError(self.label_error)
+        self.labels_added.append((number, label))
+
+    def pr_review_create(
+        self,
+        *,
+        owner: str,
+        repo: str,
+        number: int,
+        commit_id: str,
+        body: str,
+        comments: Sequence[Mapping[str, object]],
+    ) -> None:
+        self.posted.append(
+            {
+                "number": number,
+                "commit_id": commit_id,
+                "body": body,
+                "comments": [dict(c) for c in comments],
+            }
+        )
+        if self.review_post_errors:
+            raise RuntimeError(self.review_post_errors.pop(0))
+        author = {"login": self.poster_login}
+        self.reviews.append({"author": author, "body": body})
+        self.inline_comments.extend(
+            {"user": author, "body": c["body"]} for c in comments
+        )
 
     # kind: review (issue 055) members of the GhClient protocol; the pipeline never
     # calls them.
@@ -523,7 +572,9 @@ class PipelineFixture:
         # What the repo already has: state.json and the red markers are never swept into
         # a commit, and `scripts/ci-check.sh` is the repo's CI entry point. The stub is
         # red while any `.ci-red-*` marker exists, which a fix round removes.
-        (self.worktree / ".gitignore").write_text("state.json\n.ci-red-*\n")
+        (self.worktree / ".gitignore").write_text(
+            "state.json\npipeline-review.json\n.ci-red-*\n"
+        )
         self.ci_script = self.worktree / "scripts" / "ci-check.sh"
         self.write_ci_script(CI_STUB)
         self.issue_rel = "docs/process/issues/056-orchestrator-stage-loop-in-code.md"
@@ -831,8 +882,7 @@ def test_gate_6_ignores_tier_labels_from_untrusted_authors(
     """Gate 6 counts tier labels only from the trusted set (configured logins plus the
     gh user): a `[blocking]` review someone else posted is not proof stage 6 ran."""
     gh = FakeGh()
-    for review in gh.reviews:
-        review["author"] = {"login": "drive-by"}
+    gh.poster_login = "drive-by"
 
     outcome, _client, _gh = _run(prepared, gh=gh)
 
@@ -852,6 +902,169 @@ def test_gate_6_fails_closed_when_the_gh_user_cannot_be_read(
     assert outcome.outcome == "failed"
     assert outcome.reason == "gate_6_failed"
     assert "gh auth failed" in prepared.report.read_text()
+
+
+# ---------------------------------------------------------------------------
+# 2a. Stage 6 writes its review to a file; code posts it (issue 098)
+# ---------------------------------------------------------------------------
+
+
+def _stage_6_writes_text(text: str) -> Callable[[Path, str], None]:
+    def write(worktree: Path, _prompt: str) -> None:
+        (worktree / pipeline_run.REVIEW_FILE_NAME).write_text(text)
+
+    return write
+
+
+def _stage_6_writes(review: object) -> Callable[[Path, str], None]:
+    return _stage_6_writes_text(json.dumps(review))
+
+
+def test_stage_6_review_is_posted_by_code_on_the_pr_head(
+    prepared: PipelineFixture,
+) -> None:
+    """Run 20261128T050000Z: the reviewer's own posts 422'd on a hand-typed commit_id.
+    Code posts the file instead, with the SHA `gh pr view` reports."""
+    outcome, client, gh = _run(prepared)
+
+    assert outcome.outcome == "ok", outcome
+    assert gh.posted == [
+        {
+            "number": 42,
+            "commit_id": HEAD_SHA,
+            "body": DEFAULT_REVIEW["body"],
+            "comments": [{**DEFAULT_REVIEW["comments"][0], "side": "RIGHT"}],
+        }
+    ]
+    stage_6_prompt = next(
+        text for target, text in client.prompts if target.startswith("pl-6-")
+    )
+    assert str(prepared.worktree / pipeline_run.REVIEW_FILE_NAME) in stage_6_prompt
+    # `babysit-prs` reads the label, `oldest_unreviewed_pr` the header: without either,
+    # a review job reviews the PR a second time.
+    assert gh.labels_added == [(42, "reviewed")]
+
+
+def test_stage_6_review_gets_the_review_header_when_the_agent_left_it_out(
+    prepared: PipelineFixture,
+) -> None:
+    client = _client()
+    client.hooks[6] = _stage_6_writes(
+        {
+            "body": "Found 0 blocking issue(s) and 0 non-blocking note(s).",
+            "comments": [],
+        }
+    )
+
+    outcome, _herdr, gh = _run(prepared, client=client)
+
+    assert outcome.outcome == "ok", outcome
+    assert gh.posted[0]["body"] == (
+        "### Code review\n\nFound 0 blocking issue(s) and 0 non-blocking note(s)."
+    )
+
+
+def test_a_label_failure_after_the_review_is_posted_is_a_note_not_a_failure(
+    prepared: PipelineFixture,
+) -> None:
+    gh = FakeGh()
+    gh.label_error = "gh pr edit 42 failed: label not found"
+
+    outcome, _herdr, gh = _run(prepared, gh=gh)
+
+    assert outcome.outcome == "ok", outcome
+    assert "could not add `reviewed`" in prepared.report.read_text()
+
+
+def test_a_rejected_inline_review_is_posted_again_with_the_comments_in_the_body(
+    prepared: PipelineFixture,
+) -> None:
+    """A comment on a line outside the diff 422s the whole review. The retry carries
+    the findings in the body, where gate 6 still sees the tier tags."""
+    gh = FakeGh()
+    gh.review_post_errors = ["gh api pulls/42/reviews failed: HTTP 422 line"]
+
+    outcome, _client, gh = _run(prepared, gh=gh)
+
+    assert outcome.outcome == "ok", outcome
+    assert len(gh.posted) == 2
+    retry = gh.posted[1]
+    assert retry["comments"] == []
+    assert retry["commit_id"] == HEAD_SHA
+    assert retry["body"].startswith(DEFAULT_REVIEW["body"])
+    assert "`src/thing.py:1`: **[blocking]** `THING` is never read." in retry["body"]
+    assert "posted them in the review body instead" in prepared.report.read_text()
+
+
+@pytest.mark.parametrize(
+    "errors",
+    [
+        pytest.param(["422", "422 again"], id="folded-retry-fails"),
+        pytest.param(["502"], id="no-comments-to-fold"),
+    ],
+)
+def test_a_review_that_cannot_be_posted_fails_the_run(
+    prepared: PipelineFixture, errors: list[str]
+) -> None:
+    client = _client()
+    if len(errors) == 1:
+        client.hooks[6] = _stage_6_writes({**DEFAULT_REVIEW, "comments": []})
+    gh = FakeGh()
+    gh.review_post_errors = list(errors)
+
+    outcome, _herdr, gh = _run(prepared, client=client, gh=gh)
+
+    assert outcome.outcome == "failed"
+    assert outcome.reason == "review_post_failed"
+    assert outcome.stage == 6
+    assert len(gh.posted) == len(errors)
+    assert errors[-1] in prepared.report.read_text()
+
+
+@pytest.mark.parametrize(
+    "review",
+    [
+        pytest.param(None, id="no-file"),
+        pytest.param("not json {", id="not-json"),
+        pytest.param({"body": "Looks good to me.", "comments": []}, id="no-summary"),
+        pytest.param(
+            {**DEFAULT_REVIEW, "comments": [{"path": "src/thing.py", "body": "x"}]},
+            id="comment-without-line",
+        ),
+    ],
+)
+def test_an_invalid_review_file_fails_the_run_and_posts_nothing(
+    prepared: PipelineFixture, review: object
+) -> None:
+    client = _client()
+    if review is None:
+        client.hooks[6] = lambda _wt, _text: None
+    elif isinstance(review, str):
+        client.hooks[6] = _stage_6_writes_text(review)
+    else:
+        client.hooks[6] = _stage_6_writes(review)
+
+    outcome, _herdr, gh = _run(prepared, client=client)
+
+    assert outcome.outcome == "failed"
+    assert outcome.reason == "review_file_invalid"
+    assert outcome.stage == 6
+    assert gh.posted == []
+
+
+def test_a_review_file_from_an_earlier_attempt_is_never_posted(
+    prepared: PipelineFixture,
+) -> None:
+    (prepared.worktree / pipeline_run.REVIEW_FILE_NAME).write_text(
+        json.dumps(DEFAULT_REVIEW)
+    )
+    client = _client()
+    client.hooks[6] = lambda _wt, _text: None
+
+    outcome, _herdr, gh = _run(prepared, client=client)
+
+    assert outcome.reason == "review_file_invalid"
+    assert gh.posted == []
 
 
 # ---------------------------------------------------------------------------

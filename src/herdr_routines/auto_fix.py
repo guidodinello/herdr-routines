@@ -112,6 +112,26 @@ class GhClient(Protocol):
         ``gh pr view --json comments,reviews`` never returns."""
         ...
 
+    def pr_review_create(
+        self,
+        *,
+        owner: str,
+        repo: str,
+        number: int,
+        commit_id: str,
+        body: str,
+        comments: Sequence[Mapping[str, object]],
+    ) -> None:
+        """Post one ``COMMENT`` review (REST ``pulls/{n}/reviews``) with ``body`` and
+        the given inline ``comments``. Raises ``RuntimeError`` on any failure,
+        including GitHub's 422 for an inline comment on a line outside the diff."""
+        ...
+
+    def pr_add_label(self, *, owner: str, repo: str, number: int, label: str) -> None:
+        """Add one existing label to the PR. Raises ``RuntimeError`` on any failure,
+        including a label the repo does not have."""
+        ...
+
     def pr_create(
         self, *, owner: str, repo: str, branch: str, title: str, body: str
     ) -> int:
@@ -210,10 +230,13 @@ class RealGhClient:
     def __init__(self, *, timeout_s: float = 30) -> None:
         self._timeout_s = timeout_s
 
-    def _run(self, argv: list[str]) -> tuple[int, str, str]:
+    def _run(
+        self, argv: list[str], *, stdin: str | None = None
+    ) -> tuple[int, str, str]:
         try:
             proc = subprocess.run(
                 argv,
+                input=stdin,
                 capture_output=True,
                 text=True,
                 timeout=self._timeout_s,
@@ -440,6 +463,57 @@ class RealGhClient:
                         )
                     )
         return bodies
+
+    def pr_review_create(
+        self,
+        *,
+        owner: str,
+        repo: str,
+        number: int,
+        commit_id: str,
+        body: str,
+        comments: Sequence[Mapping[str, object]],
+    ) -> None:
+        """The payload goes in as JSON on stdin (``--input -``): inline comments are a
+        list of objects, which ``-f``/``-F`` fields cannot express."""
+        payload = {
+            "commit_id": commit_id,
+            "body": body,
+            "event": "COMMENT",
+            "comments": list(comments),
+        }
+        exit_code, _stdout, stderr = self._run(
+            [
+                "gh",
+                "api",
+                f"repos/{owner}/{repo}/pulls/{number}/reviews",
+                "--method",
+                "POST",
+                "--input",
+                "-",
+            ],
+            stdin=json.dumps(payload),
+        )
+        if exit_code != 0:
+            raise RuntimeError(
+                f"gh api pulls/{number}/reviews failed: {stderr.strip()}"
+            )
+
+    def pr_add_label(self, *, owner: str, repo: str, number: int, label: str) -> None:
+        exit_code, _stdout, stderr = self._run(
+            [
+                "gh",
+                "pr",
+                "edit",
+                str(number),
+                "--repo",
+                f"{owner}/{repo}",
+                "--add-label",
+                label,
+            ]
+        )
+        if exit_code != 0:
+            raise RuntimeError(f"gh pr edit {number} failed: {stderr.strip()}")
 
     def repo_info(self, *, owner: str, repo: str) -> dict[str, object] | None:
         exit_code, stdout, _stderr = self._run(["gh", "api", f"repos/{owner}/{repo}"])
