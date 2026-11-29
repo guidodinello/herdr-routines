@@ -268,6 +268,9 @@ considered met). One-liner index; full detail in the issue file.
 - **Capture a real Zen quota tail** — done: the real screen is a `Free limit reached` modal,
   now a default marker with its verbatim fixture. →
   [`097`](docs/process/issues/097-capture-real-zen-quota-screen.md)
+- **Stage 6 review posted by code** — the fallback reviewer wrote a clean review and failed
+  three posts on a hand-typed SHA; the agent now writes a file and code posts it. →
+  [`098`](docs/process/issues/098-stage-6-review-posted-by-code.md)
 
 ## Later
 
