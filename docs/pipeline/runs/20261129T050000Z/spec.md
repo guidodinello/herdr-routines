@@ -1,8 +1,10 @@
-# Spec v1 — 20261129T050000Z — Stage 6 writes its review to a file; code posts it
+# Spec v2 — 20261129T050000Z — Stage 6 writes its review to a file; code posts it
 
-Status: v1 (plan + draft), stage 1. Implements
+Status: v2, stage-2 review complete. Implements
 [issue 098](../../../process/issues/098-stage-6-review-posted-by-code.md) only.
 Background: `docs/plan-v1.md` describes the project, not this feature.
+v1 is in this file's git history; `## Changelog v1→v2` at the bottom records what the
+review changed and why.
 
 ## Problem
 
@@ -25,6 +27,22 @@ with fakes covering the logic, but `RealGhClient.pr_review_create` (JSON on stdi
 remaining acceptance is a live stage 6 that posts through this path, plus any defect
 that run exposes. This spec plans that contract and its verification; it does not
 re-implement an unrelated feature or widen issue 098's scope.
+
+## Review findings (v2)
+
+1. **The contract already exists; v2 pins it rather than re-implementing it.** #316
+   landed the stage-6 prompt override, review-file validation and posting in
+   `pipeline_run.py`, `pr_review_create` on `GhClient`/`RealGhClient`, and fake-backed
+   tests. v1's Approach and Files touched remain accurate, but its "This run's job"
+   paragraph is process prose: no clause is a mechanical check. v2 turns each clause
+   into one criterion with one exact test name, so stages 3-4 change a file only if a
+   named test fails.
+2. **The real `gh` post is still unverified offline.** Fakes prove the logic, not that
+   `gh api …/reviews --input -` accepts the nested `comments` array. v2 keeps issue 098
+   open: the first live stage 6 post, not this spec review, is the evidence.
+3. **Gate 6 and the shared skill stay out of scope.** The `reviewed` label and
+   `### Code review` header are coupling points, not gate changes; the gates and the
+   `babysit-prs`/`fitted-pr-review` posting paths are untouched.
 
 ## Approach
 
@@ -89,8 +107,8 @@ Already changed by #316; re-open only to verify or repair a concrete gap:
 
 New in this run:
 
-- `docs/pipeline/runs/20261129T050000Z/spec.md` — this spec (v1; v2 adds acceptance
-  criteria in the same per-run path).
+- `docs/pipeline/runs/20261129T050000Z/spec.md` — this spec (v1 in git history; v2 adds
+  acceptance criteria in the same per-run path).
 
 Not in scope: `docs/plan-v1.md`, the shared `code-review` skill, `babysit-prs`,
 `fitted-pr-review`, gate 6's rules, or a rewrite of the root-level `spec.md` (G-15).
@@ -120,3 +138,55 @@ Not in scope: `docs/plan-v1.md`, the shared `code-review` skill, `babysit-prs`,
 - **Implementation already exists.** Stages 2-4 must not churn the code or duplicate
   #316's tests. Change a file only when a named test or the live run shows the contract
   above is unmet; otherwise the spec's job is to pin and verify it.
+
+## Acceptance criteria
+
+Every item is `[blocking]` (must ship) or `[non-blocking]` (ship with a note if it
+slips), carries a `confidence:` tier, and ends with exactly one test name. Every name
+below already exists under `tests/` from #316; stages 3-4 add or repair a test only
+where one of these fails. The live post through `RealGhClient` remains stage 6's
+evidence, not an offline criterion.
+
+1. [blocking] confidence: high — The stage-6 prompt overrides step 8: the agent writes `$REVIEW_FILE` as JSON beside `state.json` with the skill's summary and tier-tagged findings; code posts exactly one `COMMENT` review with `commit_id` from `gh pr view`'s `headRefOid` and structured inline comments, and gate 6 passes. Test: test_stage_6_review_is_posted_by_code_on_the_pr_head
+2. [blocking] confidence: high — Code inserts `### Code review` at the top of the posted body when the agent left it out, so `oldest_unreviewed_pr` reads the post as a review. Test: test_stage_6_review_gets_the_review_header_when_the_agent_left_it_out
+3. [blocking] confidence: high — A missing, unreadable or non-object review file, a body without the summary phrase gate 6 accepts, or a comment without path/line/body aborts as `review_file_invalid` and posts nothing. Test: test_an_invalid_review_file_fails_the_run_and_posts_nothing
+4. [blocking] confidence: high — A leftover review file from an earlier attempt is deleted before stage 6 starts, so a resumed run never reposts it. Test: test_a_review_file_from_an_earlier_attempt_is_never_posted
+5. [blocking] confidence: high — A rejected post with inline comments retries exactly once with those comments folded into the body as `path:line` items, their tier tags intact and a report note added. Test: test_a_rejected_inline_review_is_posted_again_with_the_comments_in_the_body
+6. [blocking] confidence: high — A failed post with no comments, or a failed folded retry, aborts as `review_post_failed` and makes no further attempt. Test: test_a_review_that_cannot_be_posted_fails_the_run
+7. [blocking] confidence: medium — After a successful post code adds `reviewed` and never `ready-to-merge`; a failed label add is only a report note, not a failed run. Test: test_a_label_failure_after_the_review_is_posted_is_a_note_not_a_failure
+8. [non-blocking] confidence: medium — Gate 6 is unchanged and still accepts a clean zero-findings review body produced through the file path on the summary phrase alone. Test: test_gate6_passes_zero_findings_review
+
+`scripts/ci-check.sh` remains the stage-5 gate, not a pytest criterion.
+
+## Review
+
+- blocking: 1-7 — the write/post split, header and stale-file guards, validation and
+  both abort reasons, the single fold-back retry, and the label/note semantics.
+- non-blocking: 8 — gate 6's unchanged clean-review contract. The live `gh` post is
+  logged in issue 098, not claimed here.
+- confidence: high — 1-6 are deterministic through the fake Herdr/gh clients and the
+  real git fixture; the posted payload and report are directly inspectable.
+- confidence: medium — 7 depends on the label-failure path and 8 on an existing gate
+  test rather than on this run's live post.
+- confidence: low — none asserted offline. The unverified real `gh --input -` path is
+  tracked in issue 098 and is the risk a live stage 6 must retire.
+
+## Changelog v1→v2
+
+- Retitled the document v2 and marked the stage-2 review complete. v1 stays in git
+  history; the Problem, Approach, Files touched and Risks sections are kept intact.
+- Added `## Review findings (v2)`: the #316 implementation already satisfies v1's
+  mechanical contract, the real `gh` post is still unverified, and the gate/skill
+  boundary is unchanged.
+- Added `## Acceptance criteria` with 8 numbered items. Each is `[blocking]` or
+  `[non-blocking]`, carries `confidence:`, and ends with one test name that already
+  exists under `tests/`, so no criterion depends on a test stages 3-4 have yet to write.
+- Split v1's Approach steps 1-6 into independently failing criteria: posting on the PR
+  head (1), header insertion (2), validation (3), stale-file deletion (4), the single
+  folded retry (5), the post-failure abort (6), and the label/note split (7).
+- Kept gate 6 and the scope boundary as a non-blocking criterion (8) instead of
+  widening this run to the shared skill or the other posting paths.
+- Added `## Review` to restate the tier and confidence split, and recorded that the
+  live post — not this spec — closes issue 098.
+- No code, test, issue or gate file is changed by this v2: only this spec is edited and
+  committed.
