@@ -2222,3 +2222,62 @@ def test_search_prs_accepts_limit_at_ceiling_boundaries(
     assert len(graphql_argvs) == 1, "the search must be issued through graphql"
     assert f"first: {limit}" in " ".join(graphql_argvs[0])
     assert [pr.number for pr in result.prs] == [7]
+
+
+# -- issue 098 (stage 6's review, posted by code) --------------------------------------
+
+
+def test_real_gh_review_post_sends_json_payload_on_stdin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The pipeline tests only reach the `GhClient` fake: nothing pins the argv and
+    stdin `RealGhClient` hands to `gh`. Issue 098's one remaining unverified link is
+    that real post, so at least pin its shape — one POST to the reviews endpoint, the
+    head SHA as a value (never a hand-typed argument), inline comments as structured
+    objects in JSON on stdin, and `event: COMMENT`."""
+    from herdr_routines.auto_fix import RealGhClient
+
+    calls: list[tuple[list[str], str | None]] = []
+
+    def _run(
+        self: RealGhClient, argv: list[str], *, stdin: str | None = None
+    ) -> tuple[int, str, str]:
+        calls.append((argv, stdin))
+        return 0, "{}", ""
+
+    monkeypatch.setattr(RealGhClient, "_run", _run)
+    comment = {
+        "path": "src/thing.py",
+        "line": 1,
+        "side": "RIGHT",
+        "body": "**[blocking]** `THING` is never read.",
+    }
+    body = "### Code review\n\nFound 1 blocking issue(s) and 0 non-blocking note(s)."
+
+    RealGhClient().pr_review_create(
+        owner="o",
+        repo="r",
+        number=42,
+        commit_id="1e5b0da06400c749e4e1771515a747c54bd6b4e1",
+        body=body,
+        comments=[comment],
+    )
+
+    assert len(calls) == 1, "one review post, not one call per inline comment"
+    argv, stdin = calls[0]
+    assert argv == [
+        "gh",
+        "api",
+        "repos/o/r/pulls/42/reviews",
+        "--method",
+        "POST",
+        "--input",
+        "-",
+    ]
+    assert stdin is not None
+    assert json.loads(stdin) == {
+        "commit_id": "1e5b0da06400c749e4e1771515a747c54bd6b4e1",
+        "body": body,
+        "event": "COMMENT",
+        "comments": [comment],
+    }

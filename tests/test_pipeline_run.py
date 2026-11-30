@@ -30,7 +30,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Final, cast
 
 import pytest
 
@@ -957,6 +957,12 @@ def _stage_6_writes(review: object) -> Callable[[Path, str], None]:
     return _stage_6_writes_text(json.dumps(review))
 
 
+# A path that exists but cannot be read as text: `Path.read_text` raises
+# `IsADirectoryError`, an `OSError` like a permissions failure, without depending on
+# the test process not being root.
+_UNREADABLE_REVIEW: Final = object()
+
+
 def test_stage_6_review_is_posted_by_code_on_the_pr_head(
     prepared: PipelineFixture,
 ) -> None:
@@ -1062,11 +1068,21 @@ def test_a_review_that_cannot_be_posted_fails_the_run(
     "review",
     [
         pytest.param(None, id="no-file"),
+        pytest.param(_UNREADABLE_REVIEW, id="unreadable"),
         pytest.param("not json {", id="not-json"),
+        pytest.param([], id="not-an-object"),
         pytest.param({"body": "Looks good to me.", "comments": []}, id="no-summary"),
         pytest.param(
             {**DEFAULT_REVIEW, "comments": [{"path": "src/thing.py", "body": "x"}]},
             id="comment-without-line",
+        ),
+        pytest.param(
+            {**DEFAULT_REVIEW, "comments": [{"line": 1, "body": "x"}]},
+            id="comment-without-path",
+        ),
+        pytest.param(
+            {**DEFAULT_REVIEW, "comments": [{"path": "src/thing.py", "line": 1}]},
+            id="comment-without-body",
         ),
     ],
 )
@@ -1076,6 +1092,12 @@ def test_an_invalid_review_file_fails_the_run_and_posts_nothing(
     client = _client()
     if review is None:
         client.hooks[6] = lambda _wt, _text: None
+    elif review is _UNREADABLE_REVIEW:
+
+        def make_unreadable(worktree: Path, _text: str) -> None:
+            (worktree / pipeline_run.REVIEW_FILE_NAME).mkdir()
+
+        client.hooks[6] = make_unreadable
     elif isinstance(review, str):
         client.hooks[6] = _stage_6_writes_text(review)
     else:
@@ -1096,10 +1118,20 @@ def test_a_review_file_from_an_earlier_attempt_is_never_posted(
         json.dumps(DEFAULT_REVIEW)
     )
     client = _client()
-    client.hooks[6] = lambda _wt, _text: None
+    file_at_stage_6_start: list[bool] = []
+
+    def leave_no_review(worktree: Path, _text: str) -> None:
+        # The deletion must happen *before* the agent runs, not between the settle and
+        # the post: only then can an earlier attempt's review never be posted.
+        file_at_stage_6_start.append(
+            (worktree / pipeline_run.REVIEW_FILE_NAME).exists()
+        )
+
+    client.hooks[6] = leave_no_review
 
     outcome, _herdr, gh = _run(prepared, client=client)
 
+    assert file_at_stage_6_start == [False]
     assert outcome.reason == "review_file_invalid"
     assert gh.posted == []
 
