@@ -1,0 +1,39 @@
+
+     Switched agent to Build
+
+  ┃
+  ┃  Run /code-review on guidodinello/fitted#1355. Review exactly that PR, never another one.
+  ┃
+  ┃  Follow the code-review skill's own SKILL.md exactly: it must end by posting a PR review
+  ┃  with inline comments (not a top-level issue comment) and swapping the pending-review
+  ┃  label to reviewed.
+  ┃
+  ┃  Then write a short Markdown summary to /home/guido/.local/state/herdr-routines/reports/fitted-pr-review-5-
+  ┃  20261129T130000Z.md: the PR, where the review
+  ┃  landed, and how many blocking and non-blocking findings it has.
+  ┃
+
+     You've used today's free messages. They reset at 9:53 PM.
+     Upgrade to OpenCode Go → /connect · Switch model → /models
+
+     Build · DeepSeek V4.1 Flash Free · 847ms
+
+
+
+
+
+
+  ┃
+  ┃  Run /code-review on guidodinello/fitted#1355. Review exactly that PR, never another one.
+  ┃
+  ┃  Follow the code-review skill's own SKILL.md exactly: it must end by posting a PR review
+  ┃  with inline comments (not a top-level issue comment) and swapping the pending-review
+  ┃  label to reviewed.
+  ┃
+  ┃  Then write a short Markdown summary to /home/guido/.local/state/herdr-routines/reports/fitted-pr-review-5-
+  ┃  20261129T130000Z.md: the PR, where the review
+  ┃  landed, and how many blocking and non-blocking findings it has.
+  ┃
+  ┃  Build · DeepSeek V4.1 Flash Free Default / OpenCode
+  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+  …/auto-fitted-pr-review-5-20261129t130000z:…/fitted-pr-review-5-20261129T130000Z  shift+tab agents  ctrl+p commands
