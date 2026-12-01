@@ -1,7 +1,7 @@
 ---
 id: "099"
 title: "Watch a week of scheduled runs for agent_prompt_stalled after an opencode 2 start"
-status: open
+status: blocked
 priority: low
 area: infra
 ---
@@ -38,3 +38,19 @@ rather than claimed by the code run.
 
 - **2026-11-28**: filed to hold issue 092's week-long confirmation. No production evidence
   has been inspected by this code run; the offline readiness gate is the only fix claimed here.
+- **2026-11-30**: set to `status: blocked` so the nightly pipeline no longer picks it. Its
+  Gate 5 needs the picked issue committed as `status: done`, which a time-gated watch cannot
+  honestly meet: run `20261130T050000Z` (PR #319, closed unmerged) flipped it to done and
+  then failed its own test that kept it open. Reopen it by hand only to record the closing
+  evidence.
+  First check on the Pi, covering 2026-11-28 → 2026-11-30 (window: 3 days):
+  - `history.jsonl`: 2 `agent_prompt_stalled` records in total, both from August
+    (opencode 1 era). None in the window.
+  - `herdr-routines.log*` (back to 2026-08-22): 0 `agent_prompt_stalled` lines.
+  - Retries: the stage 6 lines on 11-28/29/30 are 429 model fallbacks, not prompt retries.
+    One real prompt retry: `issue-refinement-20261201T010000Z` (opencode, big-pickle) logged
+    `retrying prompt (attempt 2/3)` at its first prompt, and the run ended `done`. The
+    retry whitelist only resends after a provably early server rejection, so it absorbed
+    one. The log line does not record the error code, so whether it was a not-ready
+    session cannot be told. Count this as a possible absorbed stall on the routine path,
+    not on the pipeline path.
