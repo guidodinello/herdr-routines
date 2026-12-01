@@ -274,6 +274,9 @@ considered met). One-liner index; full detail in the issue file.
 - **Stage 6 review posted by code** — the fallback reviewer wrote a clean review and failed
   three posts on a hand-typed SHA; the agent now writes a file and code posts it. →
   [`098`](docs/process/issues/098-stage-6-review-posted-by-code.md)
+- **Zen's daily-cap notice** — done: `You've used today's free messages` is a default marker,
+  so those runs now reach `fallback_model`. →
+  [`100`](docs/process/issues/100-zen-daily-free-messages-marker.md)
 
 ## Later
 

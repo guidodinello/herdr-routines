@@ -1739,6 +1739,7 @@ def test_root_mode_never_closes_pane(
 QUOTA_MARKER = "Free usage exceeded"
 ZEN_FREE_LIMIT_MARKER = "Free usage limit reached"
 ZEN_MODAL_MARKER = "Free limit reached"
+ZEN_DAILY_MARKER = "You've used today's free messages"
 
 
 def _opencode2_screen(name: str) -> str:
@@ -2134,11 +2135,13 @@ def test_default_failure_markers_unchanged() -> None:
     """Only phrasings seen verbatim from a real or captured quota message are markers:
     guessing new ones would reap 401/5xx/unavailable screens as quota. Zen's real wording
     (captured 2026-11-26) joined the stub's old one, and the TUI's free-limit modal title
-    (real tail, 2026-11-27) joined both."""
+    (real tail, 2026-11-27) joined both, then Zen's daily-cap notice (real tails,
+    2026-11-29/30)."""
     assert DEFAULT_FAILURE_MARKERS == (
         QUOTA_MARKER,
         ZEN_FREE_LIMIT_MARKER,
         ZEN_MODAL_MARKER,
+        ZEN_DAILY_MARKER,
     )
 
 
@@ -2159,10 +2162,13 @@ def test_real_zen_free_limit_wording_matches_its_own_marker() -> None:
 # ---------------------------------------------------------------------------
 
 SRC_ROOT = Path(__file__).resolve().parent.parent / "src" / "herdr_routines"
-MARKER_LITERALS = frozenset({QUOTA_MARKER, ZEN_FREE_LIMIT_MARKER, ZEN_MODAL_MARKER})
+MARKER_LITERALS = frozenset(
+    {QUOTA_MARKER, ZEN_FREE_LIMIT_MARKER, ZEN_MODAL_MARKER, ZEN_DAILY_MARKER}
+)
 ZEN_SETTLED_SCREEN = "quota_zen_free_limit_settled_error"
 ZEN_RETRY_SCREEN = "quota_zen_free_limit_retry"
 ZEN_MODAL_SCREEN = "quota_zen_free_limit_modal_blocked"
+ZEN_DAILY_SCREEN = "quota_zen_daily_free_messages_blocked"
 
 
 def test_effective_failure_markers_contract() -> None:
@@ -2559,3 +2565,48 @@ def test_modal_marker_matches_no_non_quota_screen(fixture: str) -> None:
     screen = _opencode2_screen(fixture)
 
     assert matched_failure_marker(screen, (ZEN_MODAL_MARKER,), "") is None
+
+
+# ---------------------------------------------------------------------------
+# Issue 100: Zen's daily-cap notice (Pi, fitted-pr-review-5-20261129T130000Z, herdr status
+# `blocked`). The TUI prints "You've used today's free messages. They reset at <time>."
+# with neither the modal title nor either API wording, so three runs on 2026-11-29/30
+# ended failed/blocked and never reached fallback_model.
+# ---------------------------------------------------------------------------
+
+
+def test_real_zen_daily_notice_matches_only_the_daily_marker() -> None:
+    screen = _opencode2_screen(ZEN_DAILY_SCREEN)
+
+    for older in (QUOTA_MARKER, ZEN_FREE_LIMIT_MARKER, ZEN_MODAL_MARKER):
+        assert older not in screen
+    assert (
+        matched_failure_marker(screen, DEFAULT_FAILURE_MARKERS, "") == ZEN_DAILY_MARKER
+    )
+
+
+def test_blocked_settle_with_the_real_zen_daily_notice_is_quota_exhausted(
+    tmp_path: Path, _isolated_reports_dir: Path
+) -> None:
+    """Replays the real run: blocked on the daily-cap notice must be quota_exhausted, so
+    routine_flow retries on fallback_model."""
+    job = make_job(tmp_path, agent_kind="opencode")
+    screen = _opencode2_screen(ZEN_DAILY_SCREEN)
+    client = ScriptedClient(agent_status="blocked", visible_screen=screen)
+
+    outcome = execute_run(job, client, run_id="a-blocked-real-daily")  # type: ignore[arg-type]
+
+    assert outcome.state == "failed"
+    assert outcome.reason == "quota_exhausted"
+    assert outcome.final_agent_status == "blocked"
+    assert f"{ZEN_DAILY_MARKER!r}" in (outcome.error or "")
+
+
+@pytest.mark.parametrize(
+    "fixture",
+    ["http_401_settled_error", "http_500_retry", "model_unavailable", "normal_reply"],
+)
+def test_daily_marker_matches_no_non_quota_screen(fixture: str) -> None:
+    screen = _opencode2_screen(fixture)
+
+    assert matched_failure_marker(screen, (ZEN_DAILY_MARKER,), "") is None
