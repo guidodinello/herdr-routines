@@ -3097,12 +3097,15 @@ def _frontmatter(text: str) -> str:
 
 
 def test_issue_092_log_and_followup_watch_are_recorded() -> None:
-    """Criterion 9: issue 099 holds the week-long watch and is still open, 092's log
+    """Criterion 9: issue 099 holds the week-long watch and is not done (open, or blocked
+    to keep it out of the nightly pipeline), 092's log
     records the offline fix and the hand-off, and `ROADMAP.md` links both. Read from the
     working tree: CI checks out one commit, so a test that walks git history cannot see
     the commit it looks for (and a squash merge removes it anyway)."""
     issue_099 = (REPO_ROOT / ISSUE_099).read_text()
-    assert re.search(r"(?m)^status: open$", _frontmatter(issue_099)), issue_099
+    assert re.search(r"(?m)^status: (open|blocked)$", _frontmatter(issue_099)), (
+        issue_099
+    )
 
     log = (REPO_ROOT / ISSUE_092).read_text().split("## Log", 1)[1]
     # The entry names the offline fix and hands the week-long confirmation to 099.
