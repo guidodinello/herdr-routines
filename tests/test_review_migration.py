@@ -9,8 +9,6 @@ It drives `run_tick` over the real `deploy/jobs.d/` directory (so `defaults.yaml
 does on the Pi), a fake `gh` and two real local git origins.
 """
 
-from __future__ import annotations
-
 import dataclasses
 import re
 import shutil

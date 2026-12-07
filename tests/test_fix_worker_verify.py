@@ -4,8 +4,6 @@ Every test here drives `run_tick` against a real git repo whose PR branch is alr
 checked out in a retained worktree (what the pipeline orchestrator leaves behind), with a
 fake gh whose PR head and review threads the fake worker can change while it "runs"."""
 
-from __future__ import annotations
-
 import subprocess
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta

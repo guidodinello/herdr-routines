@@ -13,8 +13,6 @@ Every failure here is fail-open: an unreachable Herdr server or an unreadable
 state.json degrades to a warning, never a crash.
 """
 
-from __future__ import annotations
-
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass

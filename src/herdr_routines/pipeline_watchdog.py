@@ -52,8 +52,6 @@ pipeline-watchdog` directly, the same "cron-triggered systemd unit runs a CLI
 subcommand" shape `herdr-routines.timer` already uses for `tick`.
 """
 
-from __future__ import annotations
-
 import json
 import re
 import subprocess
@@ -131,7 +129,7 @@ def system_boot_epoch(proc_stat: Path = Path("/proc/stat")) -> float | None:
         for line in proc_stat.read_text().splitlines():
             if line.startswith("btime "):
                 return float(line.split()[1])
-    except (OSError, ValueError, IndexError):
+    except OSError, ValueError, IndexError:
         return None
     return None
 
@@ -597,7 +595,7 @@ def launch_resume(argv: list[str], *, timeout_s: float = 30.0) -> tuple[int, str
 def _read_state_json(path: Path) -> dict[str, object] | None:
     try:
         raw = json.loads(path.read_text())
-    except (OSError, json.JSONDecodeError):
+    except OSError, json.JSONDecodeError:
         return None
     return raw if isinstance(raw, dict) else None
 

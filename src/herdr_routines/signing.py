@@ -12,8 +12,6 @@ pipeline hosts there is no ``gpg.ssh.allowedSignersFile``, so ``%G?`` reports ``
 SSH-signed commits that GitHub verifies as valid.
 """
 
-from __future__ import annotations
-
 import subprocess
 import tempfile
 from pathlib import Path

@@ -7,8 +7,6 @@ against the real files: every issue file is linked from ROADMAP, and no ROADMAP
 entry that links an issue file restates its status or priority.
 """
 
-from __future__ import annotations
-
 import re
 from pathlib import Path
 

@@ -7,8 +7,6 @@ on, so a future regression cannot silently repoint plugin installs away from
 the ~/.config and ~/.local/state defaults that shell/systemd invocations use.
 """
 
-from __future__ import annotations
-
 import re
 import subprocess
 import tomllib

@@ -3,8 +3,6 @@
 11 tests, one per acceptance criterion, named exactly as the spec requires.
 """
 
-from __future__ import annotations
-
 import ast
 import inspect
 import textwrap
@@ -233,7 +231,6 @@ jobs:
 def test_job_kind_is_literal() -> None:
     """AC 6: Job.kind is typed Literal['routine', 'gated', 'pipeline'].
     Verified via runtime annotation check (mypy gate covers the static side)."""
-    # After from __future__ import annotations, annotations are strings; resolve them.
     kind_type = get_type_hints(Job)["kind"]
     assert get_origin(kind_type) is Literal, (
         f"Job.kind is not Literal, got: {kind_type}"

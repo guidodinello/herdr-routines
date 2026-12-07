@@ -31,8 +31,6 @@ the self-update notification (the path that still runs when the digest timer is 
 thing missing), and a section in the daily digest.
 """
 
-from __future__ import annotations
-
 import subprocess
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -83,7 +81,7 @@ def _probe(runner: Runner, argv: list[str], cwd: Path | None = None) -> str | No
             timeout=PROBE_TIMEOUT_S,
             check=False,
         )
-    except (subprocess.TimeoutExpired, OSError):
+    except subprocess.TimeoutExpired, OSError:
         return None
     if proc.returncode != 0:
         return None

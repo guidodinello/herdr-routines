@@ -21,8 +21,6 @@ Event-only by contract (spec criterion 10): no lock file, no clock, no history
 terminal-state writes. The timer that already schedules jobs stays the sole scheduler.
 """
 
-from __future__ import annotations
-
 import re
 import time
 from collections.abc import Callable, Collection, Mapping

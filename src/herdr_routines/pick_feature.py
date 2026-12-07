@@ -15,8 +15,6 @@ claim older than `LEASE_HOURS` becomes reclaimable once neither an open PR nor a
 in-flight pipeline run still references it — see `reclaim_stale_claims`.
 """
 
-from __future__ import annotations
-
 import json
 import re
 import subprocess
@@ -198,7 +196,7 @@ def open_pr_issue_ids(repo: Path) -> frozenset[int] | None:
             timeout=GH_TIMEOUT_SECONDS,
             check=False,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except OSError, subprocess.TimeoutExpired:
         return None
     if proc.returncode != 0:
         return None
@@ -292,7 +290,7 @@ def pipeline_open_pr_issue_ids(
                 continue
             try:
                 raw = json.loads(state_path.read_text())
-            except (OSError, json.JSONDecodeError):
+            except OSError, json.JSONDecodeError:
                 continue
             if not isinstance(raw, dict):
                 continue
@@ -357,7 +355,7 @@ def inflight_issue_ids(worktrees_root: Path, reports_dir: Path) -> frozenset[str
     ):
         try:
             raw = json.loads(state_path.read_text())
-        except (OSError, json.JSONDecodeError):
+        except OSError, json.JSONDecodeError:
             continue
         if not isinstance(raw, dict):
             continue

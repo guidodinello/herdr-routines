@@ -4,8 +4,6 @@
 `pipeline_watchdog`, so the two cannot disagree about the layout.
 """
 
-from __future__ import annotations
-
 from dataclasses import dataclass
 
 

@@ -7,8 +7,6 @@ FETCH_HEAD. Only `systemctl --user` is faked, through the same `runner=` seam th
 uses for git — `FakeSystemctl` answers `systemctl` and passes `git` through.
 """
 
-from __future__ import annotations
-
 import shutil
 import subprocess
 from datetime import UTC, datetime, timedelta

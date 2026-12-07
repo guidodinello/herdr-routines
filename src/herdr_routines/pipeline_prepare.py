@@ -19,8 +19,6 @@ The non-`ok` paths write the terminal report themselves, in the same shape
 usual later tick instead of waiting out the deadline.
 """
 
-from __future__ import annotations
-
 import json
 import os
 import tempfile

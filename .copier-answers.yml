@@ -5,5 +5,5 @@ branch: main
 dev_style: groups
 include_tests: true
 locked: true
-python_version: '3.13'
+python_version: '3.14'
 release: false

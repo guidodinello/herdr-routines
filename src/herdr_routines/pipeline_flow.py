@@ -4,8 +4,6 @@ and classify a finished run from its report.
 Split out of `tick.py` (issue 060).
 """
 
-from __future__ import annotations
-
 import json
 import re
 import subprocess
@@ -115,7 +113,7 @@ def _pipeline_stage_independence_issue(bare_run_id: str) -> str | None:
         return None
     try:
         raw = json.loads(state_path.read_text())
-    except (OSError, json.JSONDecodeError):
+    except OSError, json.JSONDecodeError:
         return None
     return validate_stage_sessions(raw) if isinstance(raw, dict) else None
 

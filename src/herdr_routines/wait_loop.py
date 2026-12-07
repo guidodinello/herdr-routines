@@ -18,8 +18,6 @@ contract and a zero-arg callback cannot be composed with it. `scan` below wraps 
 it fires the hook, then does the marker scan, on every poll.
 """
 
-from __future__ import annotations
-
 import logging
 import time
 from collections.abc import Callable, Sequence
@@ -245,7 +243,7 @@ def drain_opencode_background(
         if scan is not None and busy:
             try:
                 screen = client.agent_read_visible(target)
-            except (HerdrCliError, OSError):
+            except HerdrCliError, OSError:
                 screen = ""
             marker = scan(screen)
             if marker is not None:

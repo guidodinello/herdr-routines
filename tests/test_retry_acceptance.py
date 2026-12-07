@@ -3,8 +3,6 @@ across ticks. One test per `## Acceptance criteria` item, named exactly as the s
 requires. The feature is not implemented yet, so these tests fail for the right reason.
 """
 
-from __future__ import annotations
-
 import inspect
 import sys
 import warnings

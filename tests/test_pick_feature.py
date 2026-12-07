@@ -1,7 +1,5 @@
 """Tests for `herdr-routines pick-feature` (docs/process/README.md convention)."""
 
-from __future__ import annotations
-
 import inspect
 import io
 import json

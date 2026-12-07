@@ -3,8 +3,6 @@
 Covers criteria 1, 4, 7, 8, 10, 12, 14, 15, 16. No herdr server, no gh, no git.
 """
 
-from __future__ import annotations
-
 import json
 import warnings
 from collections.abc import Mapping

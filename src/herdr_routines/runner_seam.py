@@ -36,8 +36,6 @@ seam module and the annotation free of `Any`, same precedent as
 `herdr._subprocess_runner`.
 """
 
-from __future__ import annotations
-
 import subprocess
 from typing import Literal, Protocol
 

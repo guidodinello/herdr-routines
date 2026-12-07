@@ -11,8 +11,6 @@ check is a floor: it catches a field nobody reads under any owner, which is how 
 unwired block looks.
 """
 
-from __future__ import annotations
-
 import ast
 import dataclasses
 from pathlib import Path

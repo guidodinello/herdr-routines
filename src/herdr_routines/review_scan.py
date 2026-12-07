@@ -9,8 +9,6 @@ per-target attempt budget), caps to ``max_targets_per_run`` newest-last, and ren
 aggregate report.
 """
 
-from __future__ import annotations
-
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime

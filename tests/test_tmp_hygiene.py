@@ -10,8 +10,6 @@ Covers all acceptance criteria from spec v2:
 7. test_tmp_hygiene_config_and_docs, test_tmp_hygiene_defaults_block_reaches_routines_config
 """
 
-from __future__ import annotations
-
 import os
 import time
 from datetime import UTC, datetime

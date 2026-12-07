@@ -9,8 +9,6 @@ Pure by construction — no herdr, no gh, no git, no subprocess, no clock reads
 (callers pass ``now``). The only I/O is the two files a caller hands it.
 """
 
-from __future__ import annotations
-
 import hashlib
 import json
 import os
@@ -186,7 +184,7 @@ def load_findings_manifest_full(path: Path) -> FindingsManifest | None:
         return None
     try:
         raw = json.loads(text)
-    except (ValueError, TypeError):
+    except ValueError, TypeError:
         return None
     if not isinstance(raw, dict):
         return None
@@ -476,7 +474,7 @@ def load_ledger(path: Path) -> Ledger | None:
         return None
     try:
         raw = json.loads(text)
-    except (ValueError, TypeError):
+    except ValueError, TypeError:
         return None
     if not isinstance(raw, dict) or raw.get("version") != 1:
         return None

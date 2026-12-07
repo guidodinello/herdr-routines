@@ -68,8 +68,6 @@ back as a non-zero git (see `_git`), so a degraded link is a `SelfUpdateResult` 
 a notification rather than a traceback out of `_cmd_self_update`.
 """
 
-from __future__ import annotations
-
 import json
 import os
 import re
@@ -414,7 +412,7 @@ def read_rejected(state_path: Path) -> tuple[str | None, str | None]:
     """(last_rejected_sha, reason), or (None, None) when there is no usable state."""
     try:
         payload = json.loads(state_path.read_text())
-    except (OSError, json.JSONDecodeError):
+    except OSError, json.JSONDecodeError:
         return None, None
     if not isinstance(payload, dict):
         return None, None

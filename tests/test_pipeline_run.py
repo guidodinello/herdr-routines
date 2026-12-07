@@ -19,8 +19,6 @@ What *is* faked: the Herdr server (agents, panes, session ids) and `gh` (PR crea
 PR view). Neither can be exercised for real from a test, and both have a seam already.
 """
 
-from __future__ import annotations
-
 import json
 import os
 import re

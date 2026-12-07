@@ -1,7 +1,5 @@
 """Tests for the out-of-tree pick-feature claim store (issue 041)."""
 
-from __future__ import annotations
-
 import fcntl
 import logging
 import multiprocessing

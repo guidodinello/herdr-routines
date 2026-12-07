@@ -10,8 +10,6 @@ in `herdr_routines`; the mypy command itself stays with the required typecheck C
 job, as in test_ci_check_script.py and test_gates.py.
 """
 
-from __future__ import annotations
-
 import ast
 import inspect
 import subprocess
@@ -80,16 +78,14 @@ def test_runner_seam_is_a_leaf_module_defining_both_protocols() -> None:
     module_path = Path(seam.__file__)
     tree = ast.parse(module_path.read_text(encoding="utf-8"))
 
-    # Leaf: imports only subprocess, typing and collections.abc (plus the standard
-    # `from __future__ import annotations` prologue) — nothing from herdr_routines, so
-    # gates (which imports auto_fix) and auto_fix (which cannot import gates) can both
-    # consume the one home without a cycle.
+    # Leaf: imports only subprocess, typing and collections.abc — nothing from
+    # herdr_routines, so gates (which imports auto_fix) and auto_fix (which cannot
+    # import gates) can both consume the one home without a cycle.
     imported = _imports(tree)
     assert imported <= {
         "subprocess",
         "typing",
         "collections.abc",
-        "__future__",
     }, imported
 
     # Both shapes live side by side in the one module, each a typing.Protocol, and the

@@ -18,8 +18,6 @@ leaks only): this is state-dir retention with a different safety predicate — a
 pipeline run's files are protected regardless of age.
 """
 
-from __future__ import annotations
-
 import time
 from dataclasses import dataclass
 from pathlib import Path

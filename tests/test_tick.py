@@ -1,8 +1,6 @@
 """Tests for tick.py's live-agent safety net (see docs/plan-v1.md §4) and for run_tick's
 TickOutcome.any_job_failed — what `_cmd_tick` (cli.py) maps to the process exit code."""
 
-from __future__ import annotations
-
 import json
 import os
 import subprocess

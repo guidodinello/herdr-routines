@@ -2,8 +2,6 @@
 this tests command *construction* and response *handling* against the real API shapes recorded
 in tests/fixtures/api-schema.json and observed live output (see docs/plan-v1.md §7)."""
 
-from __future__ import annotations
-
 import json
 import logging
 import subprocess

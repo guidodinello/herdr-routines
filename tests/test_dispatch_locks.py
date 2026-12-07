@@ -15,8 +15,6 @@ faked, with job A's run parked on a threading.Event so its dispatch is genuinely
 open when the contender fires.
 """
 
-from __future__ import annotations
-
 import threading
 from datetime import datetime, timedelta
 from pathlib import Path

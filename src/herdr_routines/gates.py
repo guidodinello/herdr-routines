@@ -14,8 +14,6 @@ pytest) is not a CLI stage and no prompt carries it any more: since issue 059 st
 runs ``scripts/ci-check.sh`` (CI's own commands) in code before the PR, with a fix loop.
 """
 
-from __future__ import annotations
-
 import re
 import subprocess
 import time

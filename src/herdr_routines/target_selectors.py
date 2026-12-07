@@ -15,8 +15,6 @@ Every network call goes through the injected `GhClient`, which bounds each call 
 timeout. The one non-gh call is the local `git remote get-url origin` lookup.
 """
 
-from __future__ import annotations
-
 import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass

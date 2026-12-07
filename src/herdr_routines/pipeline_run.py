@@ -34,8 +34,6 @@ not recognise to `interrupted_unknown`, so a `done`-flavoured vocabulary would f
 successful night as interrupted.
 """
 
-from __future__ import annotations
-
 import ast
 import json
 import os
@@ -1816,7 +1814,7 @@ def _opencode_service_running() -> bool:
             timeout=OPENCODE_EXPORT_TIMEOUT_S,
             check=False,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except OSError, subprocess.TimeoutExpired:
         return False
     return proc.returncode == 0 and proc.stdout.strip().startswith("http")
 

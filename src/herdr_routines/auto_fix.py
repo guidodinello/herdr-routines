@@ -5,8 +5,6 @@ Pure-ish module: no subprocess except via injected GhClient, so unit-testable wi
 frozen now and fixture history. See docs/pipeline/runs/20260829T050025Z/spec.md.
 """
 
-from __future__ import annotations
-
 import hashlib
 import json
 import logging

@@ -5,8 +5,6 @@ _cmd_tick's exit code (must go non-zero when a job's run genuinely fails, so sys
 unit "failed" rather than always reporting success).
 """
 
-from __future__ import annotations
-
 import argparse
 import json
 import os

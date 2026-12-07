@@ -24,14 +24,14 @@ repos:
         args: [--assume-in-merge]
       - id: check-added-large-files
       - id: debug-statements
-        language_version: python3.13
+        language_version: python3.14
 
   - repo: https://github.com/asottile/pyupgrade
     rev: v3.22.0
     hooks:
       - id: pyupgrade
-        args: [--py313-plus]
-        language_version: python3.13 # pyupgrade >=3.22 needs >=3.11; system python3 is 3.10
+        args: [--py314-plus]
+        language_version: python3.14 # pyupgrade >=3.22 needs >=3.11; system python3 is 3.10
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
     rev: v0.17.6

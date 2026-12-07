@@ -3,8 +3,6 @@ handle zero live agents gracefully, cross-reference in-progress pipeline state.j
 stage indicators instead of bare names, and stay strictly read-only. Mirrors the fake-client /
 fake-CommandRunner patterns of test_tick.py / test_herdr.py."""
 
-from __future__ import annotations
-
 import hashlib
 import json
 from pathlib import Path

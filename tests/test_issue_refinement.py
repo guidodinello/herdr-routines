@@ -6,8 +6,6 @@ selection + the "already refined" guard, the loop cap, frontmatter validation,
 the job file through the real config validator, and pipeline independence.
 """
 
-from __future__ import annotations
-
 import argparse
 import json
 import re

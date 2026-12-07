@@ -1,8 +1,6 @@
 """Post-run verify gates (issue 071), driven through the real entry points: `execute_run`,
 the tick's routine path and `herdr-routines run`, not only the gate functions."""
 
-from __future__ import annotations
-
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path

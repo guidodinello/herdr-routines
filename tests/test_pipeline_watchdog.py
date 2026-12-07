@@ -4,8 +4,6 @@ overrun alone is sanctioned behavior for a live orchestrator draining an in-flig
 worker (see `pipeline_watchdog.py`'s module docstring). Mirrors the fake-client patterns
 of test_tick.py / test_ps.py."""
 
-from __future__ import annotations
-
 import json
 import os
 import re

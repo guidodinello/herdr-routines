@@ -1,8 +1,6 @@
 """Tests for runner.py's orchestration, against a fake HerdrClient (tier 2 — no `herdr` binary
 involved). See docs/plan-v1.md §7."""
 
-from __future__ import annotations
-
 import ast
 import inspect
 import json

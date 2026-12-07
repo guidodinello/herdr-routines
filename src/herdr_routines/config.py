@@ -12,8 +12,6 @@ Supports two config layouts:
   directory over file when both exist.
 """
 
-from __future__ import annotations
-
 import os
 import re
 import warnings

@@ -5,8 +5,6 @@ exercised: the version must be printed to stdout with exit code 0 before any
 subcommand dispatch, config loading, or Herds server contact.
 """
 
-from __future__ import annotations
-
 import importlib.metadata
 import os
 import re
