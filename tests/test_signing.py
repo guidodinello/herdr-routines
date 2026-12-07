@@ -5,8 +5,6 @@ Real git against a real bare origin, signing with a real throwaway SSH key: what
 is that the commits on *origin* end up carrying a signature, which a fake cannot show.
 """
 
-from __future__ import annotations
-
 import shutil
 import subprocess
 from pathlib import Path

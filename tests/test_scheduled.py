@@ -3,8 +3,6 @@ show every jobs.yaml job with its next-fire time (reusing schedule.py's croniter
 enumeration) and must surface disabled jobs marked DISABLED rather than omitting them — the
 concrete `herdr-pr-review` disable case from the spec."""
 
-from __future__ import annotations
-
 from datetime import UTC, datetime
 from pathlib import Path
 

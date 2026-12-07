@@ -12,8 +12,6 @@ timeout). A probe that errors or times out is a failed gate, never an exception 
 a pass.
 """
 
-from __future__ import annotations
-
 import logging
 import re
 import subprocess
@@ -135,7 +133,7 @@ def review_posted(ctx: VerifyContext) -> GateVerdict:
     if target is None:
         try:
             target = parse_declared_target(ctx.report_path.read_text())
-        except (OSError, UnicodeDecodeError):
+        except OSError, UnicodeDecodeError:
             target = None
     if target is None:
         return _fail(REASON_TARGET_UNDECLARED)
@@ -391,7 +389,7 @@ def report_wellformed(ctx: VerifyContext) -> GateVerdict:
     work, never a substitute for a real gate."""
     try:
         text = ctx.report_path.read_text()
-    except (OSError, UnicodeDecodeError):
+    except OSError, UnicodeDecodeError:
         return _fail("report_unreadable")
     if not text.strip():
         return _fail("report_empty")

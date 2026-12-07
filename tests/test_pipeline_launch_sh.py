@@ -9,8 +9,6 @@ PATH the same way the script builds its own PATH â€” under `$HOME/.local/bin` â€
 script hardcodes its own PATH rather than trusting the caller's.
 """
 
-from __future__ import annotations
-
 import json
 import os
 import re

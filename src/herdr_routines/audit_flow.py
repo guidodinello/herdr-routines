@@ -4,8 +4,6 @@ the last report, and dispatch a fix worker for the new ones.
 Split out of `tick.py` (issue 060).
 """
 
-from __future__ import annotations
-
 import os
 import shutil
 import subprocess

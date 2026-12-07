@@ -6,8 +6,6 @@ for real rather than stubbed. The no-server test additionally spies on every sub
 and blocks sockets/HerdrClient to prove the command is pure git + filesystem.
 """
 
-from __future__ import annotations
-
 import json
 import os
 import shutil

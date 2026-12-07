@@ -6,8 +6,6 @@ exactly one place — an explicit `prune` invocation. Most of what follows is ab
 second half: what gets deleted, what must not, and what happens when one entry misbehaves.
 """
 
-from __future__ import annotations
-
 import json
 import os
 import re

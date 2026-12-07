@@ -2,8 +2,6 @@
 builder and the job loader's ``prompt`` / ``fix_prompt``. The PR lister rejects a PR
 with no login instead of carrying an absent author."""
 
-from __future__ import annotations
-
 import warnings
 from pathlib import Path
 from typing import Any

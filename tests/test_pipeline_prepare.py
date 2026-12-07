@@ -8,8 +8,6 @@ workspace is needed (AC 8: the sync/pick/state paths are Herdr-free, and the two
 sites that do need it are injected).
 """
 
-from __future__ import annotations
-
 import json
 import os
 import shutil

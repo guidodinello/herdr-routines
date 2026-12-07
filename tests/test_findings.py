@@ -3,8 +3,6 @@
 Covers criteria 2, 3, 5, 6, 9, 11, 13. No herdr server, no gh, no git.
 """
 
-from __future__ import annotations
-
 import json
 from datetime import UTC, datetime
 from pathlib import Path

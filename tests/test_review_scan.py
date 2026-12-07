@@ -7,8 +7,6 @@ fan-out (issue 076: ``dispatch_occurrence`` → ``_run_routine_targets``, which 
 ``kind: review`` job loads as) against real local git repos and an in-memory ``gh``.
 """
 
-from __future__ import annotations
-
 import dataclasses
 import re
 import subprocess

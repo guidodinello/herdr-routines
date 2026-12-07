@@ -19,8 +19,6 @@ tracked file in a checkout this process doesn't own. 040's
 the entry in place — no new storage.
 """
 
-from __future__ import annotations
-
 import fcntl
 import json
 import logging

@@ -10,8 +10,6 @@ file behind, so nothing is ever lost by rotating. Every read goes through `read_
 which spans the rolls, so no caller has to know they exist.
 """
 
-from __future__ import annotations
-
 import fcntl
 import json
 import os
@@ -469,7 +467,7 @@ def _read_file(path: Path) -> list[HistoryRecord]:
                     continue
                 try:
                     records.append(HistoryRecord.from_dict(json.loads(line)))
-                except (json.JSONDecodeError, KeyError, ValueError):
+                except json.JSONDecodeError, KeyError, ValueError:
                     log.warning("skipping unparseable history line %s:%d", path, lineno)
     except OSError as e:
         log.warning("skipping unreadable history file %s: %s", path, e)

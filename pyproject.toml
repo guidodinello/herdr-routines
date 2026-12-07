@@ -3,7 +3,7 @@ name = "herdr-routines"
 version = "0.1.0"
 description = "A cron-style scheduler that drives Herdr to run coding agents unattended"
 readme = "README.md"
-requires-python = ">=3.13"
+requires-python = ">=3.14"
 dependencies = [
     "pyyaml==6.0.3",
     "croniter==7.0.0",
@@ -44,7 +44,7 @@ extend-exclude = ["docs"]
 "vulture_whitelist.py" = ["B018"]
 
 [tool.mypy]
-python_version = "3.13"
+python_version = "3.14"
 files = ["src", "tests"]
 mypy_path = "src"
 # Applies to tests too, so dead ignores cannot accumulate outside the strict src override.

@@ -5,8 +5,6 @@ own copy of a shared collaborator (`RealGhClient`, `ensure_repo`, `subprocess`, 
 replacing one for a whole tick means replacing it in every module that binds it.
 """
 
-from __future__ import annotations
-
 from types import ModuleType
 
 import pytest

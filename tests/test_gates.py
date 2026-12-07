@@ -5,8 +5,6 @@ stricter, case-normalised gate `self-update` puts in front of a commit it is abo
 deploy (spec 20260929T050000Z finding F5).
 """
 
-from __future__ import annotations
-
 from collections.abc import Mapping, Sequence
 
 from herdr_routines.auto_fix import GhClient, PostedBody, RealGhClient, ReviewSearch

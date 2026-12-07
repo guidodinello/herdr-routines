@@ -2,8 +2,6 @@
 no background subagent left. Real response shapes below were recorded on the Pi
 (opencode 2.4.1) on 2026-11-25; see docs/process/issues/094-*.md."""
 
-from __future__ import annotations
-
 import json
 import logging
 from collections.abc import Callable

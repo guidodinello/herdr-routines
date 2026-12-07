@@ -5,8 +5,6 @@ The audit and fix phases run against a real git repository, so worktree creation
 removal are the real `git worktree` commands; only herdr is faked.
 """
 
-from __future__ import annotations
-
 import json
 import subprocess
 from collections.abc import Callable, Mapping

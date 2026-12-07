@@ -4,8 +4,6 @@ Every test drives a real entry point (`cli.main` / `run_tick`); only the agent r
 (`tick.execute_run`), `gh` and the herdr client are faked.
 """
 
-from __future__ import annotations
-
 import subprocess
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta

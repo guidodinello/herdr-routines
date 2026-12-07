@@ -8,8 +8,6 @@ state (and the time that terminal record was written) comes from
 `history.last_terminal_run`.
 """
 
-from __future__ import annotations
-
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path

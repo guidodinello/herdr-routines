@@ -9,8 +9,6 @@ cycles behind them (`_run_routine_targets` / `_run_one_target`, `_audit_cycle` /
 reusing the fakes of `test_review_scan` and `test_audit_dispatch`.
 """
 
-from __future__ import annotations
-
 import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass

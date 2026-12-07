@@ -4,8 +4,6 @@ PR when they fail.
 Split out of `tick.py` (issue 060).
 """
 
-from __future__ import annotations
-
 import subprocess
 from datetime import datetime
 from pathlib import Path

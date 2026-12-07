@@ -2,8 +2,6 @@
 when there is nothing. The behaviour tests go through `run_tick` and `cli.main`, so they
 fail when the wiring is broken, not only when a selector function is."""
 
-from __future__ import annotations
-
 import argparse
 import subprocess
 from dataclasses import replace

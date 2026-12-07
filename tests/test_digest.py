@@ -2,8 +2,6 @@
 only, must show a never-run job rather than omitting it, and must show "no jobs" rather
 than crashing on an empty config."""
 
-from __future__ import annotations
-
 from datetime import UTC, datetime
 from pathlib import Path
 

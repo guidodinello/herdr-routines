@@ -4,8 +4,6 @@ opencode directories. See docs/process/issues/027-tmp-hygiene.md.
 Pure filesystem — no herdr/subprocess except the optional diagnosis helpers in runner.py.
 """
 
-from __future__ import annotations
-
 import logging
 import os
 import shutil
@@ -113,7 +111,7 @@ def reap_tmp(
 
         try:
             fresh = _is_fresh(entry, cutoff)
-        except (OSError, _WalkIncomplete):
+        except OSError, _WalkIncomplete:
             errors += 1
             continue
 

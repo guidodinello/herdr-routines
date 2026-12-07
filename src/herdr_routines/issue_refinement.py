@@ -31,8 +31,6 @@ be re-refined. Any ``gh`` failure fails *safe* — no pick that run — never
 fail-open into a duplicate PR every night of a GitHub outage.
 """
 
-from __future__ import annotations
-
 import json
 import re
 import subprocess
@@ -191,7 +189,7 @@ def existing_issue_titles(issues_dir: Path) -> list[str]:
     for path in sorted(issues_dir.glob("*.md")):
         try:
             fm = read_frontmatter(path.read_text())
-        except (OSError, ValueError):
+        except OSError, ValueError:
             continue
         title = fm.get("title")
         if isinstance(title, str):

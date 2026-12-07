@@ -4,8 +4,6 @@ results, worktree helpers and agent-liveness probes. Imports no flow module.
 Split out of `tick.py` (issue 060).
 """
 
-from __future__ import annotations
-
 import re
 import subprocess
 from dataclasses import dataclass
@@ -220,7 +218,7 @@ def _is_valid_branch_name(ref: str) -> bool | None:
             timeout=_REF_CHECK_TIMEOUT_S,
             check=False,
         )
-    except (subprocess.TimeoutExpired, OSError):
+    except subprocess.TimeoutExpired, OSError:
         return None
     return proc.returncode == 0
 

@@ -40,8 +40,6 @@ Contract pinned for the stage-4 implementation:
   is not a git checkout, or an alias is duplicated.
 """
 
-from __future__ import annotations
-
 import importlib
 import json
 import re

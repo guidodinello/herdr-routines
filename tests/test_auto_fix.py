@@ -3,8 +3,6 @@ and tick integration. Maps 1:1 to the acceptance criteria in
 docs/pipeline/runs/20260829T050025Z/spec.md.
 """
 
-from __future__ import annotations
-
 import ast
 import inspect
 import json

@@ -6,8 +6,6 @@ or touching disk. See test_schedule.py for the cases that actually matter (never
 grace window, latest-occurrence-only, DST fall-back).
 """
 
-from __future__ import annotations
-
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import Enum

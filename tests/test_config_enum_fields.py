@@ -5,8 +5,6 @@ TypeError before the ConfigError was reached, and `validate` / `tick` ended in a
 that named no job and no key.
 """
 
-from __future__ import annotations
-
 from pathlib import Path
 
 import pytest

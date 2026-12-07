@@ -68,8 +68,8 @@ jobs:
           cache-dependency-glob: "uv.lock"
           # Must match language_version in .pre-commit-config.yaml, or uv
           # builds the venv on the newest allowed Python and pre-commit
-          # can't find python3.13.
-          python-version: "3.13"
+          # can't find python3.14.
+          python-version: "3.14"
 
       - name: Install dependencies
         run: uv sync --locked --dev

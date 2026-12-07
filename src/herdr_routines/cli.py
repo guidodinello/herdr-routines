@@ -7,8 +7,6 @@ sweep over the other subparsers.
 See docs/plan-v1.md §5 and docs/pipeline/runs/20260825T070012Z/spec.md for the two
 read-only visibility commands."""
 
-from __future__ import annotations
-
 import argparse
 import importlib.metadata
 import json

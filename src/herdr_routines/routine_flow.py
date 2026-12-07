@@ -5,8 +5,6 @@ runs one attempt, so a tick never holds a lock while waiting for a backoff.
 Split out of `tick.py` (issue 060).
 """
 
-from __future__ import annotations
-
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path

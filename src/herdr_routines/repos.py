@@ -9,8 +9,6 @@ regardless of whether the job's checkout is managed or a pre-existing local clon
 pipeline's ``$REPO_PARENT``, which is outside the job-dispatch path.
 """
 
-from __future__ import annotations
-
 import fcntl
 import hashlib
 import os

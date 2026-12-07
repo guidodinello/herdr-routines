@@ -16,8 +16,6 @@ the spec's criterion 21 asks for:
   git change, exit 0 — as carefully as the positive.
 """
 
-from __future__ import annotations
-
 import fcntl
 import json
 import os

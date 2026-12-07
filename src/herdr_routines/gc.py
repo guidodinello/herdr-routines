@@ -5,8 +5,6 @@ HerdrClient, no socket — the command must stay usable with no Herdr server run
 (spec.md §No Herdr server required).
 """
 
-from __future__ import annotations
-
 import json
 import math
 import re
@@ -287,7 +285,7 @@ def check_inflight(
     ):
         try:
             raw = json.loads(state_path.read_text())
-        except (OSError, json.JSONDecodeError):
+        except OSError, json.JSONDecodeError:
             continue
         if not isinstance(raw, dict):
             continue

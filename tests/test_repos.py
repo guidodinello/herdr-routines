@@ -1,7 +1,5 @@
 """Tests for repos.py: clone-if-missing, fetch+ff, failure paths, explicit repo unchanged."""
 
-from __future__ import annotations
-
 import io
 import subprocess
 from dataclasses import replace

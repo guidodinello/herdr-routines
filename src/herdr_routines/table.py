@@ -1,8 +1,6 @@
 """Minimal stdlib fixed-width table rendering shared by the read-only visibility commands
 (`ps`, `scheduled`). No new runtime dependencies — see spec 20260825T070012Z §Risks."""
 
-from __future__ import annotations
-
 # Long branch/pane/run ids are truncated rather than allowed to stretch a column past
 # what `herdr notification --body` can usefully show; `--json` output is never truncated.
 MAX_CELL_WIDTH = 48

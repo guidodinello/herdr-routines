@@ -32,8 +32,6 @@ Behaviour/record helpers come from `tests/test_github_event.py` so both mechanis
 pinned against identical fakes and read seams.
 """
 
-from __future__ import annotations
-
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any

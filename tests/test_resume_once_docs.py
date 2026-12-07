@@ -6,8 +6,6 @@ These read the files at their real paths on purpose — a docstring or design pa
 whose wording drifts back to "never resumes" is exactly the failure the acceptance
 criterion exists to catch, and no fixture can stand in for the wording."""
 
-from __future__ import annotations
-
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]

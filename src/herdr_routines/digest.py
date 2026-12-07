@@ -19,8 +19,6 @@ message read every morning. It is not the only place drift is reported — the d
 timer was itself the unit missing on the Pi — so self-update reports it too.
 """
 
-from __future__ import annotations
-
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta

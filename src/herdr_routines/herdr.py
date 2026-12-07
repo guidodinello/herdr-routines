@@ -6,8 +6,6 @@ here parses stdout beyond JSON — IDs are always read from the response, never 
 Herdr's own SKILL.md guidance.
 """
 
-from __future__ import annotations
-
 import json
 import logging
 import os
@@ -84,7 +82,7 @@ def mark_opencode_highlights_seen(version: str) -> bool:
     path = opencode_highlights_path()
     try:
         state = json.loads(path.read_text())
-    except (FileNotFoundError, ValueError):
+    except FileNotFoundError, ValueError:
         state = {}
     if not isinstance(state, dict):
         state = {}
@@ -795,7 +793,7 @@ class HerdrClient:
             if on_poll is not None:
                 try:
                     screen = self.agent_read_visible(target)
-                except (HerdrCliError, OSError):
+                except HerdrCliError, OSError:
                     # agent_read_visible already returns "" on CLI failures; this also covers
                     # a vanished herdr binary / dead server surfacing as OSError.
                     screen = ""

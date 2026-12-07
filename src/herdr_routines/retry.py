@@ -6,8 +6,6 @@ intervals (`TICK_INTERVAL_SECONDS`), so a retry costs a later tick rather than b
 the current one on a sleep while the global lock is held.
 """
 
-from __future__ import annotations
-
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Literal

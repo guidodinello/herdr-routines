@@ -22,8 +22,6 @@ Contract notes for the implementer (deliberate, from the spec):
   `reason: gate_failed` plus `event_id`.
 """
 
-from __future__ import annotations
-
 import re
 import subprocess as _sp
 from collections.abc import Mapping, Sequence

@@ -2,8 +2,6 @@
 lock, run each under its own job dispatch lock (issue 079), write history. This is what `herdr-routines tick` calls. See docs/plan-v1.md §3/§4.
 """
 
-from __future__ import annotations
-
 import fcntl
 import os
 from collections.abc import Callable, Generator, Iterable

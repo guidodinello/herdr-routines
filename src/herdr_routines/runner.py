@@ -3,8 +3,6 @@ result, and writes the terminal history record. See docs/plan-v1.md §6 for the 
 contract and the post-run verification rationale.
 """
 
-from __future__ import annotations
-
 import logging
 import subprocess
 import time
@@ -146,7 +144,7 @@ def diagnose_tmp() -> TmpDiagnosis:
                         diagnosis["tmp_full"] = True
                 except ValueError:
                     pass
-    except (OSError, subprocess.TimeoutExpired):
+    except OSError, subprocess.TimeoutExpired:
         diagnosis["df_tmp"] = "(unavailable)"
     # Size breakdown of the known /tmp offenders. Done with an iterdir tally rather
     # than `du` in a subprocess: the glob patterns would never expand without a
@@ -622,7 +620,7 @@ def _start_agent_reaping_stale_collision(
             raise
         try:
             stale = client.sticky_agent_pane(agent_name)
-        except (HerdrCliError, OSError):
+        except HerdrCliError, OSError:
             stale = None
         if stale is None:
             raise
