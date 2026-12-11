@@ -5,7 +5,7 @@ description = "A cron-style scheduler that drives Herdr to run coding agents una
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
-    "pyyaml==6.0.3",
+    "pyyaml==6.0.4",
     "croniter==7.0.0",
     # Pinned to a commit. To bump: change the SHA, run `uv lock`, commit both files.
     "logger @ git+https://github.com/guidodinello/logger.git@40c706a642edc5102144cf1ae5de187dde2d1c41",
