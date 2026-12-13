@@ -27,8 +27,11 @@ Pi evidence, 2026-11-30 → 2026-12-13 (read-only, `history.jsonl` and the repor
   posts nothing is a failed run". The weak model skipped it anyway, on the clean path.
 - The `no_report` is `fitted-pr-review-fallback-20261208T150027Z` (2439 s, status `done`,
   no report written).
-- #1448 had a COMMENTED review from `guidodinello` at 2026-12-12T13:20Z and was merged.
-  Which run posted it was not checked.
+- #1448 had a COMMENTED review from `guidodinello` at 2026-12-12T13:20Z and was merged. That
+  review came from `fitted-pr-review-5-fallback-20261212T130034Z` (`done`, `review_posted`
+  passed), the same fallback model succeeding on the next day's run. Issue
+  [101](101-oldest-unreviewed-pr-skip-labels.md) covers the other half of #1448's three
+  review runs: a release PR should not be reviewed at all.
 
 The same fallback model failed the same way on the pipeline: issue 098 records it building
 the `gh api .../reviews` call by hand, mistyping the head SHA twice and then looping. 098
