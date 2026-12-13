@@ -1,7 +1,7 @@
 ---
 id: "099"
 title: "Watch a week of scheduled runs for agent_prompt_stalled after an opencode 2 start"
-status: blocked
+status: done
 priority: low
 area: infra
 ---
@@ -54,3 +54,19 @@ rather than claimed by the code run.
     one. The log line does not record the error code, so whether it was a not-ready
     session cannot be told. Count this as a possible absorbed stall on the routine path,
     not on the pipeline path.
+- **2026-12-13**: closing check on the Pi (read-only), window 2026-11-30 → 2026-12-13
+  (14 days of scheduled runs, after the 11-30 check above):
+  - `history.jsonl`: 922 records in the window; `agent_prompt_stalled` in the window: 0
+    (the file's only two are the August ones). 28 agent runs (records with a final agent
+    status): 16 `done`, 7 `quota_exhausted`, 2 `blocked`, 2 `verify_failed:review_posted`,
+    1 `no_report`. `agent_start_failed`: 0.
+  - `herdr-routines.log*` (read with `grep -a`, the log has binary bytes): 0
+    `agent_prompt_stalled` lines since 11-30, and 1 `retrying prompt` line, the
+    `issue-refinement` run of 2026-11-30 22:00 already recorded above. No new absorbed
+    stall.
+  - None of the failures in the window is a prompt stall: 7 `quota_exhausted` (fast-failed
+    and handed to the fallback), 2 `blocked` (both `fitted-pr-review` on 2026-11-30, cause
+    not inspected here), and 3 fallback-model review runs (2 `review_posted`, 1
+    `no_report`).
+  Closing: two weeks with no stall on an opencode start and a single possibly absorbed retry
+  on the routine path. Set to `status: done`; the readiness gate from issue 092 stays the fix.
