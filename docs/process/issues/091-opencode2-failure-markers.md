@@ -92,3 +92,21 @@ falling back, which is the failure mode `fallback_model` exists to prevent.
   only changes its reason to `quota_exhausted` and skips the nudge. The scan is limited to
   opencode agents and skipped when `failure_markers` is empty. The pipeline launcher's
   default markers now come from `runner.DEFAULT_FAILURE_MARKERS` too.
+- **2026-12-13**: real quota tails from the Pi still match the markers, no change needed.
+  `fitted-pr-review` ended `failed (quota_exhausted)` after about 38 s with herdr status
+  `blocked` on both 2026-12-11 (`fitted-pr-review-20261211T150000Z`) and 2026-12-12
+  (`fitted-pr-review-20261212T150000Z`), and each started its fallback run (the 12-11
+  fallback's screen shows Laguna XS 2.1 on NVIDIA, the configured `fallback_model`).
+  The 12-11 tail shows the "Free limit reached" modal ("You've used today's free messages.
+  Resets at 9:30 PM."); the 12-12 tail has only the daily-cap line ("You've used today's free
+  messages. They reset at 9:55 PM.") and no modal, so on that day it was the
+  `"You've used today's free messages"` marker (issue 100) that matched. Seven runs since
+  11-30 ended `quota_exhausted`; two tails were inspected.
+  Separate from quota detection: on 2026-12-11 both fallback review runs on
+  `guidodinello/fitted#1448` (`fitted-pr-review-5-fallback-20261211T130034Z` and
+  `fitted-pr-review-fallback-20261211T150036Z`) ended `verify_failed:review_posted`. The
+  15:00 run's screen shows the agent swapping the `pending-review` label to `reviewed` and
+  writing its report ("no issues found") but posting no review, which the job's prompt says
+  to post anyway; the gate caught it (the 13:00 run's screen was not inspected). The PR was
+  reviewed the next day and merged. Unrelated to the markers. Across 2026-11-30 → 12-13, 8
+  fallback runs: 5 `done`, 2 `verify_failed:review_posted`, 1 `no_report`.
