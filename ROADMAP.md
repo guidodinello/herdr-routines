@@ -278,6 +278,9 @@ considered met). One-liner index; full detail in the issue file.
 - **Zen's daily-cap notice** — done: `You've used today's free messages` is a default marker,
   so those runs now reach `fallback_model`. →
   [`100`](docs/process/issues/100-zen-daily-free-messages-marker.md)
+- **Skip release PRs in the review selector** — `oldest_unreviewed_pr` skips only drafts and
+  bot PRs, so the release PR fitted#1448 took three review runs; let it skip by label. →
+  [`101`](docs/process/issues/101-oldest-unreviewed-pr-skip-labels.md)
 
 ## Later
 
