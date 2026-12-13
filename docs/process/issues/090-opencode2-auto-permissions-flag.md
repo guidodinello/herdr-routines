@@ -1,10 +1,9 @@
 ---
 id: "090"
 title: "Should herdr-routines pass opencode 2's --auto?"
-status: blocked
+status: done
 priority: low
 area: infra
-gate: decide whether herdr-routines may ever auto-approve permissions for an opencode agent
 ---
 
 ## Description
@@ -28,3 +27,12 @@ not by drift.
 ## Log
 
 - **2026-11-24**: filed as a follow-up of PR #286.
+- **2026-12-13**: decided: **keep the current approval path; herdr-routines does not pass
+  `--auto`.** `--auto` approves every permission that is not explicitly denied, and an
+  agent job can push, post and write files, so it cannot be limited to jobs that are
+  harmless. A permission prompt keeps surfacing as a `blocked` agent and goes through the
+  approval path (issue 007; the Telegram approval buttons). `docs/plan-v1.md` and the
+  `tests/test_herdr.py` assertion that `build_agent_start_args` never emits an auto-approve
+  flag stay as they are. The second acceptance bullet (opt-in per job) does not apply, since
+  nothing was allowed. Reopen only with evidence of a job class that provably cannot push or
+  post, and update the test and the plan text in the same change.
