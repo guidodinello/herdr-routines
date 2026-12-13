@@ -281,6 +281,10 @@ considered met). One-liner index; full detail in the issue file.
 - **Skip release PRs in the review selector** — `oldest_unreviewed_pr` skips only drafts and
   bot PRs, so the release PR fitted#1448 took three review runs; let it skip by label. →
   [`101`](docs/process/issues/101-oldest-unreviewed-pr-skip-labels.md)
+- **Routine review jobs: post the fallback model's review from code** — on 2026-12-11 two
+  fallback review runs swapped the label and wrote "no issues found" but posted nothing
+  (`verify_failed:review_posted`); 098 fixed this for stage 6 only. →
+  [`102`](docs/process/issues/102-fallback-review-not-posted.md)
 
 ## Later
 
