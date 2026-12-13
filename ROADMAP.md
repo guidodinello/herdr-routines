@@ -278,6 +278,10 @@ considered met). One-liner index; full detail in the issue file.
 - **Zen's daily-cap notice** — done: `You've used today's free messages` is a default marker,
   so those runs now reach `fallback_model`. →
   [`100`](docs/process/issues/100-zen-daily-free-messages-marker.md)
+- **Routine review jobs: post the fallback model's review from code** — on 2026-12-11 two
+  fallback review runs swapped the label and wrote "no issues found" but posted nothing
+  (`verify_failed:review_posted`); 098 fixed this for stage 6 only. →
+  [`102`](docs/process/issues/102-fallback-review-not-posted.md)
 
 ## Later
 
