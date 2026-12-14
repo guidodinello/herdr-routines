@@ -465,7 +465,7 @@ def test_manual_run_uses_selector(
 
 def _write_jobs_d(tmp_path: Path, files: dict[str, str]) -> Path:
     jobs_dir = tmp_path / "jobs.d"
-    jobs_dir.mkdir()
+    jobs_dir.mkdir(parents=True)
     for name, content in files.items():
         (jobs_dir / name).write_text(content)
     return jobs_dir
