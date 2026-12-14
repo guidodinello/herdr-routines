@@ -3,6 +3,7 @@ when there is nothing. The behaviour tests go through `run_tick` and `cli.main`,
 fail when the wiring is broken, not only when a selector function is."""
 
 import argparse
+import logging
 import subprocess
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -10,12 +11,14 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
 from herdr_routines import cli, verify
 from herdr_routines.auto_fix import PostedBody, RealGhClient
 from herdr_routines.config import (
     MULTI_TARGET_SELECTORS,
     VALID_TARGET_SELECTORS,
+    ConfigError,
     Job,
     RoutinesConfig,
     load_config,
@@ -57,11 +60,13 @@ def _pr(
     login: str = "alice",
     is_bot: bool = False,
     draft: bool = False,
+    labels: object = None,
 ) -> dict[str, object]:
     return {
         "number": number,
         "isDraft": draft,
         "author": {"login": login, "is_bot": is_bot},
+        "labels": [] if labels is None else labels,
     }
 
 
@@ -163,6 +168,23 @@ def _job(tmp_path: Path, **overrides: Any) -> Job:
         pick="oldest_unreviewed_pr",
         verify=("review_posted",),
         **overrides,
+    )
+
+
+def _pick_job(tmp_path: Path, **overrides: Any) -> Job:
+    """The selector-only shape: `repository` (no checkout needed before `ensure_repo`)
+    and `pick: oldest_unreviewed_pr`."""
+    return replace(
+        make_tick_job(tmp_path),
+        repository=REPO_URL,
+        pick="oldest_unreviewed_pr",
+        **overrides,
+    )
+
+
+def _select(job: Job, gh: FakeSelectorGh):
+    return select_target(
+        SelectorContext(job=job, gh=gh, trusted_review_authors=())  # type: ignore[arg-type]
     )
 
 
@@ -276,7 +298,10 @@ def test_oldest_unreviewed_pr_selection_rules(tmp_path: Path) -> None:
         },
     )
     job = replace(
-        make_tick_job(tmp_path), repository=REPO_URL, pick="oldest_unreviewed_pr"
+        make_tick_job(tmp_path),
+        repository=REPO_URL,
+        pick="oldest_unreviewed_pr",
+        pick_skip_labels=("release",),
     )
     ctx = SelectorContext(job=job, gh=gh, trusted_review_authors=())  # type: ignore[arg-type]
 
@@ -529,3 +554,344 @@ def test_selector_registry_matches_the_config_names() -> None:
     assert set(TARGET_SELECTORS) | set(MULTI_TARGET_REGISTRY) == VALID_TARGET_SELECTORS
     assert set(MULTI_TARGET_REGISTRY) == MULTI_TARGET_SELECTORS
     assert not set(TARGET_SELECTORS) & set(MULTI_TARGET_REGISTRY)
+
+
+# -- pick_skip_labels (issue 101): oldest_unreviewed_pr skips labeled PRs ---------------
+
+
+def test_oldest_unreviewed_pr_skips_labeled_prs_and_picks_the_next(
+    tmp_path: Path,
+) -> None:
+    """Two configured labels, and the two oldest PRs carry one each (in both payload
+    shapes): any configured label drops a PR, and the next eligible one is returned."""
+    gh = FakeSelectorGh(
+        [
+            _pr(1, labels=["release"]),
+            _pr(2, labels={"nodes": [{"name": "needs-review"}]}),
+            _pr(3),
+        ]
+    )
+    job = _pick_job(tmp_path, pick_skip_labels=("release", "needs-review"))
+
+    picked = _select(job, gh)
+
+    assert picked is not None
+    assert not isinstance(picked, SelectorFailed)
+    assert picked.ref == "acme/widgets#3"
+
+
+def test_oldest_unreviewed_pr_returns_no_target_when_only_labeled_prs_are_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gh = FakeSelectorGh([_pr(3, labels=["release"]), _pr(4, labels=["Release"])])
+    patch_dispatch(monkeypatch, "RealGhClient", lambda: gh)
+    history = tmp_path / "state" / "history.jsonl"
+    client = RecordingClient()
+
+    outcome = _tick_twice(
+        _job(tmp_path, pick_skip_labels=("release",)), client, history
+    )
+
+    assert outcome.summaries == ("a: skipped (no_target)",)
+    assert outcome.any_job_failed is False
+    assert client.spawned == []
+    assert client.prompts == []
+    terminal = read_job(history, "a")[-1]
+    assert terminal.state == "skipped"
+    assert terminal.extra is not None
+    assert terminal.extra["reason"] == "no_target"
+
+
+@pytest.mark.parametrize("skip_labels", [None, ()], ids=["absent", "empty"])
+def test_oldest_unreviewed_pr_without_skip_labels_is_unchanged(
+    tmp_path: Path, skip_labels: tuple[str, ...] | None
+) -> None:
+    """No configured labels means the filter does not run at all: the labeled PR is
+    still the oldest eligible one."""
+    gh = FakeSelectorGh([_pr(3, labels=["release"]), _pr(4)])
+
+    # An absent key is the default `()`; an explicit `[]` resolves to it too.
+    job = (
+        _pick_job(tmp_path)
+        if skip_labels is None
+        else _pick_job(tmp_path, pick_skip_labels=skip_labels)
+    )
+    assert job.pick_skip_labels == ()
+
+    picked = _select(job, gh)
+
+    assert picked is not None
+    assert not isinstance(picked, SelectorFailed)
+    assert picked.ref == "acme/widgets#3"
+
+
+@pytest.mark.parametrize(
+    ("configured", "label", "skipped"),
+    [
+        (("release",), "Release", True),
+        (("Release",), "release", True),
+        (("release",), "pre-release", False),
+    ],
+    ids=["configured-lower", "configured-upper", "whole-name-only"],
+)
+def test_pick_skip_labels_matching_is_case_insensitive(
+    tmp_path: Path,
+    configured: tuple[str, ...],
+    label: str,
+    skipped: bool,
+) -> None:
+    gh = FakeSelectorGh([_pr(3, labels=[label]), _pr(4)])
+    job = _pick_job(tmp_path, pick_skip_labels=configured)
+
+    picked = _select(job, gh)
+
+    assert picked is not None
+    assert not isinstance(picked, SelectorFailed)
+    assert picked.ref == ("acme/widgets#4" if skipped else "acme/widgets#3")
+
+
+@pytest.mark.parametrize(
+    "payload",
+    ["missing", "null", "string", "bad-nodes", "bad-entry", "bad-name"],
+)
+def test_oldest_unreviewed_pr_fails_closed_on_unreadable_labels(
+    tmp_path: Path, payload: str
+) -> None:
+    """With a skip list set, "cannot tell" is a selector failure, never "not skipped"."""
+    pr = _pr(5)
+    if payload == "missing":
+        del pr["labels"]
+    elif payload == "null":
+        pr["labels"] = None
+    elif payload == "string":
+        pr["labels"] = "release"
+    elif payload == "bad-nodes":
+        pr["labels"] = {"nodes": {"name": "release"}}
+    elif payload == "bad-entry":
+        pr["labels"] = [7]
+    else:
+        pr["labels"] = [{"name": 7}]
+    job = _pick_job(tmp_path, pick_skip_labels=("release",))
+
+    failed = _select(job, FakeSelectorGh([pr]))
+
+    assert isinstance(failed, SelectorFailed)
+    assert failed.reason == "selector_failed"
+    assert "acme/widgets#5" in failed.error
+
+    # The cheap exclusions run first: a draft and a bot never need a readable payload.
+    draft = _pr(1, draft=True)
+    del draft["labels"]
+    bot = _pr(2, login="dependabot[bot]", is_bot=True)
+    del bot["labels"]
+    picked = _select(job, FakeSelectorGh([draft, bot, _pr(3)]))
+    assert picked is not None
+    assert not isinstance(picked, SelectorFailed)
+    assert picked.ref == "acme/widgets#3"
+
+
+def test_pick_skip_labels_config_validation(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    job = (
+        "jobs:\n"
+        "  - name: a\n"
+        "    cron: '0 3 * * *'\n"
+        f"    repo: {repo}\n"
+        "    prompt: write $ROUTINE_REPORT\n"
+    )
+
+    def load(text: str) -> RoutinesConfig:
+        path = tmp_path / "jobs.yaml"
+        path.write_text("version: 1\n" + text)
+        return load_config(path)
+
+    def rejected(text: str) -> None:
+        with pytest.raises(ConfigError) as excinfo:
+            load(text)
+        message = str(excinfo.value)
+        assert "pick_skip_labels" in message
+        assert "oldest_unreviewed_pr" in message
+
+    # Accepted: an explicit pick, and one inherited from defaults.yaml.
+    explicit = load(
+        job + "    pick: oldest_unreviewed_pr\n"
+        "    pick_skip_labels: [release, needs-review]\n"
+    )
+    assert explicit.jobs[0].pick == "oldest_unreviewed_pr"
+    assert explicit.jobs[0].pick_skip_labels == ("release", "needs-review")
+
+    inherited = load(
+        "defaults:\n  pick: oldest_unreviewed_pr\n"
+        + job
+        + "    pick_skip_labels: [release]\n"
+    )
+    assert inherited.jobs[0].pick == "oldest_unreviewed_pr"
+    assert inherited.jobs[0].pick_skip_labels == ("release",)
+
+    # Rejected for every other resolved pick.
+    rejected(job + "    pick: null\n    pick_skip_labels: [release]\n")
+    rejected(
+        job + "    pick: my_open_prs\n    select: [author]\n"
+        "    pick_skip_labels: [release]\n"
+    )
+    # kind: review fixes its pick to my_open_prs.
+    rejected(
+        "jobs:\n"
+        "  - name: r\n"
+        "    cron: '0 3 * * *'\n"
+        "    kind: review\n"
+        "    select: [author]\n"
+        "    pick_skip_labels: [release]\n"
+    )
+    # A kind: gated job's inherited pick is ignored, so no selector runs.
+    rejected(
+        "defaults:\n  pick: oldest_unreviewed_pr\n"
+        "jobs:\n"
+        "  - name: g\n"
+        "    cron: '0 3 * * *'\n"
+        f"    repo: {repo}\n"
+        "    kind: gated\n"
+        "    checks:\n"
+        "      - command: 'true'\n"
+        "    pick_skip_labels: [release]\n"
+    )
+
+    # Per-job only: defaults.yaml refuses it as an unknown key.
+    jobs_dir = _write_jobs_d(
+        tmp_path / "defaults",
+        {
+            "defaults.yaml": "pick_skip_labels: [release]\n",
+            "a.yaml": f"name: a\ncron: '0 3 * * *'\nrepo: {repo}\nprompt: write\n",
+        },
+    )
+    with pytest.raises(ConfigError, match="pick_skip_labels") as excinfo:
+        load_config_dir(jobs_dir)
+    assert "unknown" in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["release", "[7]", '[""]'],
+    ids=["not-a-list", "non-string-entry", "empty-entry"],
+)
+def test_pick_skip_labels_rejects_malformed_values(tmp_path: Path, value: str) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    head = (
+        "version: 1\n"
+        "jobs:\n"
+        "  - name: a\n"
+        "    cron: '0 3 * * *'\n"
+        f"    repo: {repo}\n"
+        "    prompt: write $ROUTINE_REPORT\n"
+        "    pick: oldest_unreviewed_pr\n"
+    )
+
+    def load(text: str) -> RoutinesConfig:
+        path = tmp_path / "jobs.yaml"
+        path.write_text(text)
+        return load_config(path)
+
+    # A well-formed list is accepted, so the rejection below is about the value.
+    assert load(head + "    pick_skip_labels: [release]\n").jobs[
+        0
+    ].pick_skip_labels == ("release",)
+
+    with pytest.raises(ConfigError, match="pick_skip_labels") as excinfo:
+        load(head + f"    pick_skip_labels: {value}\n")
+    # Not the generic unknown-key path: the key is recognized but its value is bad.
+    assert "unknown key" not in str(excinfo.value)
+
+
+def test_a_label_skipped_pr_is_not_review_probed(tmp_path: Path) -> None:
+    gh = FakeSelectorGh([_pr(3, labels=["release"]), _pr(4)])
+    job = _pick_job(tmp_path, pick_skip_labels=("release",))
+
+    picked = _select(job, gh)
+
+    assert picked is not None
+    assert not isinstance(picked, SelectorFailed)
+    assert picked.ref == "acme/widgets#4"
+    # The skipped PR costs no review-thread call; the eligible one is still probed.
+    assert [p[2] for p in gh.probed] == [4]
+
+
+def test_label_skip_logs_one_info_line_per_pr(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    gh = FakeSelectorGh(
+        [_pr(3, labels=["Release"]), _pr(4, labels=["release"]), _pr(5)]
+    )
+    job = _pick_job(tmp_path, pick_skip_labels=("release",))
+    ctx = SelectorContext(job=job, gh=gh, trusted_review_authors=())  # type: ignore[arg-type]
+
+    def info_lines() -> list[str]:
+        return [
+            record.getMessage()
+            for record in caplog.records
+            if record.name == "herdr_routines.target_selectors"
+            and record.levelno == logging.INFO
+        ]
+
+    with caplog.at_level(logging.INFO, logger="herdr_routines.target_selectors"):
+        picked = select_target(ctx)
+
+    assert picked is not None
+    assert not isinstance(picked, SelectorFailed)
+    assert picked.ref == "acme/widgets#5"
+    lines = info_lines()
+    assert len(lines) == 2
+    assert any(
+        line.startswith("a:") and "#3" in line and "Release" in line for line in lines
+    )
+    assert any(
+        line.startswith("a:") and "#4" in line and "release" in line for line in lines
+    )
+
+    # A selection that skips nothing logs no skip line.
+    caplog.clear()
+    gh.prs = [_pr(6)]
+    with caplog.at_level(logging.INFO, logger="herdr_routines.target_selectors"):
+        picked = select_target(ctx)
+    assert picked is not None
+    assert not isinstance(picked, SelectorFailed)
+    assert picked.ref == "acme/widgets#6"
+    assert info_lines() == []
+
+
+def test_fitted_review_example_documents_pick_skip_labels() -> None:
+    path = (
+        Path(__file__).resolve().parents[1]
+        / "deploy"
+        / "jobs.d"
+        / "fitted-pr-review.yaml"
+    )
+    text = path.read_text()
+    raw = yaml.safe_load(text)
+    assert isinstance(raw, dict)
+    assert raw["enabled"] is False
+    assert raw["pick"] == "oldest_unreviewed_pr"
+    # Documented in the header comment, with the pick it needs.
+    header = "\n".join(
+        line for line in text.splitlines() if line.lstrip().startswith("#")
+    )
+    assert "pick_skip_labels" in header
+    assert "oldest_unreviewed_pr" in header
+    # The live keys are otherwise the same example config.
+    assert set(raw) - {"pick_skip_labels"} == {
+        "enabled",
+        "cron",
+        "repo",
+        "workspace",
+        "base",
+        "agent_kind",
+        "model",
+        "pick",
+        "prompt",
+        "verify",
+        "timeout_ms",
+        "start_timeout_ms",
+        "on_missed",
+        "notify_policy",
+    }
