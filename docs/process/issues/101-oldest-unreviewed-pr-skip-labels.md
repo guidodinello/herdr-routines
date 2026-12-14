@@ -1,7 +1,7 @@
 ---
 id: "101"
 title: "Let oldest_unreviewed_pr skip PRs by label, so release PRs aren't code-reviewed"
-status: open
+status: done
 priority: medium
 area: routines
 ---
