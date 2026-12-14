@@ -25,6 +25,7 @@ from herdr_routines import verify
 from herdr_routines.auto_fix import (
     GhClient,
     _author_login,
+    _label_names,
     effective_trusted_authors,
     repo_owner_and_name,
 )
@@ -113,6 +114,39 @@ def _is_bot_author(pr: Mapping[str, object]) -> bool:
     )
 
 
+def _validated_label_names(pr: Mapping[str, object]) -> list[str]:
+    """A PR's label names, or `TypeError` when the payload cannot be interpreted.
+
+    `labels` is a list (of names or `{"name": ...}` mappings) or a mapping with that list
+    under `nodes`. Every entry must be readable: unlike `auto_fix._label_names`, which
+    silently returns `[]` for garbage, a skip-label check must not read "cannot tell" as
+    "not labeled" (issue 101)."""
+    labels = pr.get("labels")
+    if isinstance(labels, Mapping):
+        labels = labels.get("nodes")
+    if not isinstance(labels, list):
+        raise TypeError(f"unreadable labels payload: {labels!r}")
+    for entry in labels:
+        if isinstance(entry, str):
+            continue
+        if isinstance(entry, Mapping) and isinstance(entry.get("name"), str):
+            continue
+        raise TypeError(f"unreadable label entry: {entry!r}")
+    return _label_names(labels)
+
+
+def _skip_label(pr: Mapping[str, object], skip: frozenset[str]) -> str | None:
+    """The first label on `pr` that is in `skip`, spelled as the PR spells it, if any.
+
+    GitHub label identity is case-insensitive, so both sides are casefolded; matching is
+    by whole name, so `release` never skips `pre-release`. Raises `TypeError` when the
+    payload cannot be read."""
+    for name in _validated_label_names(pr):
+        if name.casefold() in skip:
+            return name
+    return None
+
+
 def oldest_unreviewed_pr(ctx: SelectorContext) -> SelectedTarget | None:
     """The lowest-numbered open, non-draft, non-bot PR with no trusted code review on it,
     in the job's own repo. Raises when any probe cannot answer."""
@@ -126,6 +160,8 @@ def oldest_unreviewed_pr(ctx: SelectorContext) -> SelectedTarget | None:
             f"{owner}/{repo} has {len(prs)} open PRs, the listing limit: "
             "the oldest unreviewed one may be missing"
         )
+    # No configured labels means the check does not run at all: selection is unchanged.
+    skip = frozenset(name.casefold() for name in ctx.job.pick_skip_labels)
     candidates: list[int] = []
     for pr in prs:
         number = pr.get("number")
@@ -136,6 +172,18 @@ def oldest_unreviewed_pr(ctx: SelectorContext) -> SelectedTarget | None:
             or _is_bot_author(pr)
         ):
             continue
+        if skip:
+            try:
+                matched = _skip_label(pr, skip)
+            except TypeError as e:
+                # Fail closed: an unknown answer must not read as "not skipped" and spend
+                # the review the option exists to avoid (issue 101).
+                raise RuntimeError(
+                    f"could not read the labels of {owner}/{repo}#{number}"
+                ) from e
+            if matched is not None:
+                log.info("%s: skipping #%d (label %s)", ctx.job.name, number, matched)
+                continue
         candidates.append(number)
     for number in sorted(candidates):
         bodies = ctx.gh.pr_review_bodies(owner=owner, repo=repo, number=number)
