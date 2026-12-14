@@ -313,6 +313,10 @@ _JOB_ALLOWED_KEYS = (
             # shared default.
             "select",
             "include_auto_branches",
+            # Labels that make `pick: oldest_unreviewed_pr` skip a PR (issue 101).
+            # Deliberately NOT in _DEFAULTS_ALLOWED_KEYS: which labels are exempt is that
+            # job's identity, and the key only makes sense with one specific pick.
+            "pick_skip_labels",
             # Triggers (issue 075): `cron:` is shorthand for `trigger: {cron: ...}`. Exactly
             # one of the two is required (`_build_trigger`); neither is a defaults key.
             "cron",
@@ -371,6 +375,8 @@ _JOB_DEFAULTS = {
     # `pick: my_open_prs` (issues 055, 076). None for every other job.
     "select": None,
     "include_auto_branches": False,
+    # `pick: oldest_unreviewed_pr` (issue 101). Empty for every other job.
+    "pick_skip_labels": (),
 }
 
 
@@ -613,6 +619,10 @@ class Job:
     # The `pick` a non-routine job inherited from defaults.yaml and does not honor, kept so
     # `validate` can say so instead of dropping it silently.
     ignored_pick: TargetSelector | None = None
+    # Labels that exempt a PR from `oldest_unreviewed_pr` (issue 101): a PR carrying any
+    # of them is skipped, matched case-insensitively by whole name. Empty = no skip, so
+    # selection is unchanged. NOT inheritable via defaults.yaml (it needs one exact pick).
+    pick_skip_labels: tuple[str, ...] = ()
     # Event trigger (issue 075): a `github_event` query polled every tick, firing the job
     # once per new matching event. Reuses issue 014's check shape and `last_seen_event_ids`.
     trigger_event: GateCheck | None = None
@@ -2033,6 +2043,41 @@ def _build_pick(
     return pick, ignored_pick
 
 
+def _build_pick_skip_labels(
+    merged: Mapping[str, object],
+    raw_job: Mapping[str, object],
+    label: str,
+    pick: TargetSelector | None,
+) -> tuple[str, ...]:
+    """Resolve `pick_skip_labels` (issue 101): label names that exempt a PR.
+
+    Only `pick: oldest_unreviewed_pr` runs the filter, so an explicit value with any other
+    resolved pick (a `null` pick, the `my_open_prs` selector, `kind: review`'s sugar, or a
+    non-routine kind whose inherited pick is ignored) is a config error rather than a key
+    that silently does nothing. An empty list is accepted with that pick and means "skip
+    nothing"."""
+    if "pick_skip_labels" not in raw_job:
+        return ()
+    if pick != "oldest_unreviewed_pr":
+        raise ConfigError(
+            f"{label}: 'pick_skip_labels' requires pick: oldest_unreviewed_pr, "
+            f"got {pick!r}"
+        )
+    raw = merged.get("pick_skip_labels")
+    if not isinstance(raw, list):
+        raise ConfigError(
+            f"{label}: 'pick_skip_labels' must be a list of non-empty label names, "
+            f"got {raw!r}"
+        )
+    for index, name in enumerate(raw):
+        if not isinstance(name, str) or not name:
+            raise ConfigError(
+                f"{label}: 'pick_skip_labels[{index}]' must be a non-empty string, "
+                f"got {name!r}"
+            )
+    return tuple(raw)
+
+
 def _build_job(
     raw_job: Mapping[str, object],
     defaults: Mapping[str, object],
@@ -2242,6 +2287,7 @@ def _build_job(
     pick, ignored_pick = _build_pick(
         merged, raw_job, label, kind=kind, review_sugar=review_sugar
     )
+    pick_skip_labels = _build_pick_skip_labels(merged, raw_job, label, pick)
     # Resolve retries only after `pick`, so a multi-target selector can veto the default.
     retry_attempts, retry_on = _build_retry(merged, raw_job, label, pick=pick)
 
@@ -2295,4 +2341,5 @@ def _build_job(
         ignored_verify=ignored_verify,
         pick=pick,
         ignored_pick=ignored_pick,
+        pick_skip_labels=pick_skip_labels,
     )
