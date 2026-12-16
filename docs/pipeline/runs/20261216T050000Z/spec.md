@@ -1,4 +1,4 @@
-# Spec v1 — issue 102: post routine fallback reviews from code
+# Spec v2 — issue 102: post routine fallback reviews from code
 
 - Issue: `docs/process/issues/102-fallback-review-not-posted.md` (open, runner, medium)
 - Run: `20261216T050000Z`
@@ -169,3 +169,20 @@ No config schema change. No host-config files in git (deploy note only).
   (not `verify_failed:review_posted`), no post, no label.
 - Host-config prompt change listed in PR for Pi deploy (this spec names it).
 - `scripts/ci-check.sh` green.
+
+## Acceptance criteria
+
+1. A valid review JSON file (including a clean review with zero blocking/non-blocking findings and empty comments) is read/validated by the shared publisher, posted by code as a `COMMENT` review on the PR head SHA, and the `reviewed` label is added only after the post succeeds; the posted body preserves the `### Code review` header and the required summary line reporting blocking/non-blocking counts. Test: `test_publish_review_posts_clean_review_and_adds_label_after_success`
+2. The shared publisher enforces the review schema (JSON object, `body` containing a `Found N blocking issue(s)` summary line, comments with `path`/positive `line`/`body`) and, when configured, ensures the per-target marker is present in the posted body; a missing/invalid review file fails with reason `review_file_invalid` and posts nothing / adds no label. Test: `test_publish_review_invalid_or_missing_file_fails_without_side_effects`
+3. A review post failure (including a 422 inline-comment rejection that also fails the folded-body retry, or a head-SHA/PR-read failure) fails with reason `review_post_failed`, posts no successful review, and makes no label change. Test: `test_publish_review_post_failure_fails_without_label_change`
+4. For a routine review-gated run with a known target (`review_posted` gate, single- or multi-target), the runner computes/exposes `$ROUTINE_REVIEW_FILE` (next to the report), deletes any stale review file before the agent starts, invokes code posting after a settled report and before verify gates, and records success only when posting succeeds (so `review_posted` passes by construction). Test: `test_execute_run_review_gated_target_posts_review_file_before_verify`
+5. The 12-11 fallback shape is pinned: the agent writes a report but no review file / posts nothing; the run fails with reason `review_file_invalid` (not `verify_failed:review_posted`), no review is posted, and no `reviewed` label is added. Test: `test_execute_run_missing_review_file_fails_review_file_invalid_no_post_no_label`
+6. The engine review prompt (`build_review_prompt`) uses the file-based contract: instructs running `code-review` steps 1-7, forbids posting/labeling/`gh pr review`/`gh api .../reviews`, requires writing valid JSON to `$ROUTINE_REVIEW_FILE` with the blocking/non-blocking summary line and `path/line/body` comments (preserving blocking/non-blocking confidence tiers in findings), and keeps the per-target marker/report/Target lines. Test: `test_build_review_prompt_uses_file_contract_and_forbids_posting`
+7. The PR deploy notes list the required host-config prompt update for Pi review jobs that override `prompt` (notably `fitted-pr-review` in `~/.config/herdr-routines/jobs.d/`): replace post/label instructions with the file-write contract naming `$ROUTINE_REVIEW_FILE`; no host-config files are changed in git. Test: `test_spec_documents_host_config_prompt_deploy_note`
+
+## Changelog v1→v2
+
+- Bumped spec to v2 for the stage-2 review pass.
+- Added explicit `## Acceptance criteria` with numbered, test-named items covering shared publisher validation/posting, label-only-after-success, invalid/missing file and post-failure no-side-effect behavior, runner integration (env/stale-file deletion/post-before-verify), the 12-11 fallback no-file shape, and the engine prompt file-based contract.
+- Made the review contract explicit about preserving blocking/non-blocking finding tiers and the confidence-tagged finding content produced by code-review (confidence: tiers present in review findings), alongside the required summary line.
+- Kept the v1 problem/approach/risks/host-config deploy-note content intact; clarified acceptance mapping into testable criteria without changing scope.
