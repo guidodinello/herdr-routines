@@ -1,7 +1,7 @@
 ---
 id: "102"
 title: "Routine review jobs: post the fallback model's review from code, as 098 does for stage 6"
-status: open
+status: done
 priority: medium
 area: runner
 ---
