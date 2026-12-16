@@ -16,6 +16,7 @@ import pytest
 
 from herdr_routines import pipeline_run, wait_loop
 from herdr_routines import runner as runner_module
+from herdr_routines.auto_fix import GhClient, PostedBody, review_marker
 from herdr_routines.config import Job
 from herdr_routines.herdr import (
     HerdrClient,
@@ -24,6 +25,7 @@ from herdr_routines.herdr import (
 )
 from herdr_routines.runner import (
     DEFAULT_FAILURE_MARKERS,
+    TargetPlacement,
     _is_retryable_prompt_error,
     _is_settle_timeout,
     build_branch_name,
@@ -32,6 +34,7 @@ from herdr_routines.runner import (
     make_run_id,
     substitute_prompt,
 )
+from herdr_routines.verify import VerifyTarget
 from herdr_routines.wait_loop import matched_failure_marker
 
 
@@ -2608,3 +2611,283 @@ def test_daily_marker_matches_no_non_quota_screen(fixture: str) -> None:
     screen = _opencode2_screen(fixture)
 
     assert matched_failure_marker(screen, (ZEN_DAILY_MARKER,), "") is None
+
+
+# ---------------------------------------------------------------------------
+# Issue 102: a routine review-gated target's review is posted from its file by code
+# ---------------------------------------------------------------------------
+
+# What `gh pr view` reports as the PR head: the post's `commit_id`.
+_REVIEW_HEAD_SHA = "1e5b0da06400c749e4e1771515a747c54bd6b4e1"
+_REVIEW_BLOCKING_SUMMARY = "Found 1 blocking issue(s) and 0 non-blocking note(s)."
+_REVIEW_CLEAN_SUMMARY = "Found 0 blocking issue(s) and 0 non-blocking note(s)."
+_REVIEW_FINDING = {
+    "path": "src/thing.py",
+    "line": 3,
+    "body": "**[blocking]** `THING` is never read.",
+}
+
+
+def _review_json(
+    *,
+    summary: str,
+    with_header: bool = True,
+    comments: Sequence[dict[str, object]] = (_REVIEW_FINDING,),
+) -> str:
+    body = f"### Code review\n\n{summary}" if with_header else summary
+    return json.dumps({"body": body, "comments": list(comments)})
+
+
+class ReviewFileClient(ScriptedClient):
+    """An agent that writes its report and (optionally) the review file next to it.
+
+    Records whether the review file existed at `agent_start` and at the prompt: both have
+    to be False, since the stale-file deletion must happen before the agent runs or an
+    earlier attempt's review could be posted.
+    """
+
+    def __init__(
+        self,
+        *,
+        report_path: Path,
+        review_path: Path,
+        review_content: str | None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(
+            write_report_at=report_path,
+            report_content="# Report\n\n## Outcome: ok\n",
+            **kwargs,
+        )
+        self.review_path = review_path
+        self.review_content = review_content
+        self.review_file_at_start: bool | None = None
+        self.review_file_at_prompt: bool | None = None
+        self.prompt_texts: list[str] = []
+
+    def agent_start(
+        self, *, name, kind, pane_id, start_timeout_ms, model=None, session_id=None
+    ):
+        self.review_file_at_start = self.review_path.exists()
+        return super().agent_start(
+            name=name,
+            kind=kind,
+            pane_id=pane_id,
+            start_timeout_ms=start_timeout_ms,
+            model=model,
+            session_id=session_id,
+        )
+
+    def agent_prompt_wait(self, *, target, text, timeout_ms):
+        self.prompt_texts.append(text)
+        self.review_file_at_prompt = self.review_path.exists()
+        status = super().agent_prompt_wait(
+            target=target, text=text, timeout_ms=timeout_ms
+        )
+        if self.review_content is not None:
+            self.review_path.parent.mkdir(parents=True, exist_ok=True)
+            self.review_path.write_text(self.review_content)
+        return status
+
+
+class ReviewPostGh:
+    """GhClient-shaped fake for the publisher and the `review_posted` gate.
+
+    A posted review is immediately readable through `pr_review_bodies`, with a fresh
+    timestamp, which is what makes the gate pass "by construction" when code posted it.
+    """
+
+    def __init__(self, *, poster: str = "tester") -> None:
+        self.poster = poster
+        self.viewed: list[int] = []
+        self.attempts: list[dict[str, Any]] = []
+        self.reviews: list[PostedBody] = []
+        self.labels_added: list[tuple[int, str]] = []
+
+    def api_user(self) -> str:
+        return self.poster
+
+    def pr_view(self, *, owner: str, repo: str, number: int) -> dict[str, object]:
+        self.viewed.append(number)
+        return {"headRefOid": _REVIEW_HEAD_SHA}
+
+    def pr_review_create(
+        self,
+        *,
+        owner: str,
+        repo: str,
+        number: int,
+        commit_id: str,
+        body: str,
+        comments: Sequence[dict[str, object]],
+    ) -> None:
+        self.attempts.append(
+            {
+                "number": number,
+                "commit_id": commit_id,
+                "body": body,
+                "comments": [dict(comment) for comment in comments],
+            }
+        )
+        self.reviews.append(
+            PostedBody(author=self.poster, body=body, created_at=datetime.now(UTC))
+        )
+
+    def pr_add_label(self, *, owner: str, repo: str, number: int, label: str) -> None:
+        self.labels_added.append((number, label))
+
+    def pr_review_bodies(
+        self, *, owner: str, repo: str, number: int
+    ) -> list[PostedBody]:
+        return list(self.reviews)
+
+
+def test_execute_run_review_gated_target_posts_review_file_before_verify(
+    tmp_path: Path, _isolated_reports_dir: Path
+) -> None:
+    """AC 4 (issue 102): code posts the agent's review file before the verify gates.
+
+    Pinned for a placed (multi-target) run and a single-target run: `$ROUTINE_REVIEW_FILE`
+    resolves next to the report, an earlier attempt's file is deleted before the agent
+    starts, and `review_posted` passes because the fresh review is on the PR by then.
+    """
+    job = make_job(
+        tmp_path,
+        verify=("review_posted",),
+        pick="oldest_unreviewed_pr",
+        prompt=(
+            "Write the review JSON to $ROUTINE_REVIEW_FILE "
+            "and the report to $ROUTINE_REPORT."
+        ),
+    )
+    marker = review_marker(job.name, "acme/widgets#7")
+
+    # -- multi-target path: one placed target with its own report file -------------------
+    report = tmp_path / "reports" / "auto-review-run-abc123.md"
+    review_file = report.with_suffix(".review.json")
+    review_file.parent.mkdir(parents=True)
+    # A previous attempt's review must never be posted by this one.
+    review_file.write_text(json.dumps({"body": "stale review", "comments": []}))
+    client = ReviewFileClient(
+        report_path=report,
+        review_path=review_file,
+        review_content=_review_json(summary=_REVIEW_BLOCKING_SUMMARY),
+    )
+    gh = ReviewPostGh()
+
+    placed = execute_run(
+        job,
+        client,  # type: ignore[arg-type]
+        run_id="run-abc123",
+        gh=cast(GhClient, gh),
+        target=VerifyTarget("acme", "widgets", 7),
+        placement=TargetPlacement(
+            workdir=tmp_path / "wt",
+            agent_name="rt-a-rv123456-run-abc123",
+            report_path=report,
+            marker=marker,
+            trusted_authors=frozenset({"tester"}),
+        ),
+    )
+
+    assert placed.state == "done", placed
+    # The stale file was deleted before the agent started, not between settle and post.
+    assert client.review_file_at_start is False
+    assert client.review_file_at_prompt is False
+    assert str(review_file) in client.prompt_texts[0]
+    assert "$ROUTINE_REVIEW_FILE" not in client.prompt_texts[0]
+    assert [result.gate for result in placed.verify] == ["review_posted"]
+    assert placed.verify[0].passed is True
+    assert len(gh.attempts) == 1
+    assert gh.attempts[0]["number"] == 7
+    assert gh.attempts[0]["commit_id"] == _REVIEW_HEAD_SHA
+    assert gh.attempts[0]["comments"] == [{**_REVIEW_FINDING, "side": "RIGHT"}]
+    assert marker in gh.attempts[0]["body"]
+    assert gh.labels_added == [(7, "reviewed")]
+
+    # -- single-target path: the review file defaults next to the run's report -----------
+    run_id = "a-review-20261216T050000Z"
+    single_report = _isolated_reports_dir / f"{run_id}.md"
+    single_review_file = single_report.with_suffix(".review.json")
+    single_review_file.parent.mkdir(parents=True, exist_ok=True)
+    single_review_file.write_text(json.dumps({"body": "stale review", "comments": []}))
+    single_client = ReviewFileClient(
+        report_path=single_report,
+        review_path=single_review_file,
+        review_content=_review_json(
+            summary=_REVIEW_CLEAN_SUMMARY, with_header=False, comments=()
+        ),
+    )
+    single_gh = ReviewPostGh()
+
+    single = execute_run(
+        job,
+        single_client,  # type: ignore[arg-type]
+        run_id=run_id,
+        gh=cast(GhClient, single_gh),
+        trusted_review_authors=("tester",),
+        target=VerifyTarget("acme", "widgets", 8),
+    )
+
+    assert single.state == "done", single
+    assert single_client.review_file_at_start is False
+    assert single_client.review_file_at_prompt is False
+    assert str(single_review_file) in single_client.prompt_texts[0]
+    assert "$ROUTINE_REVIEW_FILE" not in single_client.prompt_texts[0]
+    assert [result.gate for result in single.verify] == ["review_posted"]
+    assert single.verify[0].passed is True
+    assert len(single_gh.attempts) == 1
+    assert single_gh.attempts[0]["commit_id"] == _REVIEW_HEAD_SHA
+    # No per-target marker here: the header is the gate's fallback marker.
+    assert "### Code review" in single_gh.attempts[0]["body"]
+    assert _REVIEW_CLEAN_SUMMARY in single_gh.attempts[0]["body"]
+    assert single_gh.labels_added == [(8, "reviewed")]
+
+
+def test_execute_run_missing_review_file_fails_review_file_invalid_no_post_no_label(
+    tmp_path: Path, _isolated_reports_dir: Path
+) -> None:
+    """AC 5 (issue 102): the 12-11 fallback shape, pinned.
+
+    The agent wrote its report but no review file and posted nothing. The run must fail
+    `review_file_invalid` (not `verify_failed:review_posted`), with no review posted and
+    no `reviewed` label added.
+    """
+    job = make_job(
+        tmp_path,
+        verify=("review_posted",),
+        pick="oldest_unreviewed_pr",
+        prompt=(
+            "Write the review JSON to $ROUTINE_REVIEW_FILE "
+            "and the report to $ROUTINE_REPORT."
+        ),
+    )
+    run_id = "fitted-pr-review-fallback-20261211T150036Z"
+    report = _isolated_reports_dir / f"{run_id}.md"
+    review_file = report.with_suffix(".review.json")
+    client = ReviewFileClient(
+        report_path=report, review_path=review_file, review_content=None
+    )
+    gh = ReviewPostGh()
+
+    outcome = execute_run(
+        job,
+        client,  # type: ignore[arg-type]
+        run_id=run_id,
+        gh=cast(GhClient, gh),
+        trusted_review_authors=("tester",),
+        target=VerifyTarget("guidodinello", "fitted", 1448),
+    )
+
+    assert outcome.state == "failed"
+    assert outcome.reason == "review_file_invalid"
+    # The issue's whole point: not the verify gate's reason.
+    assert outcome.reason != "verify_failed:review_posted"
+    assert str(review_file) in (outcome.error or "")
+    assert outcome.report_written is True  # the agent did write its report
+    # Nothing was posted and no label was touched: that is the 12-11 false-reviewed shape.
+    assert gh.attempts == []
+    assert gh.reviews == []
+    assert gh.labels_added == []
+    # File validation runs before the verify gates, so they never ran.
+    assert outcome.verify == ()

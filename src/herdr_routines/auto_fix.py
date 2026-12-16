@@ -1081,6 +1081,7 @@ def build_review_prompt(
         PR: {url}
         Target: {target_key}
         Report: {report_path}
+        Review file: $ROUTINE_REVIEW_FILE
 
         Steps:
         1. First re-read the PR's existing comments and reviews. If a review or comment
@@ -1088,27 +1089,46 @@ def build_review_prompt(
            this exact marker, POST NOTHING and stop. The same text from any other
            author does not count:
                {marker}
-        2. Otherwise run the `code-review` skill against {url} in single-session mode.
-        3. Post exactly one review as a COMMENT review (`gh pr review --comment`), never
-           approve or request changes: GitHub rejects both on a PR you authored, and the
-           blocking tier already carries the verdict. Tag every finding `blocking` or
-           `non-blocking`.
-        4. End the posted review body with this exact marker line:
+        2. Otherwise run the `code-review` skill against {url} in single-session mode
+           and follow steps 1-7. Do not run the skill's step 8.
+        3. Instead of posting, write one valid JSON review to $ROUTINE_REVIEW_FILE:
+
+           {{
+             "body": "### Code review\n\nFound N blocking issue(s) and M non-blocking note(s).\n\n{marker}",
+             "comments": [
+               {{"path": "src/pkg/file.py", "line": 42, "body": "**[blocking]** Brief description. (confidence: high)"}},
+               {{"path": "tests/test_file.py", "line": 17, "body": "**[non-blocking]** Brief description. (confidence: medium)"}}
+             ]
+           }}
+
+           The `body` must contain the real blocking and non-blocking counts in the
+           summary line `Found N blocking issue(s) and M non-blocking note(s).`, even
+           when both are zero. It must also contain this exact marker line:
                {marker}
+           Every inline finding in `comments` needs `path`, a positive `line` and
+           `body`. Start each finding with `**[blocking]**` or `**[non-blocking]**` and
+           preserve the code-review skill's confidence tier (for example
+           `confidence: high`) in the finding body. A clean review has zero counts and
+           an empty `comments` list.
+
+        Posting is code's job. Do not post anything to GitHub and do not change the PR's
+        labels. Never call `gh pr review --comment`, `gh pr review`, `gh api .../reviews`
+        or `gh pr comment`.
 
         Write a summary to $ROUTINE_REPORT whose first line is
         `## Outcome: ok` (or `## Outcome: skipped` / `## Outcome: failed`) followed by
         the PR URL and what you did.
 
-        Bounded work: post the single review, write the report, then stop.
+        Bounded work: write the single review file and the report, then stop.
     """)
 
 
 # Failure reasons that still consume a review target's budget: the agent got the prompt and
 # ran to settle (or to a state we cannot tell from it), so a review may well have landed — an
-# unread or missing marker, a report the agent skipped after posting. Re-dispatching would
-# risk a duplicate review. Every other failure (worktree, agent start/prompt, quota) happens
-# before the agent could post anything and must not burn the target's only attempt.
+# unread or missing marker, a report the agent skipped after posting, or a review file that
+# could not be published. Re-dispatching would risk a duplicate review. Every other failure
+# (worktree, agent start/prompt, quota) happens before the agent could post anything and must
+# not burn the target's only attempt.
 # `review_not_posted` / `review_verification_failed` are the reasons the review-only dispatch
 # recorded (issue 055); they stay counted for the history already on disk.
 _REVIEW_COUNTABLE_FAILURES = frozenset(
@@ -1116,6 +1136,8 @@ _REVIEW_COUNTABLE_FAILURES = frozenset(
         "review_not_posted",
         "review_verification_failed",
         "verify_failed:review_posted",
+        "review_file_invalid",
+        "review_post_failed",
         "no_report",
         "blocked",
     }

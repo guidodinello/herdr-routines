@@ -3,7 +3,9 @@ when there is nothing. The behaviour tests go through `run_tick` and `cli.main`,
 fail when the wiring is broken, not only when a selector function is."""
 
 import argparse
+import json
 import subprocess
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -39,9 +41,12 @@ from tests.test_tick import make_job as make_tick_job
 REVIEW_BODY = "### Code review\n\nNo blocking issues.\n"
 COPILOT_QUOTA_NOTICE = "Copilot was unable to review this pull request: quota reached."
 PROMPT = (
-    "Run /code-review on $ROUTINE_TARGET, then write your summary to $ROUTINE_REPORT"
+    "Run /code-review on $ROUTINE_TARGET, write the review JSON to "
+    "$ROUTINE_REVIEW_FILE, then write your summary to $ROUTINE_REPORT"
 )
 REPO_URL = "https://github.com/acme/widgets.git"
+REVIEW_HEAD_SHA = "1e5b0da06400c749e4e1771515a747c54bd6b4e1"
+REVIEW_SUMMARY = "Found 0 blocking issue(s) and 0 non-blocking note(s)."
 
 
 @pytest.fixture(autouse=True)
@@ -71,6 +76,20 @@ def _fresh(author: str = "me", body: str = REVIEW_BODY) -> PostedBody:
     )
 
 
+def _write_review_file(report_path: Path) -> None:
+    """Write the review file next to ``report_path``, as the review-gated runner expects."""
+    review_path = report_path.with_suffix(".review.json")
+    review_path.parent.mkdir(parents=True, exist_ok=True)
+    review_path.write_text(
+        json.dumps(
+            {
+                "body": f"### Code review\n\n{REVIEW_SUMMARY}",
+                "comments": [],
+            }
+        )
+    )
+
+
 class FakeSelectorGh:
     """The slice of GhClient the selector and the review_posted gate touch. A PR's first
     `pr_review_bodies` call (the selector's) returns `before`, later ones (the gate's)
@@ -90,6 +109,7 @@ class FakeSelectorGh:
         self.raise_on = raise_on
         self.probed: list[tuple[str, str, int]] = []
         self.list_calls: list[tuple[str, str]] = []
+        self.labels_added: list[tuple[int, str]] = []
 
     def api_user(self) -> str:
         if self.raise_on == "api_user":
@@ -112,6 +132,26 @@ class FakeSelectorGh:
         if first:
             return self.before.get(number, [])
         return self.after.get(number, [])
+
+    def pr_view(self, *, owner: str, repo: str, number: int) -> dict[str, object]:
+        return {"headRefOid": REVIEW_HEAD_SHA}
+
+    def pr_review_create(
+        self,
+        *,
+        owner: str,
+        repo: str,
+        number: int,
+        commit_id: str,
+        body: str,
+        comments: Sequence[Mapping[str, object]],
+    ) -> None:
+        self.after.setdefault(number, []).append(
+            PostedBody(author="me", body=body, created_at=datetime.now(UTC))
+        )
+
+    def pr_add_label(self, *, owner: str, repo: str, number: int, label: str) -> None:
+        self.labels_added.append((number, label))
 
 
 class RecordingClient(FakeFullClient):
@@ -141,7 +181,9 @@ class RecordingClient(FakeFullClient):
         status = super().agent_prompt_wait(
             target=target, text=text, timeout_ms=timeout_ms
         )
-        Path(text.rsplit(maxsplit=1)[-1]).write_text(self.report)
+        report_path = Path(text.rsplit(maxsplit=1)[-1])
+        report_path.write_text(self.report)
+        _write_review_file(report_path)
         return status
 
 
@@ -396,9 +438,12 @@ class _PromptScriptedClient(ScriptedClient):
 
     def agent_prompt_wait(self, *, target, text, timeout_ms):
         self.prompts = [*getattr(self, "prompts", []), text]
-        return super().agent_prompt_wait(
+        status = super().agent_prompt_wait(
             target=target, text=text, timeout_ms=timeout_ms
         )
+        if self.write_report_at is not None:
+            _write_review_file(self.write_report_at)
+        return status
 
 
 def test_manual_run_uses_selector(
