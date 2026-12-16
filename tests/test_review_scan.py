@@ -8,6 +8,7 @@ fan-out (issue 076: ``dispatch_occurrence`` → ``_run_routine_targets``, which 
 """
 
 import dataclasses
+import json
 import re
 import subprocess
 import warnings
@@ -53,6 +54,8 @@ from herdr_routines.review_scan import (
 from tests.dispatch_modules import patch_dispatch
 
 NOW = datetime(2026, 10, 10, 8, 30, 0, tzinfo=UTC)
+REVIEW_HEAD_SHA = "1e5b0da06400c749e4e1771515a747c54bd6b4e1"
+REVIEW_SUMMARY = "Found 0 blocking issue(s) and 0 non-blocking note(s)."
 
 
 # ---------------------------------------------------------------------------
@@ -184,7 +187,12 @@ class ReviewGh:
         self.truncated_modes = truncated_modes
         self.search_fail = search_fail
         self.bodies_fail = bodies_fail
+        # `posted` models a review that was already on the PR before this run (the
+        # marker-guard tests use it directly).  `posted_bodies` models the review code
+        # publishes from the agent's file during this run.
         self.posted: set[str] = set()
+        self.posted_bodies: dict[str, list[PostedBody]] = {}
+        self.labels_added: list[tuple[int, str]] = []
         self.search_calls: list[tuple[tuple[str, ...], int]] = []
         self.repo_info_calls: list[tuple[str, str]] = []
         self.bodies_calls: list[tuple[str, str, int]] = []
@@ -198,7 +206,7 @@ class ReviewGh:
         return []
 
     def pr_add_label(self, *, owner: str, repo: str, number: int, label: str) -> None:
-        raise NotImplementedError
+        self.labels_added.append((number, label))
 
     def pr_review_create(
         self,
@@ -210,7 +218,11 @@ class ReviewGh:
         body: str,
         comments: Sequence[Mapping[str, object]],
     ) -> None:
-        raise NotImplementedError
+        key = f"{owner}/{repo}#{number}"
+        self.posted.add(key)
+        self.posted_bodies.setdefault(key, []).append(
+            PostedBody(author=self.user, body=body, created_at=datetime.now(UTC))
+        )
 
     def pr_create(
         self, *, owner: str, repo: str, branch: str, title: str, body: str
@@ -218,7 +230,7 @@ class ReviewGh:
         return 1
 
     def pr_view(self, *, owner: str, repo: str, number: int) -> dict[str, object]:
-        return {}
+        return {"headRefOid": REVIEW_HEAD_SHA}
 
     def graphql(self, query: str, **variables: str) -> dict[str, object]:
         return {"data": {}}
@@ -246,15 +258,16 @@ class ReviewGh:
         if self.bodies_fail:
             return None
         key = f"{owner}/{repo}#{number}"
-        if key in self.raw_bodies:
-            return list(self.raw_bodies[key])
-        # The review worker posts with the owner's gh account, i.e. `user`.
-        marker = review_marker("review-my-prs", key)
-        if key not in self.posted:
-            return []
-        # Posted by the agent during the run, so stamped now (the post-run gate, issue 071,
-        # only counts a review posted since the dispatch started).
-        return [PostedBody(author=self.user, body=marker, created_at=datetime.now(UTC))]
+        bodies = list(self.raw_bodies.get(key, []))
+        bodies.extend(self.posted_bodies.get(key, []))
+        if key in self.posted and key not in self.posted_bodies:
+            # A review that was already on the PR before this run.  The review worker posts
+            # with the owner's gh account, i.e. `user`.
+            marker = review_marker("review-my-prs", key)
+            bodies.append(
+                PostedBody(author=self.user, body=marker, created_at=datetime.now(UTC))
+            )
+        return bodies
 
     def repo_info(self, *, owner: str, repo: str) -> dict[str, object] | None:
         self.repo_info_calls.append((owner, repo))
@@ -350,14 +363,25 @@ def _write_report(text: str) -> None:
         path.write_text("## Outcome: ok\nreviewed\n")
 
 
-def _mark_posted(gh: ReviewGh) -> Any:
-    """A fake agent that posts the review (the marker the prompt carries) and writes its
-    report."""
+def _write_review(text: str) -> None:
+    """Write the review file the prompt names, with the prompt's marker in its body."""
+    review = re.search(r"Review file: (\S+)", text)
+    if review is None:
+        return
+    marker = re.search(r"<!-- herdr-routines:review .*? -->", text)
+    body = f"### Code review\n\n{REVIEW_SUMMARY}"
+    if marker is not None:
+        body += f"\n\n{marker.group(0)}"
+    path = Path(review.group(1))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"body": body, "comments": []}))
+
+
+def _mark_posted(_gh: ReviewGh) -> Any:
+    """A fake agent that writes the review file and its report; code publishes the file."""
 
     def _cb(text: str) -> None:
-        match = re.search(r"key=(\S+)", text)
-        if match:
-            gh.posted.add(match.group(1))
+        _write_review(text)
         _write_report(text)
 
     return _cb
@@ -924,9 +948,11 @@ def test_marker_guard_ignores_a_marker_from_an_untrusted_author() -> None:
 def test_review_post_condition_ignores_an_untrusted_marker(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A PR carrying only someone else's copy of the marker still gets its review
-    dispatched, and that copy does not satisfy the post-condition either: the review
-    counts as not posted."""
+    """A PR carrying only someone else's copy of the marker still gets its review.
+
+    The copy neither suppresses dispatch nor satisfies the post-condition.  Code then
+    publishes the agent's own review file, which is the fresh trusted body the gate sees.
+    """
     monkeypatch.setenv("HERDR_PLUGIN_STATE_DIR", str(tmp_path / "state"))
     base = tmp_path / "state" / "repos"
     origin, _checkout = _setup_repo(tmp_path, "acme", "widgets", "feature-x", base)
@@ -943,18 +969,17 @@ def test_review_post_condition_ignores_an_untrusted_marker(
             ]
         },
     )
-    client = ReviewHerdrClient(on_prompt=_write_report)
+    client = ReviewHerdrClient(on_prompt=_mark_posted(gh))
     patch_dispatch(monkeypatch, "RealGhClient", lambda: gh)
     history = tmp_path / "state" / "history.jsonl"
 
     _, failed = _run_cycle(job, history, gh, client, run_id="review-my-prs-r1")
 
     assert len(client.started) == 1, "an untrusted marker suppressed the review"
-    assert failed is True
+    assert failed is False
+    assert gh.labels_added == [(1, "reviewed")]
     reasons = [r.extra.get("reason") for r in read_job(history, job.name) if r.extra]
-    assert "verify_failed:review_posted" in reasons
-    errors = [r.extra.get("error") for r in read_job(history, job.name) if r.extra]
-    assert "review_not_posted" in errors
+    assert "verify_failed:review_posted" not in reasons
 
 
 # ---------------------------------------------------------------------------
