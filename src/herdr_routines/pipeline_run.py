@@ -1926,6 +1926,8 @@ def _post_review(
         )
     except ReviewPublishError as e:
         raise _Abort(e.reason, detail=e.detail) from e
+    for note in result.notes:
+        log.warning("stage %d: %s", PR_REVIEW_STAGE, note)
     return [f"stage {PR_REVIEW_STAGE}: {note}" for note in result.notes]
 
 

@@ -95,7 +95,7 @@ def read_review_file(path: Path) -> Review:
         raw: object = json.loads(path.read_text())
     except FileNotFoundError:
         raise _invalid(path, "review file is missing") from None
-    except (OSError, json.JSONDecodeError) as e:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
         raise _invalid(path, str(e)) from e
 
     if not isinstance(raw, dict):
@@ -176,9 +176,10 @@ def publish_review(
     review = with_marker(read_review_file(review_file), ensure_marker)
 
     try:
-        head = gh.pr_view(owner=owner, repo=repo, number=number).get("headRefOid")
+        view: object = gh.pr_view(owner=owner, repo=repo, number=number)
     except RuntimeError as e:
         raise ReviewPublishError("review_post_failed", str(e)) from e
+    head = view.get("headRefOid") if isinstance(view, dict) else None
     if not (isinstance(head, str) and _HEAD_SHA_RE.fullmatch(head)):
         raise ReviewPublishError(
             "review_post_failed", f"PR head SHA unreadable: {head!r}"

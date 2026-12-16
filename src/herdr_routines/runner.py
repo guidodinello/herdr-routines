@@ -30,6 +30,7 @@ from herdr_routines.herdr import (
     opencode_session_create_args,
 )
 from herdr_routines.repos import CheckoutBusy, ensure_repo
+from herdr_routines.review_post import ReviewPublishError, publish_review
 from herdr_routines.signing import ResignError, resign_unsigned_branch
 from herdr_routines.verify import (
     VerifyContext,
@@ -382,11 +383,18 @@ def substitute_prompt(
     run_id: str,
     findings_path: Path | None = None,
     target: VerifyTarget | None = None,
+    review_file: Path | None = None,
 ) -> str:
     resolved = (
         prompt_template.replace("$ROUTINE_REPORT", str(report_path))
         .replace("$ROUTINE_JOB", job_name)
         .replace("$ROUTINE_RUN_ID", run_id)
+    )
+    # A review-gated target writes its review next to its report.  The default is useful
+    # to dry-run output and prompt tests too; a placed multi-target run can override it.
+    resolved = resolved.replace(
+        "$ROUTINE_REVIEW_FILE",
+        str(review_file or report_path.with_suffix(".review.json")),
     )
     # $ROUTINE_FINDINGS only resolves for audit jobs (issue 057); the placeholder is left
     # verbatim elsewhere rather than replaced with an empty/None string, so a non-audit
@@ -449,12 +457,13 @@ RunState = Literal["done", "failed", "interrupted_unknown"]
 @dataclass(frozen=True, slots=True)
 class TargetPlacement:
     """Where one target of a multi-target routine run happens (issue 076): the worktree the
-    caller made for it, the agent's name there, its own report file, and what the
-    `review_posted` gate should look for."""
+    caller made for it, the agent's name there, its own report and review files, and what
+    the `review_posted` gate should look for."""
 
     workdir: Path
     agent_name: str
     report_path: Path
+    review_file: Path | None = None
     marker: str | None = None
     trusted_authors: frozenset[str] | None = None
 
@@ -663,6 +672,17 @@ def execute_run(
         if placement is not None
         else default_reports_dir() / f"{run_id}.md"
     )
+    # A review-gated run with a target known to code owns the review file: the agent
+    # writes it, then code publishes it before the verify gates run.  A target parsed
+    # only from the report is deliberately outside this path — code did not know the
+    # target before the agent started, so it cannot safely choose a review file.
+    review_file: Path | None = None
+    if "review_posted" in job.verify and target is not None:
+        review_file = (
+            placement.review_file
+            if placement is not None and placement.review_file is not None
+            else report_path.with_suffix(".review.json")
+        )
     agent_name = placement.agent_name if placement is not None else job.agent_name
     # A placed run's pane sits in a worktree that is removed right after, so it is closed
     # whatever `workspace` says; a root-mode job otherwise leaves its pane in the ambient tab.
@@ -704,6 +724,20 @@ def execute_run(
             branch=branch,
         )
 
+    if review_file is not None:
+        try:
+            # A review left by an earlier attempt must never be posted as this attempt's
+            # review.  Delete it before the agent starts, not between settle and post.
+            review_file.unlink(missing_ok=True)
+        except OSError as e:
+            return RunOutcome(
+                state="failed",
+                run_id=run_id,
+                reason="review_file_cleanup_failed",
+                error=f"{review_file}: {e}",
+                branch=branch,
+            )
+
     # A routine with no prompt still sends an empty one (it fails as agent_prompt_failed).
     prompt = substitute_prompt(
         job.prompt or "",
@@ -711,6 +745,7 @@ def execute_run(
         job_name=job.name,
         run_id=run_id,
         target=target,
+        review_file=review_file,
     )
 
     # A recurring job reuses one agent name, and every settled terminal path below now closes
@@ -1068,6 +1103,41 @@ def execute_run(
             **common,
         )
 
+    verify_gh: GhClient | None = gh
+    if job.verify and verify_gh is None:
+        verify_gh = RealGhClient()
+
+    # The agent writes the review; code publishes it.  This happens after the report
+    # checks but before the verify gates, so `review_posted` can pass by construction and
+    # an invalid/missing file fails with its own deterministic reason.
+    if review_file is not None and target is not None:
+        publisher_gh = verify_gh if verify_gh is not None else RealGhClient()
+        try:
+            result = publish_review(
+                publisher_gh,
+                owner=target.owner,
+                repo=target.repo,
+                number=target.number,
+                review_file=review_file,
+                ensure_marker=placement.marker if placement else None,
+            )
+        except ReviewPublishError as e:
+            common["duration_seconds"] = (
+                datetime.now(UTC) - started_at
+            ).total_seconds()
+            return RunOutcome(
+                state="failed",
+                reason=e.reason,
+                error=e.detail,
+                session_id=session_id,
+                nudged=nudged,
+                resigned_commits=resigned_commits,
+                **common,
+            )
+        for note in result.notes:
+            log.warning("%s: review published with note: %s", job.name, note)
+        common["duration_seconds"] = (datetime.now(UTC) - started_at).total_seconds()
+
     # Post-run verify gates (issue 071): the report is the agent's word, the gates are
     # what proves it. Only after the no_report check, so a missing report keeps its own
     # reason; the gh client is built only for a job that lists a gate.
@@ -1080,7 +1150,7 @@ def execute_run(
                 run_id=run_id,
                 started_at=started_at,
                 report_path=report_path,
-                gh=gh if gh is not None else RealGhClient(),
+                gh=verify_gh if verify_gh is not None else RealGhClient(),
                 trusted_review_authors=trusted_review_authors,
                 target=target,
                 trusted_authors=placement.trusted_authors if placement else None,
