@@ -14,11 +14,14 @@ from types import ModuleType
 from typing import Any, get_args, get_type_hints
 
 import pytest
+import yaml
 
 from herdr_routines import dispatch_common
 from herdr_routines.auto_fix import (
     PostedBody,
     PRInfo,
+    RealGhClient,
+    ReviewRejectedError,
     ReviewSearch,
     attempt_count_for_pr,
     build_fix_prompt,
@@ -148,6 +151,11 @@ class FakeGhClient:
         if self.raise_on == "pr_view":
             raise RuntimeError(f"gh pr view {number} failed")
         return self.pr_views.get(number, {})
+
+    def pr_remove_label(
+        self, *, owner: str, repo: str, number: int, label: str
+    ) -> None:
+        raise NotImplementedError
 
     def pr_add_label(self, *, owner: str, repo: str, number: int, label: str) -> None:
         raise NotImplementedError
@@ -2349,6 +2357,71 @@ def test_build_review_prompt_uses_file_contract_and_forbids_posting() -> None:
     assert "do not post" in lower or "never post" in lower or "post nothing" in lower, (
         prompt
     )
+
+
+def _json_example(prompt: str) -> dict[str, Any]:
+    """The review JSON a prompt shows, parsed: from its first `{` line to the match."""
+    start = re.search(r"^\s*\{$", prompt, re.MULTILINE)
+    assert start is not None, prompt
+    example, _end = json.JSONDecoder().raw_decode(prompt[start.start() :].lstrip())
+    assert isinstance(example, dict)
+    return example
+
+
+def test_build_review_prompt_example_is_valid_json_and_covers_clean_reviews() -> None:
+    from herdr_routines.auto_fix import build_review_prompt, review_marker
+
+    prompt = build_review_prompt(
+        job_name="review-my-prs",
+        target_key="acme/widgets#7",
+        url="https://github.com/acme/widgets/pull/7",
+        report_path="/tmp/reports/r.md",
+    )
+
+    example = _json_example(prompt)
+    assert example["body"].startswith("### Code review\n\nFound N blocking issue(s)")
+    assert review_marker("review-my-prs", "acme/widgets#7") in example["body"]
+    assert len(example["comments"]) == 2
+    # A real newline in the example used to defeat `dedent` for the whole prompt.
+    assert prompt.startswith("You are reviewing")
+    assert "\nSteps:\n" in prompt
+    # The skill's own step 6 stops on a clean review; the prompt has to override it.
+    assert "If step 6 leaves no verified findings, do not stop there" in prompt
+
+
+def test_example_review_job_uses_the_review_file_contract() -> None:
+    """Code posts for a picked, `review_posted` job: a prompt that never names the review
+    file fails every run as `review_file_invalid`."""
+    path = (
+        Path(__file__).resolve().parent.parent / "deploy/jobs.d/fitted-pr-review.yaml"
+    )
+    prompt = yaml.safe_load(path.read_text())["prompt"]
+
+    assert "$ROUTINE_REVIEW_FILE" in prompt
+    assert _prompt_forbids(prompt, "gh pr review"), prompt
+    assert _json_example(prompt)["body"].startswith("### Code review\n\nFound N")
+
+
+@pytest.mark.parametrize(
+    ("result", "rejected"),
+    [
+        ((1, "", "gh: Validation Failed (HTTP 422)"), True),
+        ((1, "", "gh: Bad Gateway (HTTP 502)"), False),
+        ((124, "", "gh timed out"), False),
+    ],
+)
+def test_real_client_types_a_422_review_rejection(
+    monkeypatch: pytest.MonkeyPatch, result: tuple[int, str, str], rejected: bool
+) -> None:
+    client = RealGhClient()
+    monkeypatch.setattr(client, "_run", lambda argv, *, stdin=None: result)
+
+    with pytest.raises(RuntimeError) as excinfo:
+        client.pr_review_create(
+            owner="acme", repo="widgets", number=7, commit_id="a", body="b", comments=[]
+        )
+
+    assert isinstance(excinfo.value, ReviewRejectedError) is rejected
 
 
 def test_spec_documents_host_config_prompt_deploy_note() -> None:

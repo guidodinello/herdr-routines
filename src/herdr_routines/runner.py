@@ -30,7 +30,11 @@ from herdr_routines.herdr import (
     opencode_session_create_args,
 )
 from herdr_routines.repos import CheckoutBusy, ensure_repo
-from herdr_routines.review_post import ReviewPublishError, publish_review
+from herdr_routines.review_post import (
+    PENDING_REVIEW_LABEL,
+    ReviewPublishError,
+    publish_review,
+)
 from herdr_routines.signing import ResignError, resign_unsigned_branch
 from herdr_routines.verify import (
     VerifyContext,
@@ -1119,15 +1123,19 @@ def execute_run(
                 repo=target.repo,
                 number=target.number,
                 review_file=review_file,
+                clear_label=PENDING_REVIEW_LABEL,
                 ensure_marker=placement.marker if placement else None,
             )
         except ReviewPublishError as e:
+            # Code never sent the review, so nothing can be on the PR: a separate reason
+            # keeps one failed PR read from using up the target's attempt budget.
+            not_sent = e.reason == "review_post_failed" and not e.post_attempted
             common["duration_seconds"] = (
                 datetime.now(UTC) - started_at
             ).total_seconds()
             return RunOutcome(
                 state="failed",
-                reason=e.reason,
+                reason="review_post_not_attempted" if not_sent else e.reason,
                 error=e.detail,
                 session_id=session_id,
                 nudged=nudged,

@@ -15,7 +15,7 @@ from typing import Any, cast
 
 import pytest
 
-from herdr_routines.auto_fix import GhClient, PostedBody
+from herdr_routines.auto_fix import GhClient, PostedBody, ReviewRejectedError
 
 # The publisher is imported lazily inside `_publish` (issue 102 is tests-first): until the
 # module exists each test fails on its own with the missing-module error, instead of a
@@ -24,6 +24,13 @@ from herdr_routines.auto_fix import GhClient, PostedBody
 # The head SHA the fake `gh pr view` reports: what a post must carry as `commit_id`.
 HEAD_SHA = "1e5b0da06400c749e4e1771515a747c54bd6b4e1"
 SUMMARY = "Found 0 blocking issue(s) and 0 non-blocking note(s)."
+
+
+def _as_error(error: str | Exception) -> Exception:
+    """A message becomes what `RealGhClient` raises for it: 422 has its own type."""
+    if isinstance(error, Exception):
+        return error
+    return (ReviewRejectedError if "422" in error else RuntimeError)(error)
 
 
 class FakeGh:
@@ -39,9 +46,12 @@ class FakeGh:
         self,
         *,
         head_sha: object = HEAD_SHA,
-        view_error: str | None = None,
-        post_errors: Sequence[str] = (),
+        view_error: str | Exception | None = None,
+        post_errors: Sequence[str | Exception] = (),
+        labels: Sequence[str] = (),
     ) -> None:
+        self.labels = list(labels)
+        self.labels_removed: list[tuple[int, str]] = []
         self.head_sha = head_sha
         self.view_error = view_error
         self.post_errors = list(post_errors)
@@ -54,8 +64,11 @@ class FakeGh:
     def pr_view(self, *, owner: str, repo: str, number: int) -> dict[str, object]:
         self.viewed.append(number)
         if self.view_error is not None:
-            raise RuntimeError(self.view_error)
-        return {"headRefOid": self.head_sha}
+            raise _as_error(self.view_error)
+        return {
+            "headRefOid": self.head_sha,
+            "labels": [{"name": name} for name in self.labels],
+        }
 
     def pr_review_create(
         self,
@@ -76,11 +89,17 @@ class FakeGh:
             }
         )
         if self.post_errors:
-            raise RuntimeError(self.post_errors.pop(0))
+            raise _as_error(self.post_errors.pop(0))
         self.events.append("post")
         self.reviews.append(
             PostedBody(author="tester", body=body, created_at=datetime.now(UTC))
         )
+
+    def pr_remove_label(
+        self, *, owner: str, repo: str, number: int, label: str
+    ) -> None:
+        self.labels_removed.append((number, label))
+        self.events.append(f"unlabel:{label}")
 
     def pr_add_label(self, *, owner: str, repo: str, number: int, label: str) -> None:
         self.labels_added.append((number, label))
@@ -285,3 +304,69 @@ def test_publish_review_post_failure_fails_without_label_change(tmp_path: Path) 
         assert getattr(error, "reason", None) == "review_post_failed", label
         assert gh.attempts == [], label
         assert gh.labels_added == [], label
+
+
+def _write_review_with_finding(tmp_path: Path) -> Path:
+    path = tmp_path / "finding.review.json"
+    finding = {"path": "src/thing.py", "line": 1, "body": "**[blocking]** x"}
+    path.write_text(json.dumps({"body": SUMMARY, "comments": [finding]}))
+    return path
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param("gh api pulls/7/reviews failed: gh timed out", id="timeout"),
+        pytest.param("gh api pulls/7/reviews failed: HTTP 502", id="server-error"),
+        pytest.param(FileNotFoundError("gh"), id="gh-not-spawned"),
+    ],
+)
+def test_a_post_github_did_not_reject_is_never_sent_twice(
+    tmp_path: Path, error: str | Exception
+) -> None:
+    """Only a 422 proves nothing landed; after a timeout a retry could post twice."""
+    gh = FakeGh(post_errors=[error])
+
+    raised = _publish_error(gh, _write_review_with_finding(tmp_path))
+
+    assert getattr(raised, "reason", None) == "review_post_failed"
+    assert getattr(raised, "post_attempted", None) is True
+    assert len(gh.attempts) == 1
+    assert gh.labels_added == []
+
+
+@pytest.mark.parametrize(
+    "gh",
+    [
+        pytest.param(FakeGh(view_error="gh pr view 7 failed"), id="view-fails"),
+        pytest.param(FakeGh(view_error=FileNotFoundError("gh")), id="gh-not-spawned"),
+        pytest.param(FakeGh(head_sha=None), id="head-unreadable"),
+    ],
+)
+def test_a_failure_before_the_post_says_nothing_was_attempted(
+    tmp_path: Path, gh: FakeGh
+) -> None:
+    raised = _publish_error(gh, _write_review_with_finding(tmp_path))
+
+    assert getattr(raised, "reason", None) == "review_post_failed"
+    assert getattr(raised, "post_attempted", None) is False
+    assert gh.attempts == []
+
+
+def test_clear_label_is_removed_after_the_post_only_when_the_pr_has_it(
+    tmp_path: Path,
+) -> None:
+    review_file = _write_review_with_finding(tmp_path)
+
+    gh = FakeGh(labels=["bug", "pending-review"])
+    _publish(gh, review_file, clear_label="pending-review")
+    assert gh.events == ["post", "label:reviewed", "unlabel:pending-review"]
+
+    gh = FakeGh(labels=["bug"])
+    _publish(gh, review_file, clear_label="pending-review")
+    assert gh.labels_removed == []
+
+    gh = FakeGh(labels=["pending-review"], post_errors=["HTTP 502"])
+    with pytest.raises(RuntimeError):
+        _publish(gh, review_file, clear_label="pending-review")
+    assert gh.labels_removed == []

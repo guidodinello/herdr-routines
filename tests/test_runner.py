@@ -2697,8 +2697,12 @@ class ReviewPostGh:
     timestamp, which is what makes the gate pass "by construction" when code posted it.
     """
 
-    def __init__(self, *, poster: str = "tester") -> None:
+    def __init__(
+        self, *, poster: str = "tester", view_error: Exception | None = None
+    ) -> None:
         self.poster = poster
+        self.view_error = view_error
+        self.labels_removed: list[tuple[int, str]] = []
         self.viewed: list[int] = []
         self.attempts: list[dict[str, Any]] = []
         self.reviews: list[PostedBody] = []
@@ -2709,7 +2713,9 @@ class ReviewPostGh:
 
     def pr_view(self, *, owner: str, repo: str, number: int) -> dict[str, object]:
         self.viewed.append(number)
-        return {"headRefOid": _REVIEW_HEAD_SHA}
+        if self.view_error is not None:
+            raise self.view_error
+        return {"headRefOid": _REVIEW_HEAD_SHA, "labels": [{"name": "pending-review"}]}
 
     def pr_review_create(
         self,
@@ -2732,6 +2738,11 @@ class ReviewPostGh:
         self.reviews.append(
             PostedBody(author=self.poster, body=body, created_at=datetime.now(UTC))
         )
+
+    def pr_remove_label(
+        self, *, owner: str, repo: str, number: int, label: str
+    ) -> None:
+        self.labels_removed.append((number, label))
 
     def pr_add_label(self, *, owner: str, repo: str, number: int, label: str) -> None:
         self.labels_added.append((number, label))
@@ -2804,6 +2815,7 @@ def test_execute_run_review_gated_target_posts_review_file_before_verify(
     assert gh.attempts[0]["comments"] == [{**_REVIEW_FINDING, "side": "RIGHT"}]
     assert marker in gh.attempts[0]["body"]
     assert gh.labels_added == [(7, "reviewed")]
+    assert gh.labels_removed == [(7, "pending-review")]
 
     # -- single-target path: the review file defaults next to the run's report -----------
     run_id = "a-review-20261216T050000Z"
@@ -2891,3 +2903,40 @@ def test_execute_run_missing_review_file_fails_review_file_invalid_no_post_no_la
     assert gh.labels_added == []
     # File validation runs before the verify gates, so they never ran.
     assert outcome.verify == ()
+
+
+@pytest.mark.parametrize(
+    "view_error",
+    [
+        pytest.param(RuntimeError("gh pr view 7 failed"), id="gh-fails"),
+        pytest.param(FileNotFoundError("gh"), id="gh-not-spawned"),
+    ],
+)
+def test_execute_run_records_a_review_that_was_never_sent_with_its_own_reason(
+    tmp_path: Path, _isolated_reports_dir: Path, view_error: Exception
+) -> None:
+    """`execute_run` never raises, and a PR it could not read is not `review_post_failed`:
+    that reason uses up the target's attempt budget, and nothing was posted here."""
+    job = make_job(tmp_path, verify=("review_posted",), pick="oldest_unreviewed_pr")
+    run_id = "a-review-20261222T120000Z"
+    report = _isolated_reports_dir / f"{run_id}.md"
+    client = ReviewFileClient(
+        report_path=report,
+        review_path=report.with_suffix(".review.json"),
+        review_content=_review_json(summary=_REVIEW_BLOCKING_SUMMARY),
+    )
+    gh = ReviewPostGh(view_error=view_error)
+
+    outcome = execute_run(
+        job,
+        client,  # type: ignore[arg-type]
+        run_id=run_id,
+        gh=cast(GhClient, gh),
+        trusted_review_authors=("tester",),
+        target=VerifyTarget("acme", "widgets", 7),
+    )
+
+    assert outcome.state == "failed"
+    assert outcome.reason == "review_post_not_attempted"
+    assert gh.attempts == []
+    assert gh.labels_added == []

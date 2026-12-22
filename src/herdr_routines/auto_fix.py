@@ -121,13 +121,21 @@ class GhClient(Protocol):
         comments: Sequence[Mapping[str, object]],
     ) -> None:
         """Post one ``COMMENT`` review (REST ``pulls/{n}/reviews``) with ``body`` and
-        the given inline ``comments``. Raises ``RuntimeError`` on any failure,
-        including GitHub's 422 for an inline comment on a line outside the diff."""
+        the given inline ``comments``. Raises ``ReviewRejectedError`` when GitHub answered
+        422 (for example an inline comment on a line outside the diff), so nothing was
+        posted, and plain ``RuntimeError`` on any other failure, where the review may have
+        landed (a timeout)."""
         ...
 
     def pr_add_label(self, *, owner: str, repo: str, number: int, label: str) -> None:
         """Add one existing label to the PR. Raises ``RuntimeError`` on any failure,
         including a label the repo does not have."""
+        ...
+
+    def pr_remove_label(
+        self, *, owner: str, repo: str, number: int, label: str
+    ) -> None:
+        """Remove one label from the PR. Raises ``RuntimeError`` on any failure."""
         ...
 
     def pr_create(
@@ -222,6 +230,14 @@ class EligiblePR:
     reason: Literal["ci_failure", "unresolved_threads", "both"]
 
 
+class ReviewRejectedError(RuntimeError):
+    """GitHub refused the review payload (HTTP 422): nothing was posted."""
+
+
+# `gh api` prints an HTTP failure to stderr as `gh: <message> (HTTP <status>)`.
+_GH_HTTP_422 = "(HTTP 422)"
+
+
 class RealGhClient:
     """Subprocess-based gh CLI implementation."""
 
@@ -294,10 +310,11 @@ class RealGhClient:
                 # `state`/`url` for stage 5's gate 5 (issue 056 phase C), which has to
                 # confirm the PR it just opened is the live one on the right head;
                 # `comments`/`reviews` for gate 6's tier-label check, `headRefOid` for
-                # issue 070's "did the fix worker move the head". All are additive:
+                # issue 070's "did the fix worker move the head", `labels` for the review
+                # publisher's `pending-review` removal (issue 102). All are additive:
                 # `statusCheckRollup` is still there for the CI gate.
                 "--json",
-                "statusCheckRollup,headRefName,headRefOid,state,url,comments,reviews",
+                "statusCheckRollup,headRefName,headRefOid,state,url,comments,reviews,labels",
             ]
         )
         if exit_code != 0:
@@ -493,11 +510,24 @@ class RealGhClient:
             stdin=json.dumps(payload),
         )
         if exit_code != 0:
-            raise RuntimeError(
-                f"gh api pulls/{number}/reviews failed: {stderr.strip()}"
-            )
+            error = ReviewRejectedError if _GH_HTTP_422 in stderr else RuntimeError
+            raise error(f"gh api pulls/{number}/reviews failed: {stderr.strip()}")
 
     def pr_add_label(self, *, owner: str, repo: str, number: int, label: str) -> None:
+        self._edit_label(
+            "--add-label", owner=owner, repo=repo, number=number, label=label
+        )
+
+    def pr_remove_label(
+        self, *, owner: str, repo: str, number: int, label: str
+    ) -> None:
+        self._edit_label(
+            "--remove-label", owner=owner, repo=repo, number=number, label=label
+        )
+
+    def _edit_label(
+        self, flag: str, *, owner: str, repo: str, number: int, label: str
+    ) -> None:
         exit_code, _stdout, stderr = self._run(
             [
                 "gh",
@@ -506,7 +536,7 @@ class RealGhClient:
                 str(number),
                 "--repo",
                 f"{owner}/{repo}",
-                "--add-label",
+                flag,
                 label,
             ]
         )
@@ -1090,11 +1120,14 @@ def build_review_prompt(
            author does not count:
                {marker}
         2. Otherwise run the `code-review` skill against {url} in single-session mode
-           and follow steps 1-7. Do not run the skill's step 8.
+           and follow steps 1-7. Do not run the skill's step 8. This PR was picked for
+           review on purpose: do not skip it as an automated or obviously-fine PR (the
+           skill's step 1). If step 6 leaves no verified findings, do not stop there:
+           still write the clean review below.
         3. Instead of posting, write one valid JSON review to $ROUTINE_REVIEW_FILE:
 
            {{
-             "body": "### Code review\n\nFound N blocking issue(s) and M non-blocking note(s).\n\n{marker}",
+             "body": "### Code review\\n\\nFound N blocking issue(s) and M non-blocking note(s).\\n\\n{marker}",
              "comments": [
                {{"path": "src/pkg/file.py", "line": 42, "body": "**[blocking]** Brief description. (confidence: high)"}},
                {{"path": "tests/test_file.py", "line": 17, "body": "**[non-blocking]** Brief description. (confidence: medium)"}}
@@ -1110,6 +1143,8 @@ def build_review_prompt(
            preserve the code-review skill's confidence tier (for example
            `confidence: high`) in the finding body. A clean review has zero counts and
            an empty `comments` list.
+        4. Run `python3 -m json.tool $ROUTINE_REVIEW_FILE` and fix the file until it
+           prints without an error. An invalid file is not posted and fails the run.
 
         Posting is code's job. Do not post anything to GitHub and do not change the PR's
         labels. Never call `gh pr review --comment`, `gh pr review`, `gh api .../reviews`
@@ -1125,10 +1160,12 @@ def build_review_prompt(
 
 # Failure reasons that still consume a review target's budget: the agent got the prompt and
 # ran to settle (or to a state we cannot tell from it), so a review may well have landed — an
-# unread or missing marker, a report the agent skipped after posting, or a review file that
-# could not be published. Re-dispatching would risk a duplicate review. Every other failure
-# (worktree, agent start/prompt, quota) happens before the agent could post anything and must
-# not burn the target's only attempt.
+# unread or missing marker, a report the agent skipped after posting, a post that failed
+# without GitHub's answer (`review_post_failed`), or an unusable review file from an agent
+# that may have posted by itself (`review_file_invalid`). Re-dispatching would risk a
+# duplicate review. Every other failure happens before anything could be posted and must not
+# burn the target's only attempt: worktree, agent start/prompt, quota, and
+# `review_post_not_attempted` (code could not read the PR, so it never sent the review).
 # `review_not_posted` / `review_verification_failed` are the reasons the review-only dispatch
 # recorded (issue 055); they stay counted for the history already on disk.
 _REVIEW_COUNTABLE_FAILURES = frozenset(

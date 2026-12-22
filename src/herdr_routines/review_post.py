@@ -18,7 +18,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Final, Literal
 
-from herdr_routines.auto_fix import GhClient
+from herdr_routines.auto_fix import GhClient, ReviewRejectedError
 from herdr_routines.gates import BLOCKING_SUMMARY_RE
 from herdr_routines.verify import CODE_REVIEW_HEADER
 
@@ -29,6 +29,10 @@ REVIEW_FILE_NAME: Final = "pipeline-review.json"
 
 # The label added only after a review has landed.
 REVIEWED_LABEL: Final = "reviewed"
+
+# The label a PR waiting for a review carries. Routine runs clear it with the post; the
+# pipeline's own PRs never carry it.
+PENDING_REVIEW_LABEL: Final = "pending-review"
 
 # A GitHub object SHA.  The publisher refuses an unreadable or malformed head rather than
 # posting a review against a commit id it did not resolve.
@@ -70,12 +74,19 @@ class PublishResult:
 
 
 class ReviewPublishError(RuntimeError):
-    """A review file that cannot be posted, with a machine-readable reason."""
+    """A review file that cannot be posted, with a machine-readable reason.
 
-    def __init__(self, reason: PublishReason, detail: str) -> None:
+    ``post_attempted`` is False when the publisher failed before sending anything to
+    GitHub, so a caller can tell "certainly not posted" from "may have landed".
+    """
+
+    def __init__(
+        self, reason: PublishReason, detail: str, *, post_attempted: bool = False
+    ) -> None:
         super().__init__(detail)
         self.reason: PublishReason = reason
         self.detail = detail
+        self.post_attempted = post_attempted
 
 
 def _invalid(path: Path, why: str) -> ReviewPublishError:
@@ -156,6 +167,13 @@ def folded_body(review: Review) -> str:
     return f"{review.body}\n\n#### Findings\n\n{items}"
 
 
+def _has_label(view: dict[str, object], label: str) -> bool:
+    labels = view.get("labels")
+    return isinstance(labels, list) and any(
+        isinstance(entry, dict) and entry.get("name") == label for entry in labels
+    )
+
+
 def publish_review(
     gh: GhClient,
     *,
@@ -164,22 +182,31 @@ def publish_review(
     number: int,
     review_file: Path,
     reviewed_label: str = REVIEWED_LABEL,
+    clear_label: str | None = None,
     ensure_marker: str | None = None,
 ) -> PublishResult:
-    """Validate and publish one review file, then add its label.
+    """Validate and publish one review file, then update the PR's labels.
 
     The post is a ``COMMENT`` review on the PR's current head SHA.  If GitHub rejects the
-    inline comments, the publisher retries once with those comments folded into the body.
-    A failed post is a ``review_post_failed`` error and no label is changed.  A label
+    inline comments (422), the publisher retries once with those comments folded into the
+    body.  No other failure is retried: after a timeout the review may already be on the
+    PR.  A failed post is a ``review_post_failed`` error and no label is changed.  A label
     failure after a successful post is non-fatal: the review is already on the PR.
+
+    ``clear_label`` is removed after the post when the PR carries it.  ``ready-to-merge``
+    is never added, even for a clean review: it approves the merge, and "0 findings" from
+    one unattended model is not enough for that.
+
+    ``OSError`` (``gh`` could not be spawned) is handled like any other ``gh`` failure.
     """
     review = with_marker(read_review_file(review_file), ensure_marker)
 
     try:
         view: object = gh.pr_view(owner=owner, repo=repo, number=number)
-    except RuntimeError as e:
+    except (RuntimeError, OSError) as e:
         raise ReviewPublishError("review_post_failed", str(e)) from e
-    head = view.get("headRefOid") if isinstance(view, dict) else None
+    pr = view if isinstance(view, dict) else {}
+    head = pr.get("headRefOid")
     if not (isinstance(head, str) and _HEAD_SHA_RE.fullmatch(head)):
         raise ReviewPublishError(
             "review_post_failed", f"PR head SHA unreadable: {head!r}"
@@ -208,15 +235,17 @@ def publish_review(
     posted_body = review.body
     try:
         post(review.body, review.comments)
-    except RuntimeError as e:
-        if not review.comments:
-            raise ReviewPublishError("review_post_failed", str(e)) from e
+    except (RuntimeError, OSError) as e:
+        if not review.comments or not isinstance(e, ReviewRejectedError):
+            raise ReviewPublishError(
+                "review_post_failed", str(e), post_attempted=True
+            ) from e
         posted_body = folded_body(review)
         try:
             post(posted_body, ())
-        except RuntimeError as retry_error:
+        except (RuntimeError, OSError) as retry_error:
             raise ReviewPublishError(
-                "review_post_failed", str(retry_error)
+                "review_post_failed", str(retry_error), post_attempted=True
             ) from retry_error
         folded = True
         notes.append(
@@ -226,9 +255,14 @@ def publish_review(
     label_added = True
     try:
         gh.pr_add_label(owner=owner, repo=repo, number=number, label=reviewed_label)
-    except RuntimeError as e:
+    except (RuntimeError, OSError) as e:
         label_added = False
         notes.append(f"could not add `{reviewed_label}`: {e}")
+    if clear_label is not None and _has_label(pr, clear_label):
+        try:
+            gh.pr_remove_label(owner=owner, repo=repo, number=number, label=clear_label)
+        except (RuntimeError, OSError) as e:
+            notes.append(f"could not remove `{clear_label}`: {e}")
 
     return PublishResult(
         body=posted_body,
