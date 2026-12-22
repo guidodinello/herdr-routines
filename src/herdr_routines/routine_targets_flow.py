@@ -472,6 +472,7 @@ def _run_one_target(
                 workdir=wt_path,
                 agent_name=agent_name,
                 report_path=report_path,
+                review_file=report_path.with_suffix(".review.json"),
                 marker=review_marker(job.name, cand.target_key),
                 trusted_authors=trusted_authors,
             ),

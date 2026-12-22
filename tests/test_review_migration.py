@@ -10,6 +10,7 @@ does on the Pi), a fake `gh` and two real local git origins.
 """
 
 import dataclasses
+import json
 import re
 import shutil
 from dataclasses import dataclass
@@ -77,8 +78,11 @@ def _pr(
 
 
 class _MigrationGh(ReviewGh):
-    """`ReviewGh` with per-PR review threads: seeded bodies, one unreadable first read, and
-    the review the fake agent posts. Fresh, so the post-run gate counts it."""
+    """`ReviewGh` with per-PR review threads: seeded bodies and one unreadable first read.
+
+    The review published from the agent's file is recorded by `ReviewGh` itself, so the
+    post-run gate sees the same fresh body it would see in production.
+    """
 
     def __init__(
         self, *, fail_first_read: set[str], job_name: str = JOB, **kw: Any
@@ -95,21 +99,12 @@ class _MigrationGh(ReviewGh):
         if key in self.fail_first_read:
             self.fail_first_read.discard(key)
             return None
-        bodies = list(self.raw_bodies.get(key, []))
-        if key in self.posted:
-            bodies.append(
-                PostedBody(
-                    author=self.user,
-                    body=review_marker(self.job_name, key),
-                    created_at=datetime.now(UTC),
-                )
-            )
-        return bodies
+        return super().pr_review_bodies(owner=owner, repo=repo, number=number)
 
 
 class _MigrationClient(ReviewHerdrClient):
-    """Serves the review-only path and the `execute_run` path alike: the agent posts the
-    marker for its target and writes the report the prompt names."""
+    """Serves the review-only path and the `execute_run` path alike: the agent writes the
+    review file and report the prompt names; code publishes the review."""
 
     def __init__(self, gh: _MigrationGh) -> None:
         super().__init__()
@@ -121,8 +116,23 @@ class _MigrationClient(ReviewHerdrClient):
     def _agent(self, text: str) -> None:
         key = re.search(r"key=(\S+)", text)
         report = re.search(r"Report: (\S+)", text)
-        assert key and report, text
-        self.gh.posted.add(key.group(1))
+        review = re.search(r"Review file: (\S+)", text)
+        marker = re.search(r"<!-- herdr-routines:review .*? -->", text)
+        assert key and report and review and marker, text
+        review_path = Path(review.group(1))
+        review_path.parent.mkdir(parents=True, exist_ok=True)
+        review_path.write_text(
+            json.dumps(
+                {
+                    "body": (
+                        "### Code review\n\n"
+                        "Found 0 blocking issue(s) and 0 non-blocking note(s).\n\n"
+                        f"{marker.group(0)}"
+                    ),
+                    "comments": [],
+                }
+            )
+        )
         path = Path(report.group(1))
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("## Outcome: ok\nreviewed\n")
@@ -365,7 +375,7 @@ ROUTINE_NOW = datetime(2026, 10, 10, 8, 35, tzinfo=UTC)
 
 
 class _SilentClient(_MigrationClient):
-    """An agent that writes its report but posts no review for the targets in `silent`."""
+    """An agent that writes its report but no review file for the targets in `silent`."""
 
     silent: frozenset[str] = frozenset()
 
@@ -426,6 +436,7 @@ def _world(
         "prompt: |\n"
         "  Review $ROUTINE_TARGET ($ROUTINE_TARGET_URL)\n"
         "  Report: $ROUTINE_REPORT\n"
+        "  Review file: $ROUTINE_REVIEW_FILE\n"
         "  End the review with <!-- herdr-routines:review job=pr-sweeper "
         "key=$ROUTINE_TARGET -->\n" + job_yaml
     )
@@ -500,7 +511,8 @@ def test_routine_fans_out_over_targets(
         "acme/widgets#3",
     ]
     assert len(world.client.names) == 3
-    # Each is verified on its own PR: the one that posted nothing fails, the others do not.
+    # Each is verified on its own PR: the one that wrote no review file fails, the others
+    # do not.
     per_target = {
         (r.extra or {})["target_key"]: r
         for r in read_job(world.history, "pr-sweeper")
@@ -513,8 +525,10 @@ def test_routine_fans_out_over_targets(
     }
     failed = per_target["acme/widgets#2"].extra
     assert failed is not None
-    assert failed["reason"] == "verify_failed:review_posted"
-    assert failed["error"] == "review_not_posted"
+    assert failed["reason"] == "review_file_invalid"
+    error = failed["error"]
+    assert isinstance(error, str)
+    assert "review file is missing" in error
     assert failed["verified"] is False
     assert outcome.any_job_failed is True
     aggregate = read_job(world.history, "pr-sweeper")[-1]
@@ -707,6 +721,9 @@ def test_per_target_running_records_carry_the_occurrences_trigger(
         ("failed", "blocked", True),
         ("failed", "unsettled_status_working", True),
         ("interrupted_unknown", "unsettled_status_unknown", True),
+        ("failed", "review_file_invalid", True),
+        ("failed", "review_post_failed", True),
+        ("failed", "review_post_not_attempted", False),
         ("failed", "worktree_failed", False),
         ("failed", "clone_failed", False),
         ("failed", "pane_creation_failed", False),

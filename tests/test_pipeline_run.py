@@ -33,7 +33,12 @@ from typing import Any, Final, cast
 import pytest
 
 from herdr_routines import pipeline_run, runner, tick
-from herdr_routines.auto_fix import GhClient, PostedBody, ReviewSearch
+from herdr_routines.auto_fix import (
+    GhClient,
+    PostedBody,
+    ReviewRejectedError,
+    ReviewSearch,
+)
 from herdr_routines.gates import GATE_STAGE_CHOICES, PR_GATE_STAGES, gate3_test_names
 from herdr_routines.herdr import HerdrClient, HerdrCliError, PromptWatchdogKilled
 from herdr_routines.pipeline_run import (
@@ -537,6 +542,11 @@ class FakeGh:
             raise RuntimeError(self.inline_comments_error)
         return self.inline_comments
 
+    def pr_remove_label(
+        self, *, owner: str, repo: str, number: int, label: str
+    ) -> None:
+        raise NotImplementedError
+
     def pr_add_label(self, *, owner: str, repo: str, number: int, label: str) -> None:
         if self.label_error is not None:
             raise RuntimeError(self.label_error)
@@ -561,7 +571,8 @@ class FakeGh:
             }
         )
         if self.review_post_errors:
-            raise RuntimeError(self.review_post_errors.pop(0))
+            message = self.review_post_errors.pop(0)
+            raise (ReviewRejectedError if "422" in message else RuntimeError)(message)
         author = {"login": self.poster_login}
         self.reviews.append({"author": author, "body": body})
         self.inline_comments.extend(

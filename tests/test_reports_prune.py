@@ -250,6 +250,11 @@ def test_prune_reports_survives_per_entry_error(
 # `pipeline-review.json` next to `state.json`, removed before stage 6 starts so a review
 # left by an earlier attempt is never posted as this one's. It never names a report or a
 # history roll.
+#
+# runner.py (issue 102) is reviewed and allowed on the same terms: its only unlink is the
+# review-gated run's own `*.review.json` next to its report, removed before the agent starts
+# so an earlier attempt's review is never posted as this one's. It never names a report or a
+# history roll.
 _DELETE_CALL_RE = re.compile(r"\.(?:unlink|rmdir)\(|\bos\.remove\(|\bshutil\.rmtree\(")
 _EXPECTED_DELETERS = {
     "claims.py",
@@ -259,6 +264,7 @@ _EXPECTED_DELETERS = {
     "pipeline_run.py",
     "reports_prune.py",
     "repos.py",
+    "runner.py",
     "tmp_hygiene.py",
 }
 

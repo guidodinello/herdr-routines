@@ -1,7 +1,7 @@
 ---
 id: "102"
 title: "Routine review jobs: post the fallback model's review from code, as 098 does for stage 6"
-status: open
+status: done
 priority: medium
 area: runner
 ---
@@ -76,3 +76,8 @@ Unknowns to settle in the plan, not guessed here:
 
 - **2026-12-13**: filed from the check in PR #326 (issues 091/099 close-out). Not part of
   the quota markers: detection worked (`quota_exhausted` in about 38 s on 12-11 and 12-12).
+- **2026-12-22**: PR #332 review fixes. Code removes `pending-review` with the post, but never
+  adds `ready-to-merge` on a clean review: that label approves the merge, and "0 findings" from
+  one unattended model is not enough for it. A PR that code could not read before posting
+  fails `review_post_not_attempted`, which does not use up the target's attempt. Only a 422 is
+  retried with the comments folded in, so a timeout cannot post twice.

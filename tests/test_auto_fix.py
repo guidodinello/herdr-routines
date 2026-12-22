@@ -6,6 +6,7 @@ docs/pipeline/runs/20260829T050025Z/spec.md.
 import ast
 import inspect
 import json
+import re
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -13,11 +14,14 @@ from types import ModuleType
 from typing import Any, get_args, get_type_hints
 
 import pytest
+import yaml
 
 from herdr_routines import dispatch_common
 from herdr_routines.auto_fix import (
     PostedBody,
     PRInfo,
+    RealGhClient,
+    ReviewRejectedError,
     ReviewSearch,
     attempt_count_for_pr,
     build_fix_prompt,
@@ -147,6 +151,11 @@ class FakeGhClient:
         if self.raise_on == "pr_view":
             raise RuntimeError(f"gh pr view {number} failed")
         return self.pr_views.get(number, {})
+
+    def pr_remove_label(
+        self, *, owner: str, repo: str, number: int, label: str
+    ) -> None:
+        raise NotImplementedError
 
     def pr_add_label(self, *, owner: str, repo: str, number: int, label: str) -> None:
         raise NotImplementedError
@@ -2279,3 +2288,166 @@ def test_real_gh_review_post_sends_json_payload_on_stdin(
         "event": "COMMENT",
         "comments": [comment],
     }
+
+
+# -- issue 102 (the routine half of 098: the agent writes a file, code posts) ----------
+
+
+def _prompt_forbids(prompt: str, needle: str) -> bool:
+    """Whether at least one mention of `needle` sits inside a prohibition.
+
+    Deliberately forgiving of wrapping: the negation and the command can be on different
+    lines of the same paragraph, so a 200-char window decides.
+    """
+    lower = prompt.lower()
+    if needle not in lower:
+        return False
+    negations = ("do not", "don't", "never", "must not", "not allowed", "forbid")
+    for index in (i for i in range(len(lower)) if lower.startswith(needle, i)):
+        window = lower[max(0, index - 200) : index + len(needle) + 200]
+        if any(negation in window for negation in negations):
+            return True
+    return False
+
+
+def test_build_review_prompt_uses_file_contract_and_forbids_posting() -> None:
+    """AC 6 (issue 102): the engine review prompt mirrors stage 6.
+
+    Run `code-review` steps 1-7, write the JSON review to `$ROUTINE_REVIEW_FILE` with the
+    blocking/non-blocking summary line and path/line/body comments, keep the marker and
+    the report/Target lines, and never post or label: code owns steps 8+.
+    """
+    from herdr_routines.auto_fix import build_review_prompt, review_marker
+
+    marker = review_marker("review-my-prs", "acme/widgets#7")
+    report_path = "/tmp/reports/auto-review-r1-ab12cd.md"
+    prompt = build_review_prompt(
+        job_name="review-my-prs",
+        target_key="acme/widgets#7",
+        url="https://github.com/acme/widgets/pull/7",
+        report_path=report_path,
+    )
+    lower = prompt.lower()
+
+    assert "code-review" in prompt
+    # Steps 1-7, stopping before the skill's own step 8 (the post).
+    assert re.search(r"steps?\s+1\s*(?:to|-|–|—)\s*7", prompt), prompt
+    assert "$ROUTINE_REVIEW_FILE" in prompt
+    assert "$ROUTINE_REPORT" in prompt
+    # The summary line the publisher requires, in the skill's own wording.
+    assert "blocking issue(s)" in lower
+    assert "non-blocking note(s)" in lower
+    # The JSON shape the publisher validates.
+    for field in ('"body"', '"comments"', '"path"', '"line"'):
+        assert field in prompt, field
+    assert "**[blocking]**" in prompt
+    assert "**[non-blocking]**" in prompt
+    # code-review's findings keep their confidence tiers.
+    assert "confidence" in lower
+    # The per-target marker, the report and the Target line are all still required.
+    assert marker in prompt
+    assert "Report:" in prompt and report_path in prompt
+    assert "Target:" in prompt and "acme/widgets#7" in prompt
+    assert "https://github.com/acme/widgets/pull/7" in prompt
+
+    # No posting, no changing labels, no gh review/comment calls: code does those now.
+    assert _prompt_forbids(prompt, "gh pr review"), prompt
+    assert _prompt_forbids(prompt, "gh api"), prompt
+    assert _prompt_forbids(prompt, "label"), prompt
+    assert "do not post" in lower or "never post" in lower or "post nothing" in lower, (
+        prompt
+    )
+
+
+def _json_example(prompt: str) -> dict[str, Any]:
+    """The review JSON a prompt shows, parsed: from its first `{` line to the match."""
+    start = re.search(r"^\s*\{$", prompt, re.MULTILINE)
+    assert start is not None, prompt
+    example, _end = json.JSONDecoder().raw_decode(prompt[start.start() :].lstrip())
+    assert isinstance(example, dict)
+    return example
+
+
+def test_build_review_prompt_example_is_valid_json_and_covers_clean_reviews() -> None:
+    from herdr_routines.auto_fix import build_review_prompt, review_marker
+
+    prompt = build_review_prompt(
+        job_name="review-my-prs",
+        target_key="acme/widgets#7",
+        url="https://github.com/acme/widgets/pull/7",
+        report_path="/tmp/reports/r.md",
+    )
+
+    example = _json_example(prompt)
+    assert example["body"].startswith("### Code review\n\nFound N blocking issue(s)")
+    assert review_marker("review-my-prs", "acme/widgets#7") in example["body"]
+    assert len(example["comments"]) == 2
+    # A real newline in the example used to defeat `dedent` for the whole prompt.
+    assert prompt.startswith("You are reviewing")
+    assert "\nSteps:\n" in prompt
+    # The skill's own step 6 stops on a clean review; the prompt has to override it.
+    assert "If step 6 leaves no verified findings, do not stop there" in prompt
+
+
+def test_example_review_job_uses_the_review_file_contract() -> None:
+    """Code posts for a picked, `review_posted` job: a prompt that never names the review
+    file fails every run as `review_file_invalid`."""
+    path = (
+        Path(__file__).resolve().parent.parent / "deploy/jobs.d/fitted-pr-review.yaml"
+    )
+    prompt = yaml.safe_load(path.read_text())["prompt"]
+
+    assert "$ROUTINE_REVIEW_FILE" in prompt
+    assert _prompt_forbids(prompt, "gh pr review"), prompt
+    assert _json_example(prompt)["body"].startswith("### Code review\n\nFound N")
+
+
+@pytest.mark.parametrize(
+    ("result", "rejected"),
+    [
+        ((1, "", "gh: Validation Failed (HTTP 422)"), True),
+        ((1, "", "gh: Bad Gateway (HTTP 502)"), False),
+        ((124, "", "gh timed out"), False),
+    ],
+)
+def test_real_client_types_a_422_review_rejection(
+    monkeypatch: pytest.MonkeyPatch, result: tuple[int, str, str], rejected: bool
+) -> None:
+    client = RealGhClient()
+    monkeypatch.setattr(client, "_run", lambda argv, *, stdin=None: result)
+
+    with pytest.raises(RuntimeError) as excinfo:
+        client.pr_review_create(
+            owner="acme", repo="widgets", number=7, commit_id="a", body="b", comments=[]
+        )
+
+    assert isinstance(excinfo.value, ReviewRejectedError) is rejected
+
+
+def test_spec_documents_host_config_prompt_deploy_note() -> None:
+    """AC 7 (issue 102): the required Pi host-config prompt edit is a deploy note.
+
+    Host job files live in `~/.config/herdr-routines/jobs.d/`, outside git, so the spec
+    must name the exact `fitted-pr-review` delta (step 8/post/label instructions become
+    the file-write contract naming `$ROUTINE_REVIEW_FILE`) and state that no host-config
+    file is changed in this repo.
+    """
+    repo_root = Path(__file__).resolve().parent.parent
+    spec = repo_root / "docs" / "pipeline" / "runs" / "20261216T050000Z" / "spec.md"
+    text = spec.read_text()
+    lower = text.lower()
+
+    assert "host-config" in lower
+    assert "no host-config files in git" in lower
+    # The deploy note itself: the affected Pi job, its out-of-git location and the delta.
+    deploy_note = text.split("Host-config prompt change", 1)[1].split("### 4", 1)[0]
+    note = deploy_note.lower()
+    assert "fitted-pr-review" in deploy_note
+    assert "~/.config/herdr-routines/jobs.d/" in deploy_note
+    assert "$ROUTINE_REVIEW_FILE" in deploy_note
+    assert "prompt delta" in note
+    assert "replace step 8" in note
+    assert "post" in note and "label" in note
+    assert "file-write" in note or "file-based" in note
+    # No host-config job file is tracked here: the change is applied on the Pi at deploy.
+    assert not (repo_root / ".config" / "herdr-routines" / "jobs.d").exists()
