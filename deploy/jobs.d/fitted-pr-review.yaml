@@ -15,6 +15,11 @@
 #                      this run started
 #   report_wellformed  the report is real Markdown (not empty, not one line of `\n` escapes)
 #
+# With `review_posted` and a picked PR, code posts the review (issue 102): the agent writes
+# it as JSON to $ROUTINE_REVIEW_FILE, and code posts it, adds `reviewed` and removes
+# `pending-review`. A prompt that tells the agent to post instead writes no file, and the
+# run fails `review_file_invalid`.
+#
 # Ships DISABLED; point `repo` at your checkout and enable it. Only a `routine` job honors
 # `pick` and `verify`; both are also inheritable from defaults.yaml (an explicit `null` /
 # `[]` opts out).
@@ -27,7 +32,28 @@ agent_kind: opencode
 model: null
 pick: oldest_unreviewed_pr
 prompt: |
-  Run /code-review on $ROUTINE_TARGET and post the review on the PR.
+  Run /code-review on $ROUTINE_TARGET, following the skill's steps 1-7. Do not run its
+  step 8. This PR was picked for review on purpose: do not skip it as an automated or
+  obviously-fine PR. If step 6 leaves no verified findings, still write the clean review.
+
+  Do not post anything to GitHub and do not change the PR's labels: code does both. Never
+  call `gh pr review`, `gh pr comment` or `gh api .../reviews`.
+
+  Write the review as JSON to $ROUTINE_REVIEW_FILE:
+
+  {
+    "body": "### Code review\n\nFound N blocking issue(s) and M non-blocking note(s).",
+    "comments": [
+      {"path": "src/pkg/file.py", "line": 42, "body": "**[blocking]** Brief description."}
+    ]
+  }
+
+  `body` must contain that summary line with the real counts, even when both are zero.
+  Each finding goes in `comments` with `path`, `line` (new side of the diff) and a `body`
+  that starts with `**[blocking]**` or `**[non-blocking]**`. A clean review has an empty
+  `comments` list. Run `python3 -m json.tool $ROUTINE_REVIEW_FILE` and fix the file until
+  it prints without an error.
+
   Then write your summary to $ROUTINE_REPORT as Markdown.
 verify:
   - review_posted

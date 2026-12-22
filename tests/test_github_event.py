@@ -242,6 +242,11 @@ class EventGhClient:
         self.calls.append(f"pr_review_comments:{number}")
         return []
 
+    def pr_remove_label(
+        self, *, owner: str, repo: str, number: int, label: str
+    ) -> None:
+        raise NotImplementedError
+
     def pr_add_label(self, *, owner: str, repo: str, number: int, label: str) -> None:
         raise NotImplementedError
 
