@@ -285,6 +285,9 @@ considered met). One-liner index; full detail in the issue file.
   fallback review runs swapped the label and wrote "no issues found" but posted nothing
   (`verify_failed:review_posted`); 098 fixed this for stage 6 only. →
   [`102`](docs/process/issues/102-fallback-review-not-posted.md)
+- **Move the Pi's review job prompts to the review-file contract** — since #332 a host prompt
+  that posts its own review fails every run with `review_file_invalid`. →
+  [`103`](docs/process/issues/103-pi-review-prompts-file-contract.md)
 
 ## Later
 
