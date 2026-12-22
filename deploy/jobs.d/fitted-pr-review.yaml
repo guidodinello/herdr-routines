@@ -8,6 +8,12 @@
 # A selector that errors fails the run as `selector_failed`, it never reads as "nothing
 # to do". The pick reaches the prompt as $ROUTINE_TARGET (<owner>/<repo>#<n>).
 #
+# `pick_skip_labels:` (a YAML list of label names, only with `pick: oldest_unreviewed_pr`)
+# exempts PRs carrying any of those labels, matched case-insensitively by whole name. Use
+# it to pass over PRs already reviewed elsewhere, e.g. `pick_skip_labels: [release]` for a
+# `development` → `main` release PR. An unreadable `labels` payload fails the selector
+# rather than guessing "not skipped".
+#
 # A routine run is `done` once its agent settles with a non-empty $ROUTINE_REPORT, which
 # is the agent's word. `verify:` lists post-run gates the runner checks before recording
 # the run; any failed gate makes it `failed` with reason `verify_failed:<gate>`.
