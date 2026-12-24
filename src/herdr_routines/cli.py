@@ -26,12 +26,11 @@ from herdr_routines import gc, reports_prune, tick
 from herdr_routines.config import (
     DEFAULT_REPORTS_MAX_AGE_DAYS,
     TINY_HISTORY_MAX_BYTES,
-    ConfigError,
     Job,
     RoutinesConfig,
     default_config_path,
-    load_config,
 )
+from herdr_routines.config_file import ConfigError, load_config
 from herdr_routines.digest import digest_now
 from herdr_routines.dispatch_common import Occurrence, _notify
 from herdr_routines.gates import (
