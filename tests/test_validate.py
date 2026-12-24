@@ -446,7 +446,7 @@ def test_validate_warns_on_tiny_history_max_bytes(tmp_path: Path) -> None:
     """Acceptance 16: `history_max_bytes` below 1 MiB is a warning, not an error. It is legal
     — it just rolls the log on essentially every tick, and `validate` is the only place anyone
     would notice before wondering why the state dir is full of rolls. Same posture as the
-    `$ROUTINE_REPORT` warnings: stderr, exit code unchanged.
+    `$ROUTINE_REPORT` warnings: a warning finding, never an error.
 
     A value at or above 1 MiB must stay silent, or the warning is noise on every run — and
     so must an unset threshold, which means no rotation at all.

@@ -6,7 +6,7 @@ requests on GitHub.
 ## Language
 
 **Job**:
-One scheduled piece of work, declared in a job file.
+One piece of work declared in a job file, fired by a cron, an event or a request.
 _Avoid_: task, routine (which is one kind of **Job**)
 
 **Job key**:

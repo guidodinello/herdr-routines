@@ -653,7 +653,7 @@ def test_validate_warns_on_untriggered_or_unrunnable_request_job(
 
     err = capsys.readouterr().err
     assert rc == 0, err
-    assert "idle: no trigger" in err
+    assert "warning: idle: no trigger" in err
     assert "dead: request: true but enabled: false" in err
     assert "fine:" not in err and "daily:" not in err
 
