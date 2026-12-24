@@ -12,12 +12,19 @@ from typing import Any
 
 import pytest
 
+from herdr_routines.auto_fix import (
+    attempt_count_for_event,
+    attempt_count_for_pr,
+    attempt_count_for_target,
+)
+from herdr_routines.cli import main
 from herdr_routines.config import RoutinesConfig
 from herdr_routines.herdr import HerdrCliError
 from herdr_routines.history import TERMINAL_STATES, HistoryRecord, read_job
 from herdr_routines.reasons import retried_by_default
 from herdr_routines.tick import run_tick
 from tests.dispatch_modules import patch_dispatch
+from tests.test_digest import write_config
 from tests.test_pipeline_run import (
     SESSION_IDS,
     FakeGh,
@@ -213,3 +220,51 @@ def test_the_retry_of_an_event_run_still_names_the_event(
     assert [(r.state, (r.extra or {}).get("trigger")) for r in endings] == [
         ("done", "event")
     ]
+
+
+# Rows as earlier versions wrote them, byte for byte in shape: no `trigger`, a dirty-worktree
+# refusal as `failed`, the review-only dispatch's `review_not_posted`, the pipeline's
+# catch-all `orchestrator_failed`, and `report_path` as a key.
+_OLD_ROWS = """\
+{"ts": "2026-01-01T03:00:00+00:00", "job": "fix", "state": "done", "run_id": "fix-1", "pr_number": 7}
+{"ts": "2026-01-02T03:00:00+00:00", "job": "fix", "state": "failed", "run_id": "fix-2", "pr_number": 7, "reason": "worktree_reuse_not_clean"}
+{"ts": "2026-01-03T03:00:00+00:00", "job": "events", "state": "failed", "run_id": "events-1", "event_id": "evt-1", "reason": "gate_failed"}
+{"ts": "2026-01-04T03:00:00+00:00", "job": "review", "state": "failed", "run_id": "review-1", "target_key": "acme/widgets#7", "reason": "review_not_posted"}
+{"ts": "2026-01-05T03:00:00+00:00", "job": "night", "state": "running", "run_id": "night-1"}
+{"ts": "2026-01-05T04:00:00+00:00", "job": "night", "state": "failed", "run_id": "night-1", "reason": "orchestrator_failed", "report_path": "/nowhere/night-1.md"}
+"""
+
+
+def test_rows_written_by_earlier_versions_still_read_the_same(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    history_path = state_dir / "history.jsonl"
+    history_path.write_text(_OLD_ROWS)
+    monkeypatch.setenv("HERDR_PLUGIN_STATE_DIR", str(state_dir))
+    config = str(write_config(tmp_path, ["fix", "events", "review", "night"]))
+
+    assert main(["--config", config, "status"]) == 0
+    status = [line.split(";")[0] for line in capsys.readouterr().out.splitlines()]
+    assert status == [
+        "fix: last=failed at 2026-01-02T03:00:00+00:00",
+        "events: last=failed at 2026-01-03T03:00:00+00:00",
+        "review: last=failed at 2026-01-04T03:00:00+00:00",
+        "night: last=failed at 2026-01-05T04:00:00+00:00",
+    ]
+
+    assert main(["--config", config, "digest", "--timezone", "UTC"]) == 0
+    # The header holds the current time, and what follows the list depends on it.
+    assert capsys.readouterr().out.splitlines()[1:5] == [
+        "- fix: failed at 2026-01-02 03:00 UTC",
+        "- events: failed at 2026-01-03 03:00 UTC",
+        "- review: failed at 2026-01-04 03:00 UTC",
+        "- night: failed at 2026-01-05 04:00 UTC",
+    ]
+
+    assert attempt_count_for_pr(history_path, "fix", 7) == 1
+    assert attempt_count_for_event(history_path, "events", "evt-1") == 1
+    assert attempt_count_for_target(history_path, "review", "acme/widgets#7") == 1
