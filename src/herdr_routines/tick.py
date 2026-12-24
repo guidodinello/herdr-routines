@@ -1508,7 +1508,7 @@ def _decide_pipeline_job(
         if report_path.exists():
             try:
                 report_text = report_path.read_text()
-            except OSError:
+            except OSError, ValueError:
                 report_text = ""
 
         if report_text.strip():

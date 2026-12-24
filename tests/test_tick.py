@@ -2323,6 +2323,33 @@ class _RebootedHost:
         ]
 
 
+def _report_of(host: _RebootedHost, content: bytes) -> None:
+    host.reports.mkdir(parents=True, exist_ok=True)
+    (host.reports / f"pipeline-{host.bare_run_id}.md").write_bytes(content)
+
+
+def test_a_blank_report_leaves_the_run_in_flight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The tick does not close on a blank file, so the watchdog must not read the run as
+    over either: nobody would ever finish it."""
+    host = _RebootedHost(tmp_path, monkeypatch)
+    _report_of(host, b"\n")
+
+    assert host.tick(host.now) == (f"nightly-pipeline: in flight ({host.run_id})",)
+    assert host.watchdog(host.now + timedelta(seconds=1)) == [True]
+
+
+def test_a_report_that_cannot_be_decoded_is_not_resumed_over(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = _RebootedHost(tmp_path, monkeypatch)
+    _report_of(host, b"## Outcome: ok \xff\xfe\n")
+
+    assert host.tick(host.now) == (f"nightly-pipeline: in flight ({host.run_id})",)
+    assert host.watchdog(host.now + timedelta(seconds=1)) == []
+
+
 @pytest.mark.parametrize(
     "outage",
     [timedelta(minutes=30), timedelta(hours=10)],

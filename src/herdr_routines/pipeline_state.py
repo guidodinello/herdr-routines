@@ -295,9 +295,23 @@ def _report_paths(reports_dir: Path, run_id: str, recorded: Path | None) -> list
     return paths
 
 
+def _is_written(path: Path) -> bool:
+    """Whether `path` holds a report. A blank file is not one: the tick does not close a
+    run on it, and the launcher's stub is blank for the instant it is being written. A
+    file that is there and cannot be read counts as one, or the watchdog could resume a
+    run that had finished."""
+    try:
+        return bool(path.read_text().strip())
+    except FileNotFoundError:
+        return False
+    except OSError, ValueError:
+        log.warning("counting %s as a report: it cannot be read", path, exc_info=True)
+        return True
+
+
 def _has_report(reports_dir: Path, run: PipelineRun) -> bool:
     paths = _report_paths(reports_dir, run.run_id, run.recorded_report)
-    return any(p.exists() for p in paths)
+    return any(_is_written(p) for p in paths)
 
 
 def runs_in_flight(
