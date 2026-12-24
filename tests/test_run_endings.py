@@ -427,14 +427,19 @@ def test_a_disabled_job_whose_history_cannot_be_read_stops_no_other_job(
     config, history_path = _daily_routine(tmp_path, monkeypatch)
     nightly = replace(make_pipeline_job(tmp_path), enabled=False)
     config = replace(config, jobs=(nightly, *config.jobs))
-    # A byte that is not UTF-8 makes every read of history raise.
-    with history_path.open("ab") as handle:
-        handle.write(b"\xff\n")
+
+    def unreadable(path: Path, job_name: str) -> list[HistoryRecord]:
+        if job_name == nightly.name:
+            raise ValueError("boom")
+        return read_job(path, job_name)
+
+    patch_dispatch(monkeypatch, "read_job", unreadable)
 
     outcome = run_tick(config, history_path, client=FakeClient(), now=CRON_AT)  # type: ignore[arg-type]
 
-    assert outcome.summaries == tuple(
-        f"{job.name}: failed (unexpected_error)" for job in config.jobs
+    assert outcome.summaries == (
+        "nightly-pipeline: failed (unexpected_error)",
+        "retry-routine: done",
     )
 
 
