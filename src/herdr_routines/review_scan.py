@@ -43,6 +43,7 @@ SKIP_DISPOSITIONS = frozenset(
         "review_already_posted",
         "over_cap",
         "agent_live",
+        "quota_held_back",
         "skipped",
     }
 )

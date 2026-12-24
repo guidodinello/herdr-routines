@@ -2321,3 +2321,23 @@ def test_a_walled_event_lets_the_next_one_go_first(
     tick(57)
 
     assert _dispatched_numbers(client) == [7, 8]
+
+
+def test_event_worker_that_pushed_is_done_whatever_its_screen_shows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _init_repo(tmp_path)
+    _git("branch", EVENT_BRANCH, cwd=repo)
+    job = _make_event_job(repo, agent_kind="opencode")
+    client = QuotaWallClient()
+    client.walled = True
+    history_path, tick = _gated_ticks(
+        job, tmp_path, monkeypatch, _HeadShaGh(["sha-before", "sha-after"]), client
+    )
+
+    tick(1)
+
+    [record] = _gate_attempt_records(history_path, job.name)
+    assert record.state == "done"
+    assert _extra(record).get("reason") is None
+    assert _failure_notifications(client) == []

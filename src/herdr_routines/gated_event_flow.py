@@ -39,6 +39,7 @@ from herdr_routines.dispatch_common import (
     _notify,
     _notify_gate,
     _prompt_fix_worker,
+    _quota_verdict,
     _WorkerFailed,
     _WorkerResult,
     _WorkerSettled,
@@ -587,6 +588,9 @@ def _process_event_target(
                                 ),
                                 sound="request",
                             )
+            if (marker := _quota_verdict(worker_outcome, verify_results)) is not None:
+                outcome_state = "failed"
+                outcome_reason, outcome_error = "quota_exhausted", marker
         else:
             # Keep the worker's own reason (issue 078): the PR path already does
             # (tick.py:_process_pr_target) instead of the old hardcoded `gate_failed`.

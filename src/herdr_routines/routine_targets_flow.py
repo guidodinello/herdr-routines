@@ -190,10 +190,7 @@ def _run_routine_targets(
     # Per repo, its checkout or the disposition of every target in a repo without one.
     checkouts: dict[str, Path | str] = {}
     repos_failed = 0
-    # A target hit the model's quota wall: the others use the same model, so they are left,
-    # unrecorded and with their attempts, for the next run.
-    quota_hit = False
-    for cand in queue:
+    for position, cand in enumerate(queue):
         if cand.repo not in checkouts:
             checkouts[cand.repo] = _target_checkout(job, cand.repo, own_repo, gh=gh)
             if isinstance(checkouts[cand.repo], str):
@@ -216,16 +213,16 @@ def _run_routine_targets(
         )
         rows.append((cand, disposition))
         if disposition == "quota_exhausted":
-            quota_hit = True
+            # The others use the same model: they are left, with their attempts and no
+            # history row, for the next run.
+            left = queue[position + 1 :]
+            rows.extend((other, "quota_held_back") for other in left)
+            log.info(
+                "%s: model quota exhausted; %d targets left for the next run",
+                job.name,
+                len(left),
+            )
             break
-
-    if quota_hit:
-        left = len(selected.dispatchable) - (len(rows) - len(selected.rows))
-        log.info(
-            "%s: model quota exhausted; %d targets left for the next run",
-            job.name,
-            left,
-        )
 
     dispatched_count = sum(1 for _, d in rows if d == DISPATCHED)
     failed_count = sum(1 for _, d in rows if is_failure_disposition(d))

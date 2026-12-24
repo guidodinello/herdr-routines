@@ -664,8 +664,11 @@ def test_review_flow_starts_no_other_target_after_a_quota_wall(
         (r.state, r.extra["target_key"]) for r in env.target_records() if r.extra
     ] == [("failed", "acme/gadgets#1")]
     assert summary.startswith("review-my-prs: failed (")
-    assert "dispatched=0, skipped=0, failed=1" in summary
+    assert "dispatched=0, skipped=2, failed=1" in summary
     assert read_job(env.history, env.job.name)[-1].state == "failed"
+    run_id = env.target_records()[0].run_id
+    report = (runner.default_reports_dir() / f"review-{run_id}.md").read_text()
+    assert report.count("quota_held_back") == 2
 
     walled["now"] = False
     tick._process_job(

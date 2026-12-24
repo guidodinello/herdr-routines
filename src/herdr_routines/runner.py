@@ -272,7 +272,8 @@ class PromptEnd:
     `{run_id}.tail.txt`, so a caller need not read it again."""
 
     kind: PromptEndKind
-    status: AgentStatus | None = None  # None if the prompt never settled
+    # None if the prompt never settled, or it settled on a status herdr's schema lacks.
+    status: AgentStatus | None = None
     reason: str | None = None
     error: str | None = None
     tail: str = ""
