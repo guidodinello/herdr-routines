@@ -188,8 +188,11 @@ SETTLED_AGENT_STATUSES: Final[frozenset[AgentStatus]] = frozenset(
 # The "sticky under cron" statuses (issue 051): a prior run that ended blocked/unknown and
 # whose agent is still registered holds the recurring name hostage — `agent start` then
 # fails `agent_name_taken` every subsequent run. The pre-start reap deliberately leaves
-# these alone (evidence pane, issue 033), so the runner only force-closes one on an actual
-# name collision, when the prior run is already recorded failed and its tail is on disk.
+# these alone (evidence pane, issue 033), so one is only force-closed on an actual
+# name collision: for a job, the prior run is then recorded failed and its tail is on disk.
+# A pipeline stage saves no tail, and the holder is an earlier attempt at the same run.
+# Closing is still right: only `blocked` and `unknown` agents are closed, and starting one
+# run twice by hand is not protected.
 STICKY_AGENT_STATUSES: Final[frozenset[AgentStatus]] = frozenset(
     {AGENT_STATUS_BLOCKED, AGENT_STATUS_UNKNOWN}
 )
@@ -857,7 +860,7 @@ class HerdrClient:
         against OpenCode and Claude TUIs seconds after start (Pi deploy 2026-08-22). A response
         without the flag is treated as ready (fail-open) so older herdr builds keep working; a
         malformed shape raises HerdrCliError like the sibling parsers do, which the readiness
-        poll loop in runner.py swallows and retries."""
+        poll loop in agent_run.py swallows and retries."""
         body = self._call(["agent", "get", target])
         result = body.get("result")
         agent = result.get("agent") if isinstance(result, dict) else None
@@ -899,8 +902,8 @@ class HerdrClient:
         """`(pane_id, status)` for a registered agent `name` whose status is blocked or
         unknown — the "sticky under cron" states `settled_agent_pane` deliberately refuses
         to reap. None when the name is absent, still working, settled (idle/done), or its
-        pane/status is unreadable. The inverse filter of `settled_agent_pane`: the runner
-        calls this ONLY after `agent start` fails with `agent_name_taken`, to force-close a
+        pane/status is unreadable. The inverse filter of `settled_agent_pane`:
+        `agent_run` calls this ONLY after `agent start` fails with `agent_name_taken`, to force-close a
         prior run's parked agent that would otherwise wedge every future run (issue 051).
         Raises HerdrCliError on an unexpected response shape, like its `settled_agent_*`
         siblings."""

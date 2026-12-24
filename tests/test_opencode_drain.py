@@ -10,14 +10,16 @@ from typing import Any
 
 import pytest
 
-from herdr_routines import runner, wait_loop
+from herdr_routines import agent_run, wait_loop
 from herdr_routines.herdr import (
     HerdrClient,
     HerdrCliError,
     OpencodeJobsUnsupported,
     PromptWatchdogKilled,
 )
-from herdr_routines.runner import execute_run
+from herdr_routines.runner import (
+    execute_run,
+)
 from herdr_routines.wait_loop import drain_opencode_background, prompt_with_watchdog
 from tests.test_runner import ScriptedClient, make_job
 
@@ -401,13 +403,13 @@ def test_the_nudge_drains_subagents_too(monkeypatch: pytest.MonkeyPatch) -> None
     def record(client: object, **kwargs: Any) -> None:
         drained.append(kwargs)
 
-    monkeypatch.setattr(runner, "drain_opencode_background", record)
+    monkeypatch.setattr(agent_run, "drain_opencode_background", record)
 
     class Client:
         def agent_prompt_wait(self, **_: Any) -> str:
             return "idle"
 
-    runner._attempt_report_nudge(
+    agent_run._attempt_report_nudge(
         Client(),  # type: ignore[arg-type]
         target="agent",
         report_path=Path("/r.md"),

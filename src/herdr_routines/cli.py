@@ -22,6 +22,7 @@ from logger import get_logger, init_logging
 
 import herdr_routines
 from herdr_routines import gc, reports_prune, tick
+from herdr_routines.agent_run import DEFAULT_FAILURE_MARKERS
 from herdr_routines.config import (
     DEFAULT_REPORTS_MAX_AGE_DAYS,
     Job,
@@ -94,7 +95,6 @@ from herdr_routines.review_scan import (
     classify_review_candidates,
 )
 from herdr_routines.runner import (
-    DEFAULT_FAILURE_MARKERS,
     build_dry_run_argv,
     default_reports_dir,
     make_run_id,

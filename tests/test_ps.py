@@ -11,7 +11,9 @@ import pytest
 
 from herdr_routines import cli
 from herdr_routines.herdr import HerdrCliError
-from herdr_routines.runner import default_reports_dir
+from herdr_routines.runner import (
+    default_reports_dir,
+)
 
 RUN_ID = "20260825T070012Z"
 

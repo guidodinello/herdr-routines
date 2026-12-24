@@ -98,6 +98,31 @@ _Avoid_: running run, active run
 The last stage of a **Pipeline run** that passed its gate, which is where a resume starts.
 _Avoid_: current stage
 
+**Agent run**:
+One agent in one pane, from start to close.
+_Avoid_: session, attempt
+
+**Quota wall**:
+The model refusing to continue until its limit resets.
+_Avoid_: rate limit, provider error
+
+**Failure marker**:
+Screen text that identifies a **Quota wall**.
+_Avoid_: error string
+
+**Settled**:
+Said of an agent that stopped as `idle` or `done`.
+_Avoid_: completed
+
+**Fallback**:
+A second attempt on another model after a **Quota wall**, and in the pipeline after any provider
+error.
+_Avoid_: retry
+
+**Tail**:
+The last screen of an **Agent run**, saved for diagnosis.
+_Avoid_: log, transcript
+
 ## Relationships
 
 - A **Job** takes each **Job key** it does not set from a **Shared default**, when that key may be one
@@ -106,6 +131,7 @@ _Avoid_: current stage
 - **Root comments**, **Replies** and **Review summaries** are **Authored text**
 - The **Viewer** is always a **Trusted author**
 - A **Pipeline run** has one **State file** and at most one **Run report**
+- An **Agent run** ends at most once on a **Quota wall**, and saves at most one **Tail**
 
 ## Example dialogue
 

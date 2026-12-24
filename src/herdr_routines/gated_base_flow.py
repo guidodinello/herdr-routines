@@ -10,6 +10,7 @@ from pathlib import Path
 
 from logger import get_logger
 
+from herdr_routines.agent_run import AgentTask, NewTab, run_agent
 from herdr_routines.auto_fix import (
     build_base_fix_prompt,
     build_gate_worker_agent_name,
@@ -20,16 +21,15 @@ from herdr_routines.config import (
     Job,
 )
 from herdr_routines.dispatch_common import (
+    _WORKER_FAILED_REASONS,
+    _add_worktree,
     _cleanup_worktree,
     _notify,
     _notify_gate,
     quota_already_reported,
     quota_note,
 )
-from herdr_routines.herdr import (
-    HerdrClient,
-    HerdrCliError,
-)
+from herdr_routines.herdr import HerdrClient
 from herdr_routines.history import (
     HistoryExtra,
     HistoryRecord,
@@ -49,12 +49,8 @@ def _process_base_target(
 ) -> tuple[str, bool]:
     """Base-target gate: create worktree at base, run command checks, dispatch fix agent on failure."""
     from herdr_routines.runner import (
-        _capture_visible_tail,
-        _close_run_pane,
-        _wait_for_agent_ready,
         build_branch_name,
         default_reports_dir,
-        prompt_agent,
         substitute_prompt,
     )
 
@@ -97,31 +93,7 @@ def _process_base_target(
 
     wt_path = Path(job.repo) / ".worktrees" / f"gate-{run_id}"
     try:
-        subprocess.run(
-            ["git", "-C", str(job.repo), "worktree", "remove", "--force", str(wt_path)],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-        proc = subprocess.run(
-            [
-                "git",
-                "-C",
-                str(job.repo),
-                "worktree",
-                "add",
-                "--detach",
-                str(wt_path),
-                job.base,
-            ],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-        if proc.returncode != 0:
-            raise RuntimeError(f"git worktree add failed: {proc.stderr.strip()}")
+        _add_worktree(job.repo, wt_path, job.base)
     except Exception as e:  # noqa: BLE001
         append(
             history_path,
@@ -263,102 +235,30 @@ def _process_base_target(
 
     fix_wt_path = Path(job.repo) / ".worktrees" / f"fix-{run_id}"
     try:
-        subprocess.run(
-            [
-                "git",
-                "-C",
-                str(job.repo),
-                "worktree",
-                "remove",
-                "--force",
-                str(fix_wt_path),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-        proc = subprocess.run(
-            [
-                "git",
-                "-C",
-                str(job.repo),
-                "worktree",
-                "add",
-                "--detach",
-                str(fix_wt_path),
-                job.base,
-            ],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-        if proc.returncode != 0:
-            raise RuntimeError(f"git worktree add failed: {proc.stderr.strip()}")
+        _add_worktree(job.repo, fix_wt_path, job.base)
     except Exception as e:  # noqa: BLE001
         return fail("worktree_creation_failed", error=str(e))
 
-    pane_id: str | None = None
-    try:
-        pane_id = client.tab_create(cwd=str(fix_wt_path), label=agent_name)
-        client.agent_start(
-            name=agent_name,
-            kind=job.agent_kind,
-            pane_id=pane_id,
-            start_timeout_ms=job.start_timeout_ms,
-            model=job.model,
-        )
-    except (HerdrCliError, OSError) as e:
-        if pane_id is not None:
-            try:
-                client.pane_close(pane_id)
-            except Exception:  # noqa: BLE001, S110
-                pass
-        _cleanup_worktree(job.repo, fix_wt_path)
-        return fail("agent_start_failed", error=str(e), pane_id=pane_id)
-
-    ready, last_error = _wait_for_agent_ready(
-        client, agent_name, timeout_s=job.start_timeout_ms / 1000
-    )
-    if not ready:
-        _capture_visible_tail(
-            client, agent_name, reports_dir=report_path.parent, run_id=run_id
-        )
-        _close_run_pane(client, job_name=agent_name, pane_id=pane_id)
-        _cleanup_worktree(job.repo, fix_wt_path)
-        return fail("agent_not_interactive", error=last_error, pane_id=pane_id)
-
-    end = prompt_agent(
+    end = run_agent(
         client,
-        job=job,
-        job_name=agent_name,
-        target=agent_name,
-        prompt=prompt_text,
-        report_path=report_path,
-        run_id=run_id,
+        AgentTask(
+            job=job,
+            name=agent_name,
+            place=NewTab(fix_wt_path, agent_name),
+            prompt=prompt_text,
+            proof_path=report_path,
+            tail_id=run_id,
+            timeout_ms=job.timeout_ms,
+        ),
     )
-    if end.kind == "prompt_error":
-        _close_run_pane(client, job_name=agent_name, pane_id=pane_id)
-        _cleanup_worktree(job.repo, fix_wt_path)
-        return fail("agent_prompt_failed", error=end.error, pane_id=pane_id)
-
-    if not end.tail:
-        _capture_visible_tail(
-            client, agent_name, reports_dir=report_path.parent, run_id=run_id
+    _cleanup_worktree(job.repo, fix_wt_path)
+    # A quota wall that stopped the agent still writes the full row below.
+    if end.kind in ("no_pane", "start_failed", "not_ready", "prompt_error"):
+        return fail(
+            _WORKER_FAILED_REASONS[end.kind], error=end.error, pane_id=end.pane_id
         )
 
     report_written = report_path.exists()
-    _report_bytes = report_path.stat().st_size if report_written else 0
-
-    session_id: str | None = None
-    try:
-        session_id = client.agent_session_id(agent_name)
-    except Exception as e:  # noqa: BLE001 — session id is best-effort reporting data
-        log.debug("could not read session id for %s: %s", agent_name, e)
-
-    _close_run_pane(client, job_name=agent_name, pane_id=pane_id)
-    _cleanup_worktree(job.repo, fix_wt_path)
 
     state: HistoryState = "done" if end.kind == "settled" else "failed"
     # `end.reason` is why the run failed (`quota_exhausted`, `blocked`,
@@ -373,11 +273,11 @@ def _process_base_target(
         failed_checks=gate_outcome.combined_output,
         gate_output_path=str(gate_output_path) if gate_output_path.exists() else None,
         branch=gate_branch,
-        pane_id=pane_id,
+        pane_id=end.pane_id,
         report_path=str(report_path) if report_written else None,
         report_written=report_written,
         final_agent_status=end.status,
-        session_id=session_id,
+        session_id=end.session_id,
     )
     if end.error is not None:
         row["error"] = end.error

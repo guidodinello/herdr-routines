@@ -20,7 +20,9 @@ from herdr_routines import cli, tick
 from herdr_routines.cli import default_log_path
 from herdr_routines.github import GitHubError
 from herdr_routines.history import HistoryRecord, append, rolled_path
-from herdr_routines.runner import RunOutcome
+from herdr_routines.runner import (
+    RunOutcome,
+)
 from herdr_routines.tick import TickOutcome
 from tests.dispatch_modules import patch_dispatch
 from tests.fake_github import FakeGitHub

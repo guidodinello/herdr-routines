@@ -42,7 +42,9 @@ from herdr_routines.history import (
     rolled_path,
 )
 from herdr_routines.pipeline_flow import _classify_pipeline_outcome
-from herdr_routines.runner import make_run_id
+from herdr_routines.runner import (
+    make_run_id,
+)
 from herdr_routines.self_update import pipeline_run_open
 from herdr_routines.tick import DispatchOutcome, _process_pipeline_job, run_tick
 from tests.dispatch_modules import patch_dispatch
@@ -4030,8 +4032,8 @@ class _BaseGateWorld:
         **job_overrides: Any,
     ) -> None:
         monkeypatch.setenv("HERDR_PLUGIN_STATE_DIR", str(tmp_path / "state"))
-        monkeypatch.setattr("herdr_routines.runner.PROMPT_RETRY_DELAYS_S", ())
-        monkeypatch.setattr("herdr_routines.runner.READY_POLL_INTERVAL_S", 0.0)
+        monkeypatch.setattr("herdr_routines.agent_run.PROMPT_RETRY_DELAYS_S", ())
+        monkeypatch.setattr("herdr_routines.agent_run.READY_POLL_INTERVAL_S", 0.0)
         self.history_path = tmp_path / "state" / "history.jsonl"
         self.repo = _init_repo_with_branch(tmp_path, branch="feature")
         self.client = client

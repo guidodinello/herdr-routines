@@ -324,7 +324,7 @@ def test_launcher_forwards_failure_markers_to_pipeline_run(tmp_path: Path) -> No
     _report_path, call_log = _run_launcher(tmp_path, settle_status="idle")
 
     # The launcher invents no default: with none given, `pipeline-run` applies
-    # runner.DEFAULT_FAILURE_MARKERS itself (one source of truth).
+    # agent_run.DEFAULT_FAILURE_MARKERS itself (one source of truth).
     assert _pipeline_run_marker_args(call_log) == []
 
 

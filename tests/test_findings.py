@@ -375,7 +375,9 @@ def test_ledger_write_is_atomic_and_outside_reports_dir(
     path = ledger_path("audit-type-health")
     assert path == tmp_path / "state" / "findings" / "audit-type-health.json"
 
-    from herdr_routines.runner import default_reports_dir
+    from herdr_routines.runner import (
+        default_reports_dir,
+    )
 
     assert default_reports_dir() != path.parent
     assert default_reports_dir() not in path.parents

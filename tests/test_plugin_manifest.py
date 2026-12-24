@@ -18,7 +18,9 @@ import herdr_routines
 from herdr_routines.cli import default_log_path
 from herdr_routines.config import default_config_path
 from herdr_routines.history import default_history_path
-from herdr_routines.runner import default_reports_dir
+from herdr_routines.runner import (
+    default_reports_dir,
+)
 from herdr_routines.tick import default_lock_path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]

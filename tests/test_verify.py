@@ -23,7 +23,9 @@ from herdr_routines.github import (
     TrustedAuthors,
 )
 from herdr_routines.history import read_job
-from herdr_routines.runner import execute_run
+from herdr_routines.runner import (
+    execute_run,
+)
 from herdr_routines.tick import run_tick
 from herdr_routines.verify import VERIFY_GATES, parse_declared_target
 from tests.dispatch_modules import patch_dispatch

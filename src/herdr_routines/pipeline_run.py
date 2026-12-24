@@ -51,6 +51,13 @@ from typing import Final, Literal
 from logger import get_logger
 
 from herdr_routines import pipeline_state
+from herdr_routines.agent_run import (
+    DEFAULT_FAILURE_MARKERS,
+    NewTab,
+    StartFailed,
+    not_ready_message,
+    start_agent,
+)
 from herdr_routines.config import DEFAULT_TRUSTED_REVIEW_AUTHORS
 from herdr_routines.gates import (
     CI_POLL_TIMEOUT_S,
@@ -69,6 +76,7 @@ from herdr_routines.github import (
 from herdr_routines.herdr import (
     AGENT_STATUS_BLOCKED,
     AGENT_STATUS_WORKING,
+    SETTLED_AGENT_STATUSES,
     AgentStatus,
     HerdrClient,
     HerdrCliError,
@@ -91,11 +99,6 @@ from herdr_routines.review_post import (
     REVIEWED_LABEL,
     ReviewPublishError,
     publish_review,
-)
-from herdr_routines.runner import (
-    DEFAULT_FAILURE_MARKERS,
-    SUCCESS_AGENT_STATUSES,
-    _wait_for_agent_ready,
 )
 from herdr_routines.runner_seam import BoundedRunner as Runner
 from herdr_routines.signing import (
@@ -673,16 +676,16 @@ _StageStatus = AgentStatus | None | Literal["quota_exhausted"]
 def _settle_outcome(status: _StageStatus) -> tuple[bool, str | None]:
     """Map a settled agent status onto (continue?, reason).
 
-    `idle`/`done` is `runner.SUCCESS_AGENT_STATUSES`, the same set the routine-job path
-    treats as success — one definition of "the agent finished", so the two paths cannot
-    disagree about which status means done.
+    `idle`/`done` is `herdr.SETTLED_AGENT_STATUSES`, the same set `agent_run` treats as
+    success — one definition of "the agent finished", so the two paths cannot disagree
+    about which status means done.
 
     `blocked` and everything else are terminal, and for different reasons. A `blocked`
     agent settled on a prompt nothing will ever answer (there is no one at the keyboard
     at 03:00); an unrecognised status means the run was interrupted in a way whose cause
     this process did not observe. Filing both as one reason would make a wedge
     indistinguishable from a crash in the morning history."""
-    if status in SUCCESS_AGENT_STATUSES:
+    if status in SETTLED_AGENT_STATUSES:
         return True, None
     if status == AGENT_STATUS_BLOCKED:
         return False, "stage_blocked"
@@ -1496,43 +1499,34 @@ def _start_and_prompt(
     A confirmed failure marker is returned as `QUOTA_KILLED_STATUS` with the pane still
     open, not raised: the caller has to read the agent's session id to resume it on the
     stage's fallback model, and a closed pane takes the agent, and the id, with it."""
-    pane_id = _open_pane(client, state, spec, agent_name)
-    try:
-        client.agent_start(
-            name=agent_name,
-            kind=STAGE_AGENT_KIND,
-            pane_id=pane_id,
-            start_timeout_ms=spec.start_timeout_ms,
-            # A resumed session keeps the model it last ran on, as it did under opencode
-            # 1 (where `-m` was ignored on `-s`). Passing `spec.model` here would
-            # `switchModel` stage 7 / a CI round back to the primary after stage 4 fell
-            # back, i.e. onto the model that just ran out of quota.
-            model=None if session_id is not None else model,
-            session_id=session_id,
-        )
-    except (HerdrCliError, OSError, ValueError) as e:
-        _close_pane(client, pane_id)
-        raise _Abort("agent_start_failed", detail=str(e)) from e
-
-    # Every stage prompt is a just-started agent's first prompt — the race in issue 092.
-    # Reuse runner.execute_run's bounded poll rather than a second loop: it swallows
-    # transient probe errors and fails open for herdr builds without `interactive_ready`.
-    ready, last_poll_error = _wait_for_agent_ready(
-        client, agent_name, timeout_s=spec.start_timeout_ms / 1000
+    # A tab in the shared workspace, not a worktree: the pipeline has exactly one worktree
+    # (created once by prepare) and every stage works in it. What makes the stages
+    # independent is the *session*, which is why `session_id` is per stage and the pane is
+    # disposable (G-17 plus G-16 together).
+    started = start_agent(
+        client,
+        name=agent_name,
+        kind=STAGE_AGENT_KIND,
+        # A resumed session keeps the model it last ran on, as it did under opencode 1
+        # (where `-m` was ignored on `-s`). Passing `spec.model` here would `switchModel`
+        # stage 7 / a CI round back to the primary after stage 4 fell back, i.e. onto the
+        # model that just ran out of quota.
+        model=None if session_id is not None else model,
+        place=NewTab(state.worktree, agent_name),
+        start_timeout_ms=spec.start_timeout_ms,
+        session_id=session_id,
     )
-    if not ready:
-        error = (
-            f"agent {agent_name} did not report interactive_ready within "
-            f"{spec.start_timeout_ms}ms of start"
-        )
-        if last_poll_error:
-            error = f"{error}; last poll error: {last_poll_error}"
-        _close_pane(client, pane_id)
+    if isinstance(started, StartFailed):
+        if started.kind == "no_pane":
+            raise _Abort("pane_creation_failed", detail=started.error)
+        if started.kind == "start_failed":
+            raise _Abort("agent_start_failed", detail=started.error)
         raise _Abort(
             "stage_agent_not_interactive",
-            detail=error,
+            detail=not_ready_message(agent_name, spec.start_timeout_ms, started.error),
             lines=["stage_agent_not_interactive"],
         )
+    pane_id = started.pane_id
 
     try:
         status = prompt_with_watchdog(
@@ -1712,21 +1706,6 @@ def _opencode_export(session_id: str) -> str | None:
             return None
         out.seek(0)
         return out.read()
-
-
-def _open_pane(
-    client: HerdrClient, state: RunState, spec: StageSpec, agent_name: str
-) -> str:
-    """A fresh tab for one stage's agent.
-
-    A tab in the shared workspace, not a worktree: the pipeline has exactly one worktree
-    (created once by prepare) and every stage works in it. What makes the stages
-    independent is the *session*, which is why `session_id` is per stage and the pane is
-    disposable (G-17 plus G-16 together)."""
-    try:
-        return client.tab_create(cwd=str(state.worktree), label=agent_name)
-    except (HerdrCliError, OSError) as e:
-        raise _Abort("pane_creation_failed", detail=str(e)) from e
 
 
 def _close_pane(client: HerdrClient, pane_id: str) -> None:

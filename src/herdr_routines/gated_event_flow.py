@@ -12,6 +12,7 @@ from typing import Literal
 from logger import get_logger
 
 from herdr_routines import verify
+from herdr_routines.agent_run import AgentTask, NewTab, run_agent
 from herdr_routines.auto_fix import (
     GithubEvent,
     attempt_count_for_event,
@@ -37,8 +38,8 @@ from herdr_routines.dispatch_common import (
     _is_valid_branch_name,
     _notify,
     _notify_gate,
-    _prompt_fix_worker,
     _quota_verdict,
+    _worker_result,
     _WorkerFailed,
     _WorkerResult,
     _WorkerSettled,
@@ -55,7 +56,6 @@ from herdr_routines.github import GhClient, RealGhClient, repo_owner_and_name
 from herdr_routines.herdr import (
     AgentStatus,
     HerdrClient,
-    HerdrCliError,
 )
 from herdr_routines.history import (
     HistoryExtra,
@@ -724,9 +724,6 @@ def _dispatch_event_worker(
     The worker checks out the event's head branch when the event carries one (a PR
     event), else a detached base checkout."""
     from herdr_routines.runner import (
-        _capture_visible_tail,
-        _close_run_pane,
-        _wait_for_agent_ready,
         default_reports_dir,
         substitute_prompt,
     )
@@ -852,44 +849,21 @@ def _dispatch_event_worker(
         except Exception as e:  # noqa: BLE001
             return _WorkerFailed(reason="worktree_creation_failed", error=str(e))
 
-    pane_id: str | None = None
-    try:
-        pane_id = client.tab_create(cwd=str(wt_path), label=agent_name)
-        client.agent_start(
-            name=agent_name,
-            kind=job.agent_kind,
-            pane_id=pane_id,
-            start_timeout_ms=job.start_timeout_ms,
-            model=job.model,
-        )
-    except (HerdrCliError, OSError) as e:
-        if pane_id is not None:
-            try:
-                client.pane_close(pane_id)
-            except Exception as e2:  # noqa: BLE001
-                log.debug("error closing pane %s after start failure: %s", pane_id, e2)
-        return _WorkerFailed(reason="agent_start_failed", error=str(e), pane_id=pane_id)
-
-    ready, last_error = _wait_for_agent_ready(
-        client, agent_name, timeout_s=job.start_timeout_ms / 1000
-    )
-    if not ready:
-        _capture_visible_tail(
-            client, agent_name, reports_dir=report_path.parent, run_id=event_run_id
-        )
-        _close_run_pane(client, job_name=agent_name, pane_id=pane_id)
-        return _WorkerFailed(
-            reason="agent_not_interactive", error=last_error, pane_id=pane_id
-        )
-
-    return _prompt_fix_worker(
-        job,
+    end = run_agent(
         client,
-        agent_name=agent_name,
-        prompt_text=prompt_text,
+        AgentTask(
+            job=job,
+            name=agent_name,
+            place=NewTab(wt_path, agent_name),
+            prompt=prompt_text,
+            proof_path=report_path,
+            tail_id=event_run_id,
+            timeout_ms=job.timeout_ms,
+        ),
+    )
+    return _worker_result(
+        end,
         report_path=report_path,
-        run_id=event_run_id,
-        pane_id=pane_id,
         wt_path=wt_path,
         dispatch_head_sha=event.head_sha,
     )

@@ -3,6 +3,10 @@
 Status: proposed (phase 1 approved 2026-08-23; phase 2 shipped 2026-08-26, see §8)
 Related: [plan-v1.md](plan-v1.md) §4 (state machine), §6 (report contract), §7 (test tiers)
 
+Since issue 109 the code this document places in `runner.py` lives in `agent_run.py`: one
+`run_agent` runs the agent of every routine, gated and audit job, and its `keep_pane` argument says which panes stay open
+(it replaces `_reap_failed_run_pane`). §1 to §6 keep the names of the time.
+
 ## 1. Problem
 
 Two incidents (2026-08-22, 2026-08-23), same shape. An opencode/big-pickle agent hits
@@ -114,11 +118,11 @@ opencode 2's captured corpus (issue 091, fixtures under
 | Shape | Fixture | Detection path |
 | ----- | ------- | -------------- |
 | retry line while the prompt is in flight (`working`, `⚠ Retrying in 5s · attempt 5 · Free usage exceeded, subscribe to Go`) | `quota_shaped_retry.txt` | the in-flight `wait_loop.prompt_with_watchdog` watchdog scan — same marker on two consecutive polls |
-| terminal line after the wait returns (`idle`, `Error: Free usage exceeded, subscribe to Go`) | `quota_shaped_settled_error.txt` | `wait_loop.settled_screen_marker` called by `runner.prompt_agent`, so by `execute_run` and the gated flows: one read (a settled screen is static, so a second read adds nothing), only for opencode agents, only on the settled-success + missing/empty-report path |
+| terminal line after the wait returns (`idle`, `Error: Free usage exceeded, subscribe to Go`) | `quota_shaped_settled_error.txt` | `wait_loop.settled_screen_marker` called by `agent_run.run_agent`, so by every job kind that runs its agent through it: one read (a settled screen is static, so a second read adds nothing), only for opencode agents, only on the settled-success + missing/empty-report path |
 | Zen retry line (`⚠ Retrying in 5s · attempt 5 · Free usage limit reached. …`) | `quota_zen_free_limit_retry.txt` | the same in-flight watchdog scan, with Zen's real wording |
 | Zen terminal line (`Error: Free usage limit reached. …`) | `quota_zen_free_limit_settled_error.txt` | the same one-read settle scan, with Zen's real wording |
 | real Zen free-limit modal over the prompt, herdr settles `blocked` (`Free limit reached` / `You've used today's free messages. Resets at …`) | `quota_zen_free_limit_modal_blocked.txt` (verbatim tail of `fitted-pr-review-5-20261127T130000Z` on the Pi) | the blocked-settle branch below; the API text never appears on this screen, only the modal title does |
-| either Zen line when herdr settles `blocked` | both Zen fixtures | the blocked branch of `runner.prompt_agent` scans the tail it already captured (one read, opencode only, prompt guard): a match returns `quota_exhausted`, and `execute_run` captures the session id and closes the runner-owned pane; root-mode panes stay open, and a non-quota screen stays `failed / blocked` with its pane open (the gated flows close their worker's pane either way) |
+| either Zen line when herdr settles `blocked` | both Zen fixtures | the blocked branch of `agent_run.run_agent` scans the tail it already captured (one read, opencode only, prompt guard): a match returns `quota_exhausted`, and `run_agent` captures the session id and closes the runner-owned pane; root-mode panes stay open, and a non-quota screen stays `failed / blocked` with its pane open (the gated flows close their worker's pane either way) |
 
 Both Zen fixtures carry the real wording in the stub's layout, not a captured screen. Matching
 is a plain substring test over the whole visible screen, so chrome and indentation are
@@ -201,7 +205,7 @@ behavior is already verified.
   `_matched_failure_marker`, DEFAULT_FAILURE_MARKERS, reap call sites, marker-skip guard.
 - `src/herdr_routines/config.py`, `config_file.py` — `failure_markers` plumbing/validation.
 - `tests/test_herdr.py` — argv assertion for `--source visible`; ""-on-error contract.
-- `tests/test_runner.py` — reap matrix (one test per row of §3.1's table, including the two
+- `tests/test_agent_run.py`, `tests/test_runner.py` — reap matrix (one test per row of §3.1's table, including the two
   negative rows); tail-before-close ordering; close-failure-swallowed (never-raises);
   quota classification incl. marker-in-prompt skip; regression test replaying the 08-23 shape
   (settle timeout + quota screen → pane_close called exactly once, nothing after it);
@@ -316,7 +320,7 @@ for tests:
   whichever finishes first — a naive `kill -0`-then-`sleep` loop leaves the prompt job a
   zombie forever visible to `kill -0`, spinning indefinitely) and polls `herdr agent read
   --source visible` for `--failure-marker` text (same `job.failure_markers` config,
-  `pipeline_flow._build_pipeline_launch_argv` passes it through; defaults to `runner.DEFAULT_FAILURE_MARKERS`). Same two-consecutive-poll stability gate as §8. On a confirmed match: the
+  `pipeline_flow._build_pipeline_launch_argv` passes it through; defaults to `agent_run.DEFAULT_FAILURE_MARKERS`). Same two-consecutive-poll stability gate as §8. On a confirmed match: the
   wait job is killed, and the stub report's `## Outcome:` line reads `failed
   (quota_exhausted)` instead of the generic `failed` — pointing tick at the actual reason
   instead of the `orchestrator_failed` catch-all.

@@ -29,6 +29,7 @@ from typing import Protocol
 
 from logger import get_logger
 
+from herdr_routines.agent_run import _is_agent_name_taken
 from herdr_routines.config import (
     MODEL_SELECTABLE_KINDS,
     NAME_RE,
@@ -40,7 +41,6 @@ from herdr_routines.config import (
     split_provider_model,
 )
 from herdr_routines.herdr import HerdrCliError, WorktreeInfo
-from herdr_routines.runner import _is_agent_name_taken
 
 log = get_logger(__name__)
 

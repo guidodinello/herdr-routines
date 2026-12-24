@@ -39,7 +39,10 @@ from herdr_routines.history import (
     read_job,
 )
 from herdr_routines.review_prompt import build_review_prompt, review_marker
-from herdr_routines.runner import default_reports_dir, substitute_prompt
+from herdr_routines.runner import (
+    default_reports_dir,
+    substitute_prompt,
+)
 from tests.dispatch_modules import patch_dispatch
 from tests.fake_github import FakeGitHub, comment
 from tests.test_review_scan import (

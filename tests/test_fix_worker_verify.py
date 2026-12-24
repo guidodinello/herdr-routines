@@ -25,7 +25,9 @@ from herdr_routines.history import (
     HistoryRecord,
     read_job,
 )
-from herdr_routines.runner import make_run_id
+from herdr_routines.runner import (
+    make_run_id,
+)
 from herdr_routines.schedule import is_stale, open_run
 from herdr_routines.tick import run_tick
 from tests.dispatch_modules import patch_dispatch

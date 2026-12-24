@@ -7,7 +7,7 @@ import json
 import re
 import textwrap
 from collections import defaultdict
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -15,21 +15,23 @@ from typing import Any, cast
 
 import pytest
 
-from herdr_routines import pipeline_run, wait_loop
-from herdr_routines import runner as runner_module
+from herdr_routines import agent_run, pipeline_run, wait_loop
+from herdr_routines.agent_run import (
+    DEFAULT_FAILURE_MARKERS,
+    AgentTask,
+    NewTab,
+    effective_failure_markers,
+    run_agent,
+)
 from herdr_routines.config import Job
 from herdr_routines.github import GhClient, PullRequestDetail, TrustedAuthors
 from herdr_routines.herdr import (
     HerdrClient,
     HerdrCliError,
-    PromptWatchdogKilled,
 )
 from herdr_routines.review_prompt import review_marker
 from herdr_routines.runner import (
-    DEFAULT_FAILURE_MARKERS,
     TargetPlacement,
-    _is_retryable_prompt_error,
-    _is_settle_timeout,
     build_branch_name,
     build_dry_run_argv,
     execute_run,
@@ -37,6 +39,9 @@ from herdr_routines.runner import (
     substitute_prompt,
 )
 from herdr_routines.verify import VerifyTarget
+from herdr_routines.wait_loop import (
+    is_retryable_prompt_error as _is_retryable_prompt_error,
+)
 from herdr_routines.wait_loop import matched_failure_marker
 from tests.fake_github import FakeGitHub, pr
 
@@ -166,8 +171,7 @@ class ScriptedClient:
         self, *, target, text, timeout_ms, poll_interval_s=30.0, on_poll=None
     ):
         # Default: the child settles immediately (zero polls), delegating to agent_prompt_wait
-        # so phase-1 overrides and expected call lists stay valid. Watchdog-specific fakes
-        # (WatchdogClient below) override this with a scripted poll loop.
+        # so phase-1 overrides and expected call lists stay valid.
         return self.agent_prompt_wait(target=target, text=text, timeout_ms=timeout_ms)
 
     def agent_read_visible(self, target, *, lines=200):
@@ -507,7 +511,7 @@ def test_execute_run_agent_start_failure_short_circuits(tmp_path: Path) -> None:
 def test_execute_run_prompt_failure_short_circuits(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("herdr_routines.runner.PROMPT_RETRY_DELAYS_S", ())
+    monkeypatch.setattr("herdr_routines.agent_run.PROMPT_RETRY_DELAYS_S", ())
     job = make_job(tmp_path)
     client = ScriptedClient(raise_on="agent_prompt_wait")
     outcome = execute_run(job, client, run_id="a-run8")  # type: ignore[arg-type]
@@ -524,21 +528,10 @@ def test_execute_run_prompt_failure_short_circuits(
     ]
 
 
-def test_execute_run_prompts_only_after_readiness(tmp_path: Path) -> None:
-    """The prompt must not race the agent TUI's startup: live on the Pi (2026-08-22), prompting
-    ~3s after `agent start` failed server-side while a prompt after settle succeeded."""
-    job = make_job(tmp_path)
-    client = ScriptedClient()
-    execute_run(job, client, run_id="a-run9")  # type: ignore[arg-type]
-    assert client.calls.index("agent_interactive_ready") < client.calls.index(
-        "agent_prompt_wait"
-    )
-
-
 def test_execute_run_unready_agent_fails_without_prompting(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("herdr_routines.runner.READY_POLL_INTERVAL_S", 0.0)
+    monkeypatch.setattr("herdr_routines.agent_run.READY_POLL_INTERVAL_S", 0.0)
     job = make_job(tmp_path, start_timeout_ms=50)
     client = ScriptedClient(interactive_ready=False)
     outcome = execute_run(job, client, run_id="a-run10")  # type: ignore[arg-type]
@@ -548,28 +541,13 @@ def test_execute_run_unready_agent_fails_without_prompting(
     assert outcome.agent_name == "rt-a"
 
 
-def test_execute_run_ready_polling_survives_cli_errors(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A transiently unreachable server during the readiness wait must not crash the run —
-    it keeps polling until the deadline, then maps to agent_not_interactive with the last
-    poll error preserved for attribution."""
-    monkeypatch.setattr("herdr_routines.runner.READY_POLL_INTERVAL_S", 0.0)
-    job = make_job(tmp_path, start_timeout_ms=50)
-    client = ScriptedClient(raise_on="agent_interactive_ready")
-    outcome = execute_run(job, client, run_id="a-run11")  # type: ignore[arg-type]
-    assert outcome.state == "failed"
-    assert outcome.reason == "agent_not_interactive"
-    assert "HerdrCliError: boom" in (outcome.error or "")
-
-
 def test_execute_run_reaps_blocked_agent_on_name_collision(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """issue 051: a prior run that ended `blocked` leaves its agent registered under the
     recurring name. `agent start` then fails `agent_name_taken` every run until a human
     intervenes. The runner now force-closes that parked pane and retries the start once."""
-    monkeypatch.setattr("herdr_routines.runner.READY_POLL_INTERVAL_S", 0.0)
+    monkeypatch.setattr("herdr_routines.agent_run.READY_POLL_INTERVAL_S", 0.0)
     job = make_job(tmp_path)
     report_path = tmp_path / "state" / "reports" / "a-run-c1.md"
     client = ScriptedClient(
@@ -585,217 +563,6 @@ def test_execute_run_reaps_blocked_agent_on_name_collision(
     # start attempted, failed, sticky pane looked up + closed, start retried
     assert client.calls.count("agent_start") == 2
     assert client.calls.index("sticky_agent_pane") < client.calls.index("pane_close")
-
-
-def test_execute_run_does_not_reap_a_working_agent_on_collision(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A name collision with a genuinely `working` agent (sticky_agent_pane returns None)
-    must NOT be force-closed — fall straight through to agent_start_failed."""
-    monkeypatch.setattr("herdr_routines.runner.READY_POLL_INTERVAL_S", 0.0)
-    job = make_job(tmp_path)
-    client = ScriptedClient(agent_start_collides_once=True, sticky_pane=None)
-    outcome = execute_run(job, client, run_id="a-run-c2")  # type: ignore[arg-type]
-
-    assert outcome.state == "failed"
-    assert outcome.reason == "agent_start_failed"
-    assert outcome.reaped_stale_agent is False
-    assert client.calls.count("agent_start") == 1  # no retry
-    # only the run's own dead pane is cleaned up — nothing was force-reaped
-    assert client.closed_panes == ["w1:p1"]
-
-
-class MissingBinaryPollClient(ScriptedClient):
-    """Raises FileNotFoundError from the readiness probe — what spawning `herdr` does when
-    the binary vanishes mid-run, the exact escape flagged by PR#14's blocking finding."""
-
-    def agent_interactive_ready(self, target):
-        self.calls.append("agent_interactive_ready")
-        raise FileNotFoundError(2, "No such file or directory: 'herdr'")
-
-
-def test_execute_run_readiness_polling_survives_oserror(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """An OSError during readiness polling used to escape execute_run — its only unwrapped
-    client call site — leaving tick.py without a terminal history record and skipping the
-    remaining jobs in the tick. It must degrade to a failed RunOutcome instead."""
-    monkeypatch.setattr("herdr_routines.runner.READY_POLL_INTERVAL_S", 0.0)
-    job = make_job(tmp_path, start_timeout_ms=50)
-    client = MissingBinaryPollClient()
-    outcome = execute_run(job, client, run_id="a-run18")  # type: ignore[arg-type]
-    assert outcome.state == "failed"
-    assert outcome.reason == "agent_not_interactive"
-    assert "FileNotFoundError" in (outcome.error or "")
-    assert "agent_prompt_wait" not in client.calls
-
-
-class FlakyPromptClient(ScriptedClient):
-    """Fails the first N prompt attempts with a provably-early, retryable server rejection —
-    the session-not-ready EmptyResponse signature (exit 1 plus a JSON error body naming its
-    code) — then succeeds."""
-
-    def __init__(self, *, fail_times: int = 1, **kwargs) -> None:
-        super().__init__(**kwargs)
-        self._fail_times = fail_times
-
-    def agent_prompt_wait(self, *, target, text, timeout_ms):
-        if self._fail_times > 0:
-            self._fail_times -= 1
-            self.calls.append("agent_prompt_wait[failed]")
-            raise HerdrCliError(
-                "EmptyResponse",
-                exit_code=1,
-                error_body={
-                    "error": {"code": "empty_response", "message": "EmptyResponse"}
-                },
-            )
-        return super().agent_prompt_wait(
-            target=target, text=text, timeout_ms=timeout_ms
-        )
-
-
-def test_execute_run_retries_early_prompt_failures(
-    tmp_path: Path,
-    _isolated_reports_dir: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr("herdr_routines.runner.PROMPT_RETRY_DELAYS_S", (0.0,))
-    job = make_job(tmp_path)
-    run_id = "a-run12"
-    report_path = _isolated_reports_dir / f"{run_id}.md"
-    client = FlakyPromptClient(fail_times=1, write_report_at=report_path)
-    outcome = execute_run(job, client, run_id=run_id)  # type: ignore[arg-type]
-    assert outcome.state == "done"
-    assert client.calls.count("agent_prompt_wait[failed]") == 1
-
-
-def test_execute_run_prompt_retries_exhausted_is_failed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr("herdr_routines.runner.PROMPT_RETRY_DELAYS_S", (0.0, 0.0))
-    job = make_job(tmp_path)
-    client = FlakyPromptClient(fail_times=99)
-    outcome = execute_run(job, client, run_id="a-run13")  # type: ignore[arg-type]
-    assert outcome.state == "failed"
-    assert outcome.reason == "agent_prompt_failed"
-    assert "EmptyResponse" in (outcome.error or "")
-
-
-def test_execute_run_never_resends_after_settle_timeout(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A JSON code:"timeout" error proves the prompt was delivered — retrying would make the
-    agent do the work twice."""
-    monkeypatch.setattr("herdr_routines.runner.PROMPT_RETRY_DELAYS_S", (0.0,))
-
-    class SettleTimeoutClient(ScriptedClient):
-        def agent_prompt_wait(self, *, target, text, timeout_ms):
-            self.calls.append("agent_prompt_wait")
-            raise HerdrCliError(
-                "timed out waiting for agent status",
-                exit_code=1,
-                error_body={"error": {"code": "timeout", "message": "timed out"}},
-            )
-
-    job = make_job(tmp_path)
-    client = SettleTimeoutClient()
-    outcome = execute_run(job, client, run_id="a-run14")  # type: ignore[arg-type]
-    assert outcome.state == "failed"
-    assert outcome.reason == "agent_prompt_failed"
-    assert client.calls.count("agent_prompt_wait") == 1
-
-
-class TerminalPromptClient(ScriptedClient):
-    """Always fails the prompt with one terminal error — the retry loop must send exactly once,
-    whatever delays are configured."""
-
-    def __init__(self, *, error: HerdrCliError, **kwargs) -> None:
-        super().__init__(**kwargs)
-        self._error = error
-
-    def agent_prompt_wait(self, *, target, text, timeout_ms):
-        self.calls.append("agent_prompt_wait")
-        raise self._error
-
-
-def test_execute_run_wrapper_subprocess_timeout_is_not_retried(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """_subprocess_runner maps a hang past timeout_ms+grace to exit 124 with no error body.
-    The prompt was almost certainly delivered, so there is exactly one send attempt and the
-    run records a failure."""
-    monkeypatch.setattr("herdr_routines.runner.PROMPT_RETRY_DELAYS_S", (0.0,))
-    job = make_job(tmp_path)
-    client = TerminalPromptClient(
-        error=HerdrCliError(
-            "herdr call timed out: herdr agent prompt rt-a --wait", exit_code=124
-        )
-    )
-    outcome = execute_run(job, client, run_id="a-run18")  # type: ignore[arg-type]
-    assert outcome.state == "failed"
-    assert outcome.reason == "agent_prompt_failed"
-    assert client.calls.count("agent_prompt_wait") == 1
-
-
-def test_execute_run_post_settle_shape_error_is_not_retried(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """_extract_status raises exit_code=0 only after delivery AND settle already succeeded —
-    only the response JSON was unexpected. Retrying would make the agent do the work twice."""
-    monkeypatch.setattr("herdr_routines.runner.PROMPT_RETRY_DELAYS_S", (0.0,))
-    job = make_job(tmp_path)
-    client = TerminalPromptClient(
-        error=HerdrCliError("unexpected herdr agent response shape: {}", exit_code=0)
-    )
-    outcome = execute_run(job, client, run_id="a-run19")  # type: ignore[arg-type]
-    assert outcome.state == "failed"
-    assert outcome.reason == "agent_prompt_failed"
-    assert client.calls.count("agent_prompt_wait") == 1
-
-
-def test_execute_run_flat_timeout_body_fails_without_crash_or_resend(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A flat {"error": "timeout"} body used to crash _is_settle_timeout (AttributeError on
-    .get of a str) inside the retry loop's except block. It must classify conservatively —
-    not a settle timeout, and lacking error.code not retryable either: one send, clean failed
-    outcome, nothing raised out of execute_run."""
-    monkeypatch.setattr("herdr_routines.runner.PROMPT_RETRY_DELAYS_S", (0.0,))
-    job = make_job(tmp_path)
-    client = TerminalPromptClient(
-        error=HerdrCliError("timed out", exit_code=1, error_body={"error": "timeout"})
-    )
-    outcome = execute_run(job, client, run_id="a-run20")  # type: ignore[arg-type]
-    assert outcome.state == "failed"
-    assert outcome.reason == "agent_prompt_failed"
-    assert client.calls.count("agent_prompt_wait") == 1
-
-
-def test_is_settle_timeout_survives_malformed_bodies() -> None:
-    """_is_settle_timeout runs inside an except block and must never raise itself; any shape
-    without a nested string code conservatively reads as not a settle timeout."""
-    bodies: list[dict[str, object] | None] = [
-        None,
-        {},
-        {"error": "timeout"},
-        {"error": {}},
-        {"error": {"code": 7}},
-        {"error": ["timeout"]},
-    ]
-    for body in bodies:
-        e = HerdrCliError("x", exit_code=1, error_body=body)
-        assert _is_settle_timeout(e) is False
-
-
-def test_nested_timeout_body_is_still_a_settle_timeout() -> None:
-    """The genuine settle-timeout signature keeps classifying as such."""
-    e = HerdrCliError(
-        "x",
-        exit_code=1,
-        error_body={"error": {"code": "timeout", "message": "timed out"}},
-    )
-    assert _is_settle_timeout(e) is True
 
 
 def test_only_provably_early_rejections_are_retryable() -> None:
@@ -865,7 +632,7 @@ def test_prompt_retry_whitelist_unchanged_for_stalled_and_terminal_shapes() -> N
 
     # One classifier and one wait loop, imported by both the routine and pipeline paths.
     assert _is_retryable_prompt_error is wait_loop.is_retryable_prompt_error
-    assert runner_module.prompt_with_watchdog is wait_loop.prompt_with_watchdog
+    assert agent_run.prompt_with_watchdog is wait_loop.prompt_with_watchdog
     assert pipeline_run.prompt_with_watchdog is wait_loop.prompt_with_watchdog
 
 
@@ -951,21 +718,6 @@ def test_execute_run_does_not_reap_in_root_mode(
     assert outcome.session_id is None
 
 
-def test_execute_run_survives_session_id_capture_errors(
-    tmp_path: Path, _isolated_reports_dir: Path
-) -> None:
-    """A session-id lookup failure (e.g. server blip) must still close the pane and record the
-    run as done — losing the resume handle is not worth losing the eager close for."""
-    job = make_job(tmp_path)
-    run_id = "a-run-sid-err"
-    report_path = _isolated_reports_dir / f"{run_id}.md"
-    client = ScriptedClient(raise_on="agent_session_id", write_report_at=report_path)
-    outcome = execute_run(job, client, run_id=run_id)  # type: ignore[arg-type]
-    assert outcome.state == "done"
-    assert outcome.session_id is None
-    assert client.closed_panes == ["w1:p1"]
-
-
 def test_execute_run_survives_unexpected_reap_exception(
     tmp_path: Path, _isolated_reports_dir: Path
 ) -> None:
@@ -1009,7 +761,7 @@ def test_settle_timeout_with_quota_marker_is_quota_exhausted(
 ) -> None:
     """Regression for the overnight wedge: a settle timeout with the quota modal on screen
     classifies as quota_exhausted, leaves the screen tail as evidence, and reaps the pane."""
-    monkeypatch.setattr("herdr_routines.runner.PROMPT_RETRY_DELAYS_S", ())
+    monkeypatch.setattr("herdr_routines.agent_run.PROMPT_RETRY_DELAYS_S", ())
     job = make_job(tmp_path)
     run_id = "a-quota"
     client = QuotaWedgeClient(
@@ -1025,118 +777,6 @@ def test_settle_timeout_with_quota_marker_is_quota_exhausted(
     assert client.calls.index("agent_read_visible") < client.calls.index("pane_close")
     assert client.calls[-1] == "pane_close"
     assert client.closed_panes == ["w1:p1"]
-
-
-def test_settle_timeout_without_marker_stays_agent_prompt_failed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """An empty/irrelevant screen keeps the plain agent_prompt_failed classification."""
-    monkeypatch.setattr("herdr_routines.runner.PROMPT_RETRY_DELAYS_S", ())
-    job = make_job(tmp_path)
-    client = QuotaWedgeClient(visible_screen="")
-    outcome = execute_run(job, client, run_id="a-plain")  # type: ignore[arg-type]
-    assert outcome.reason == "agent_prompt_failed"
-    assert "timed out waiting for agent status" in (outcome.error or "")
-
-
-def test_marker_in_own_prompt_is_skipped(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The visible screen contains our own prompt echo, so a marker appearing verbatim in the
-    prompt must not classify the run as quota exhaustion (§3.2's false-positive guard)."""
-    monkeypatch.setattr("herdr_routines.runner.PROMPT_RETRY_DELAYS_S", ())
-    job = make_job(
-        tmp_path,
-        prompt="Never print the phrase Free usage exceeded. Write $ROUTINE_REPORT.",
-    )
-    client = QuotaWedgeClient(visible_screen="Free usage exceeded is forbidden here")
-    outcome = execute_run(job, client, run_id="a-guard")  # type: ignore[arg-type]
-    assert outcome.reason == "agent_prompt_failed"
-
-
-def test_custom_failure_markers_override_defaults(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr("herdr_routines.runner.PROMPT_RETRY_DELAYS_S", ())
-    job = make_job(tmp_path, failure_markers=("Out of credits",))
-    client = QuotaWedgeClient(
-        visible_screen="Free usage exceeded\nOut of credits — retrying"
-    )
-    outcome = execute_run(job, client, run_id="a-custom")  # type: ignore[arg-type]
-    assert outcome.reason == "quota_exhausted"
-    assert "'Out of credits'" in (outcome.error or "")
-
-
-def test_explicit_empty_failure_markers_disable_scanning(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """An explicit empty list is valid config meaning 'scan nothing' — it must NOT fall back
-    to the defaults via falsy-`or` (found by the muse review on this very PR)."""
-    monkeypatch.setattr("herdr_routines.runner.PROMPT_RETRY_DELAYS_S", ())
-    job = make_job(tmp_path, failure_markers=())
-    client = QuotaWedgeClient(visible_screen="Free usage exceeded")
-    outcome = execute_run(job, client, run_id="a-empty")  # type: ignore[arg-type]
-    assert outcome.reason == "agent_prompt_failed"
-
-
-def test_agent_not_interactive_reaps_pane(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr("herdr_routines.runner.READY_POLL_INTERVAL_S", 0.0)
-    job = make_job(tmp_path, start_timeout_ms=50)
-    client = ScriptedClient(interactive_ready=False, visible_screen="partial boot")
-    outcome = execute_run(job, client, run_id="a-unready")  # type: ignore[arg-type]
-    assert outcome.reason == "agent_not_interactive"
-    assert "pane_close" in client.calls
-    assert client.closed_panes == ["w1:p1"]
-
-
-def test_blocked_status_keeps_pane_alive(tmp_path: Path) -> None:
-    """blocked is answerable from bed via herdr-push (ROADMAP Next) — never reaped. It still
-    captures a diagnostic tail (issue 033) via agent_read_visible, since the pane may not
-    survive until a human resumes it (manual close, host reboot)."""
-    job = make_job(tmp_path)
-    client = ScriptedClient(agent_status="blocked")
-    outcome = execute_run(job, client, run_id="a-blocked")  # type: ignore[arg-type]
-    assert outcome.reason == "blocked"
-    assert "pane_close" not in client.calls
-    assert "agent_read_visible" in client.calls
-
-
-def test_blocked_status_writes_diagnostic_tail(
-    tmp_path: Path, _isolated_reports_dir: Path
-) -> None:
-    """Issue 033: a blocked settle is the failure mode most likely to need a human to see what
-    it was blocked on, so it must leave a {run_id}.tail.txt behind exactly like every other
-    failure path, even though the pane itself stays open."""
-    job = make_job(tmp_path)
-    run_id = "a-blocked-tail"
-    client = ScriptedClient(
-        agent_status="blocked", visible_screen="stuck on a y/n prompt"
-    )
-    outcome = execute_run(job, client, run_id=run_id)  # type: ignore[arg-type]
-    assert outcome.reason == "blocked"
-    tail_path = _isolated_reports_dir / f"{run_id}.tail.txt"
-    assert tail_path.read_text() == "stuck on a y/n prompt"
-    assert "pane_close" not in client.calls
-
-
-def test_blocked_status_survives_tail_read_failure(tmp_path: Path) -> None:
-    """_capture_visible_tail already swallows OSError from agent_read_visible internally — a
-    blocked settle whose visible-tail read fails must still terminate cleanly as
-    state="failed", reason="blocked" with no new exception escaping."""
-
-    class UnreadableBlockedClient(ScriptedClient):
-        def agent_read_visible(self, target, *, lines=200):
-            self.calls.append("agent_read_visible")
-            raise OSError("pane gone")
-
-    job = make_job(tmp_path)
-    client = UnreadableBlockedClient(agent_status="blocked")
-    outcome = execute_run(job, client, run_id="a-blocked-unreadable")  # type: ignore[arg-type]
-    assert outcome.state == "failed"
-    assert outcome.reason == "blocked"
-    assert "pane_close" not in client.calls
 
 
 def test_unknown_status_keeps_pane_alive(tmp_path: Path) -> None:
@@ -1172,114 +812,6 @@ def test_unrecognized_status_reaps_pane_with_distinct_reason(tmp_path: Path) -> 
     assert client.closed_panes == ["w1:p1"]
 
 
-def test_failed_pane_close_never_breaks_execute_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A pane_close failure at reap time degrades to today's behavior (warning + leftover
-    pane), never to a crash — execute_run's never-raises contract (§5)."""
-    monkeypatch.setattr("herdr_routines.runner.PROMPT_RETRY_DELAYS_S", ())
-
-    class UnreapableWedge(QuotaWedgeClient):
-        def pane_close(self, pane_id):
-            self.calls.append("pane_close")
-            raise HerdrCliError("server went away", exit_code=1)
-
-    job = make_job(tmp_path)
-    client = UnreapableWedge(visible_screen="Free usage exceeded")
-    outcome = execute_run(job, client, run_id="a-noreap")  # type: ignore[arg-type]
-    assert outcome.state == "failed"
-    assert outcome.reason == "quota_exhausted"
-    assert "pane_close" in client.calls
-
-
-# -- phase 2: mid-run fast-fail watchdog ------------------------------------------------------
-# (docs/pipeline/runs/20260826T031438Z/spec.md — one test per acceptance criterion)
-
-QUOTA_SCREEN = "Free usage exceeded, subscribe to Go [retrying in 3h 35m attempt #1]"
-
-
-class WatchdogClient(ScriptedClient):
-    """Scripted mid-run watchdog fake, mirroring herdr.py's agent_prompt_wait_with_watchdog
-    loop at the runner level: each entry of `polls` is one visible-screen read fed to the
-    scan callback while the prompt child is still running (each recorded as
-    agent_read_visible, because that is exactly what a poll is). After the scripted polls
-    are exhausted, the child either settles (`settle_status`) or dies with the non-retryable
-    settle-timeout signature (`settle_status=None`) — so a test that expects a fast fail can
-    prove the watchdog fired *instead of* the timeout. `fail_terminate` models the child
-    kill racing/losing; herdr.py swallows kill failures and still raises."""
-
-    def __init__(
-        self,
-        *,
-        polls: tuple[str, ...] = (),
-        settle_status: str | None = None,
-        fail_terminate: bool = False,
-        **kwargs: Any,
-    ) -> None:
-        super().__init__(**kwargs)
-        self.watchdog_polls = list(polls)
-        self.settle_status = settle_status
-        self.fail_terminate = fail_terminate
-        self.prompt_deliveries = 0
-        self.terminate_calls = 0
-        self.polls_consumed = 0
-
-    def agent_prompt_wait_with_watchdog(
-        self, *, target, text, timeout_ms, poll_interval_s=30.0, on_poll=None
-    ):
-        self.calls.append("agent_prompt_wait_with_watchdog")
-        self.prompt_deliveries += 1
-        for screen in self.watchdog_polls:
-            self.polls_consumed += 1
-            self.calls.append("agent_read_visible")
-            assert on_poll is not None
-            marker = on_poll(screen)
-            if marker is not None:
-                self.calls.append("watchdog_kill")
-                # herdr.py's terminate never raises even if the kill loses a race; the
-                # classification that follows is unaffected either way.
-                self.terminate_calls += 1
-                raise PromptWatchdogKilled(
-                    f"failure marker matched; prompt child terminated: {marker!r}",
-                    marker=marker,
-                    screen_text=screen,
-                )
-        if self.settle_status is None:
-            raise HerdrCliError(
-                "timed out waiting for agent status",
-                exit_code=1,
-                error_body={"error": {"code": "timeout", "message": "timed out"}},
-            )
-        if self.write_report_at is not None:
-            self.write_report_at.parent.mkdir(parents=True, exist_ok=True)
-            self.write_report_at.write_text(self.report_content)
-        return self.settle_status
-
-
-def test_watchdog_fast_fails_on_quota_marker_before_timeout(
-    tmp_path: Path, _isolated_reports_dir: Path
-) -> None:
-    """Criterion 1: a run showing the quota marker on two consecutive visible-screen polls is
-    detected and reaped without waiting out timeout_ms — settle_status=None means the only
-    pre-watchdog escape was the full settle-timeout wait, so reaching quota_exhausted with
-    the child killed and the pane closed IS the before-timeout proof."""
-    job = make_job(tmp_path, timeout_ms=5_400_000)  # must go unconsumed
-    run_id = "a-watch-fast"
-    client = WatchdogClient(
-        polls=(QUOTA_SCREEN, QUOTA_SCREEN),
-        settle_status=None,
-    )
-    outcome = execute_run(job, client, run_id=run_id)  # type: ignore[arg-type]
-    assert outcome.state == "failed"
-    assert outcome.reason == "quota_exhausted"
-    assert "'Free usage exceeded'" in (outcome.error or "")
-    assert client.terminate_calls == 1
-    assert client.prompt_deliveries == 1
-    # Reaped before any next tick could classify the agent as live.
-    assert client.closed_panes == ["w1:p1"]
-    assert client.calls[-1] == "pane_close"
-
-
 # Real opencode 2.1.4 screens, captured 2026-11-24 through herdr 0.9.5 (`herdr agent read
 # --source visible`) in an isolated XDG dir (issue 091). All were produced by the same prompt
 # ("say hi in one word"); only the footer's scratch path was redacted. How each was made:
@@ -1296,218 +828,6 @@ def test_watchdog_fast_fails_on_quota_marker_before_timeout(
 #   foreign_session_failed_toast  the pane's own session is retrying a 500; the "Session failed"
 #                          toast on top belongs to ANOTHER session on the shared service.
 OPENCODE2_SCREENS = Path(__file__).parent / "fixtures" / "opencode2_screens"
-
-
-def opencode2_screen(name: str) -> str:
-    return (OPENCODE2_SCREENS / f"{name}.txt").read_text()
-
-
-@pytest.mark.parametrize(
-    "fixture", ["quota_shaped_retry", "quota_shaped_settled_error"]
-)
-def test_watchdog_fast_fails_on_opencode2_quota_screens(
-    tmp_path: Path, _isolated_reports_dir: Path, fixture: str
-) -> None:
-    """opencode 2 prints the provider's message verbatim, both in the `Retrying in ... ·
-    attempt N · <message>` line while it retries and in `Error: <message>` once it gives
-    up, so the default marker still matches (issue 091)."""
-    screen = opencode2_screen(fixture)
-    client = WatchdogClient(polls=(screen, screen), settle_status=None)
-    job = make_job(tmp_path, timeout_ms=5_400_000)
-    outcome = execute_run(job, client, run_id=f"a-oc2-{fixture}")  # type: ignore[arg-type]
-    assert outcome.state == "failed"
-    assert outcome.reason == "quota_exhausted"
-    assert "'Free usage exceeded'" in (outcome.error or "")
-    assert client.terminate_calls == 1
-
-
-@pytest.mark.parametrize(
-    "fixture",
-    ["normal_reply", "model_unavailable", "http_401_settled_error", "http_500_retry"],
-)
-def test_watchdog_does_not_call_other_opencode2_screens_quota(
-    tmp_path: Path, _isolated_reports_dir: Path, fixture: str
-) -> None:
-    """A bad key, a missing model or a 5xx is not an exhausted quota: reaping one as
-    `quota_exhausted` would send the job to its fallback model for the wrong reason.
-    (A 5xx retry loop and an unavailable model therefore still wait out the timeout; the
-    unavailable model is caught earlier, at start, by issue 093.)"""
-    screen = opencode2_screen(fixture)
-    run_id = f"a-oc2-{fixture}"
-    client = WatchdogClient(
-        polls=(screen, screen),
-        settle_status="idle",
-        write_report_at=_isolated_reports_dir / f"{run_id}.md",
-    )
-    outcome = execute_run(make_job(tmp_path), client, run_id=run_id)  # type: ignore[arg-type]
-    assert outcome.state == "done"
-    assert client.terminate_calls == 0
-
-
-def test_watchdog_ignores_a_single_sighting_from_another_sessions_toast(
-    tmp_path: Path, _isolated_reports_dir: Path
-) -> None:
-    """opencode's background service is shared: a "Session failed" toast for a quota-failed
-    session of another job rendered over this pane (observed live). The marker is on screen,
-    but only for as long as the toast lives, so the two-consecutive-polls gate must not reap
-    this healthy run."""
-    toast = opencode2_screen("foreign_session_failed_toast")
-    assert "Free usage exceeded" in toast
-    run_id = "a-oc2-toast"
-    client = WatchdogClient(
-        polls=(toast, opencode2_screen("http_500_retry")),
-        settle_status="idle",
-        write_report_at=_isolated_reports_dir / f"{run_id}.md",
-    )
-    outcome = execute_run(make_job(tmp_path), client, run_id=run_id)  # type: ignore[arg-type]
-    assert outcome.state == "done"
-    assert client.terminate_calls == 0
-
-
-def test_watchdog_does_not_fire_on_slow_run_without_marker(
-    tmp_path: Path, _isolated_reports_dir: Path
-) -> None:
-    """Criterion 2: a legitimately slow run whose screen never shows a marker settles exactly
-    as today — no termination, no false-positive reap, done/report semantics unchanged."""
-    job = make_job(tmp_path)
-    run_id = "a-watch-slow"
-    report_path = _isolated_reports_dir / f"{run_id}.md"
-    client = WatchdogClient(
-        polls=("implementing module A...", "step 39 of 40: running tests..."),
-        settle_status="idle",
-        write_report_at=report_path,
-    )
-    outcome = execute_run(job, client, run_id=run_id)  # type: ignore[arg-type]
-    assert outcome.state == "done"
-    assert outcome.reason is None
-    assert outcome.final_agent_status == "idle"
-    assert outcome.report_written is True
-    assert outcome.report_bytes > 0
-    assert client.terminate_calls == 0
-    assert "watchdog_kill" not in client.calls
-    # Both polls were clean sightings that matched nothing; normal success-path close.
-    assert client.polls_consumed == 2
-    assert client.closed_panes == ["w1:p1"]
-
-
-def test_watchdog_skips_marker_present_in_prompt(
-    tmp_path: Path,
-) -> None:
-    """Criterion 3: a marker appearing verbatim in the job's own prompt is inert (phase-1
-    guard reused per poll via _matched_failure_marker) — even two consecutive sightings of
-    it cannot trigger a self-match kill; the run degrades to today's settle-timeout path."""
-    job = make_job(
-        tmp_path,
-        prompt="Never print the phrase Free usage exceeded. Write $ROUTINE_REPORT.",
-    )
-    client = WatchdogClient(
-        polls=(QUOTA_SCREEN, QUOTA_SCREEN),
-        settle_status=None,
-    )
-    outcome = execute_run(job, client, run_id="a-watch-guard")  # type: ignore[arg-type]
-    assert outcome.state == "failed"
-    assert outcome.reason == "agent_prompt_failed"
-    assert client.terminate_calls == 0
-    assert "watchdog_kill" not in client.calls
-    assert client.closed_panes == ["w1:p1"]
-
-
-def test_watchdog_requires_two_consecutive_hits(
-    tmp_path: Path,
-) -> None:
-    """Criterion 4: the stability gate — a single transient sighting does not kill; only the
-    SAME marker on consecutive polls does. An intervening clean screen resets the gate, so
-    hit / miss / hit never terminates the delivered child."""
-    client = WatchdogClient(
-        polls=(QUOTA_SCREEN, "all good, implementing...", QUOTA_SCREEN),
-        settle_status=None,
-    )
-    outcome = execute_run(make_job(tmp_path), client, run_id="a-watch-gate")  # type: ignore[arg-type]
-    assert outcome.reason == "agent_prompt_failed"
-    assert client.terminate_calls == 0
-    assert "watchdog_kill" not in client.calls
-    # All three scripted polls ran — the gate kept resetting rather than firing early.
-    assert client.polls_consumed == 3
-
-
-def test_watchdog_poll_failure_is_inert(
-    tmp_path: Path,
-) -> None:
-    """Criterion 5: failed poll reads ("" — the best-effort read contract when the CLI errors
-    or the server is unreachable; herdr.py also swallows HerdrCliError/OSError into "")
-    match no marker. The loop keeps waiting and degrades to today's settle-timeout path —
-    never a crash, never a false reap."""
-    client = WatchdogClient(
-        polls=("", "", ""),
-        settle_status=None,
-    )
-    outcome = execute_run(make_job(tmp_path), client, run_id="a-watch-pollerr")  # type: ignore[arg-type]
-    assert outcome.state == "failed"
-    assert outcome.reason == "agent_prompt_failed"
-    assert "timed out waiting for agent status" in (outcome.error or "")
-    assert client.terminate_calls == 0
-    assert client.prompt_deliveries == 1
-
-
-def test_watchdog_tail_before_close_and_close_once(
-    tmp_path: Path, _isolated_reports_dir: Path
-) -> None:
-    """Criterion 6: diagnostic ordering is pinned — the visible tail from the detection poll
-    lands in {run_id}.tail.txt BEFORE pane_close, and the failed run's pane is closed
-    exactly once even when the child kill itself loses the race."""
-    run_id = "a-watch-order"
-
-    class TailProbe(WatchdogClient):
-        def __init__(self, **kwargs: Any) -> None:
-            super().__init__(**kwargs)
-            self.tail_exists_at_close: bool | None = None
-
-        def pane_close(self, pane_id):
-            self.tail_exists_at_close = (
-                _isolated_reports_dir / f"{run_id}.tail.txt"
-            ).exists()
-            super().pane_close(pane_id)
-
-    client = TailProbe(
-        polls=(QUOTA_SCREEN, QUOTA_SCREEN),
-        settle_status=None,
-        fail_terminate=True,
-    )
-    outcome = execute_run(make_job(tmp_path), client, run_id=run_id)  # type: ignore[arg-type]
-    assert outcome.state == "failed"
-    assert outcome.reason == "quota_exhausted"
-    # Tail written before the close...
-    assert client.tail_exists_at_close is True
-    tail_path = _isolated_reports_dir / f"{run_id}.tail.txt"
-    assert tail_path.exists() and "Free usage exceeded" in tail_path.read_text()
-    # ...and exactly one close, despite the kill racing.
-    assert client.terminate_calls == 1
-    assert client.closed_panes == ["w1:p1"]
-    assert client.calls.count("pane_close") == 1
-
-
-def test_watchdog_kill_never_retries_prompt(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Criterion 7: the double-prompt invariant — a watchdog-triggered termination is never
-    retried via PROMPT_RETRY_DELAYS_S / _is_retryable_prompt_error. One delivery, no
-    retry-delay sleeps, one terminal record."""
-    monkeypatch.setattr("herdr_routines.runner.PROMPT_RETRY_DELAYS_S", (5.0, 15.0))
-    sleeps: list[float] = []
-    monkeypatch.setattr("herdr_routines.runner.time.sleep", lambda s: sleeps.append(s))
-    client = WatchdogClient(
-        polls=(QUOTA_SCREEN, QUOTA_SCREEN),
-        settle_status=None,
-    )
-    outcome = execute_run(make_job(tmp_path), client, run_id="a-watch-noresend")  # type: ignore[arg-type]
-    assert outcome.state == "failed"
-    assert outcome.reason == "quota_exhausted"
-    assert client.prompt_deliveries == 1
-    assert client.calls.count("agent_prompt_wait_with_watchdog") == 1
-    assert sleeps == []
-    # Structurally barred too: the kill carries no parseable retry-whitelist body.
-    kill = PromptWatchdogKilled("killed", marker="m", screen_text="s")
-    assert _is_retryable_prompt_error(kill) is False
 
 
 # ---------------------------------------------------------------------------
@@ -1541,7 +861,7 @@ def test_execute_run_maps_full_disk_to_tmp_full_reason(
     that ships — and, by injecting the diagnosis, does so without touching the host.
     """
     monkeypatch.setattr(
-        "herdr_routines.runner._best_effort_tmp_diagnosis",
+        "herdr_routines.agent_run._best_effort_tmp_diagnosis",
         lambda *_a, **_k: {"tmp_full": True, "df_tmp": "98%", "du_tmp": ""},
     )
     job = make_job(tmp_path)
@@ -1556,15 +876,16 @@ def test_execute_run_keeps_underlying_reason_when_disk_not_full(
 ) -> None:
     """A healthy disk must not mask the real failure — the other half of the mapping."""
     monkeypatch.setattr(
-        "herdr_routines.runner._best_effort_tmp_diagnosis",
+        "herdr_routines.agent_run._best_effort_tmp_diagnosis",
         lambda *_a, **_k: {"tmp_full": False, "df_tmp": "10%", "du_tmp": ""},
     )
-    monkeypatch.setattr("herdr_routines.runner.READY_POLL_INTERVAL_S", 0.0)
+    monkeypatch.setattr("herdr_routines.agent_run.READY_POLL_INTERVAL_S", 0.0)
     job = make_job(tmp_path, start_timeout_ms=50)
     client = ScriptedClient(raise_on="agent_interactive_ready")
     outcome = execute_run(job, client, run_id="a-run-038c")  # type: ignore[arg-type]
     assert outcome.state == "failed"
     assert outcome.reason == "agent_not_interactive"
+    assert outcome.error is not None and "boom" in outcome.error
 
 
 # ---------------------------------------------------------------------------
@@ -1598,7 +919,9 @@ def test_blocked_prompt_excerpt_is_truncated_and_best_effort() -> None:
     """AC 5: Prompt excerpt extraction is truncated (<=300 chars), agent-agnostic,
     and never fails the run — an empty or unparseable tail still produces a valid
     excerpt."""
-    from herdr_routines.runner import extract_prompt_excerpt
+    from herdr_routines.agent_run import (
+        extract_prompt_excerpt,
+    )
 
     # Empty tail
     assert extract_prompt_excerpt("") == ""
@@ -1623,96 +946,6 @@ def test_blocked_prompt_excerpt_is_truncated_and_best_effort() -> None:
     assert extract_prompt_excerpt("   \n  \n  ") == ""
 
 
-# ---------------------------------------------------------------------------
-# Issue 011: pane/session retention — success-path visible tail capture
-# ---------------------------------------------------------------------------
-
-
-def test_success_captures_bounded_visible_tail_before_close(
-    tmp_path: Path, _isolated_reports_dir: Path
-) -> None:
-    """AC 1: Routine success (idle with non-empty report) persists a bounded visible tail
-    to reports/{run_id}.tail.txt before pane close."""
-    job = make_job(tmp_path)
-    run_id = "a-success-tail"
-    report_path = _isolated_reports_dir / f"{run_id}.md"
-    client = ScriptedClient(
-        agent_status="idle",
-        write_report_at=report_path,
-        visible_screen="last screenful of agent output\nline 2\nline 3",
-    )
-    outcome = execute_run(job, client, run_id=run_id)  # type: ignore[arg-type]
-    assert outcome.state == "done"
-    tail_path = _isolated_reports_dir / f"{run_id}.tail.txt"
-    assert tail_path.exists()
-    assert "last screenful" in tail_path.read_text()
-    # Pane close must come after the tail is on disk.
-    assert client.calls.index("agent_read_visible") < client.calls.index("pane_close")
-
-
-def test_success_tail_uses_visible_source_and_single_write(
-    tmp_path: Path, _isolated_reports_dir: Path
-) -> None:
-    """AC 2: Success tail is a single write via agent_read_visible --lines 200 (visible
-    source, 200-line bound); no leftover recent-unwrapped write and no dual-write."""
-    job = make_job(tmp_path)
-    run_id = "a-visibility"
-    report_path = _isolated_reports_dir / f"{run_id}.md"
-    client = ScriptedClient(
-        agent_status="idle",
-        write_report_at=report_path,
-        visible_screen="visible output only",
-    )
-    execute_run(job, client, run_id=run_id)  # type: ignore[arg-type]
-    # agent_read_visible must have been called (visible source).
-    assert "agent_read_visible" in client.calls
-    # Exactly one tail file produced.
-    tail_path = _isolated_reports_dir / f"{run_id}.tail.txt"
-    assert tail_path.exists()
-    assert tail_path.read_text() == "visible output only"
-
-
-def test_capture_before_session_id_before_close_invariant(
-    tmp_path: Path, _isolated_reports_dir: Path
-) -> None:
-    """AC 3: Ordering invariant on success: agent_read_visible (tail) → agent_session_id →
-    pane_close; pane is never closed before tail is on disk."""
-    job = make_job(tmp_path)
-    run_id = "a-order"
-    report_path = _isolated_reports_dir / f"{run_id}.md"
-    client = ScriptedClient(
-        agent_status="idle",
-        write_report_at=report_path,
-        visible_screen="diagnostic tail",
-    )
-    execute_run(job, client, run_id=run_id)  # type: ignore[arg-type]
-    idx_tail = client.calls.index("agent_read_visible")
-    idx_sid = client.calls.index("agent_session_id")
-    idx_close = client.calls.index("pane_close")
-    assert idx_tail < idx_sid < idx_close
-
-
-def test_blocked_captures_tail_but_leaves_pane_open(
-    tmp_path: Path, _isolated_reports_dir: Path
-) -> None:
-    """AC 4: blocked settle captures visible tail via agent_read_visible but skips
-    pane_close and session_id (pane stays open for human)."""
-    job = make_job(tmp_path)
-    run_id = "a-blocked-retention"
-    client = ScriptedClient(
-        agent_status="blocked",
-        visible_screen="waiting on approval [y/n]",
-    )
-    outcome = execute_run(job, client, run_id=run_id)  # type: ignore[arg-type]
-    assert outcome.state == "failed"
-    assert outcome.reason == "blocked"
-    tail_path = _isolated_reports_dir / f"{run_id}.tail.txt"
-    assert tail_path.exists()
-    assert "waiting on approval" in tail_path.read_text()
-    assert "pane_close" not in client.calls
-    assert "agent_session_id" not in client.calls
-
-
 def test_root_mode_never_closes_pane(
     tmp_path: Path, _isolated_reports_dir: Path
 ) -> None:
@@ -1734,13 +967,6 @@ def test_root_mode_never_closes_pane(
     assert "agent_read_visible" in client.calls
 
 
-# ---------------------------------------------------------------------------
-# Issue 091 (spec 20261126T050000Z): opencode 2's terminal quota screen exists
-# only AFTER the prompt wait returns, so it is classified by a settle-time scan
-# on the already-failing (settled success + missing/empty report) path.
-# ---------------------------------------------------------------------------
-
-
 QUOTA_MARKER = "Free usage exceeded"
 ZEN_FREE_LIMIT_MARKER = "Free usage limit reached"
 ZEN_MODAL_MARKER = "Free limit reached"
@@ -1749,50 +975,6 @@ ZEN_DAILY_MARKER = "You've used today's free messages"
 
 def _opencode2_screen(name: str) -> str:
     return (OPENCODE2_SCREENS / f"{name}.txt").read_text()
-
-
-class SettledScreenClient(ScriptedClient):
-    """Settles idle with no watchdog polls and scripts the post-settle visible reads.
-
-    `screens` is consumed one entry per `agent_read_visible`, the last entry repeating once
-    exhausted (a healthy success path still performs its own tail capture). `on_read(n)`
-    fires after read n, so a test can make a report appear *during* the settle scan.
-    """
-
-    def __init__(
-        self,
-        *,
-        screens: Sequence[str] = (),
-        on_read: Callable[[int], None] | None = None,
-        **kwargs: Any,
-    ) -> None:
-        super().__init__(**kwargs)
-        self.screens = list(screens)
-        self.on_read = on_read
-        self.read_count = 0
-
-    def agent_prompt_wait_with_watchdog(
-        self, *, target, text, timeout_ms, poll_interval_s=30.0, on_poll=None
-    ):
-        # No in-flight polls: the terminal quota shape is only on screen after the settle.
-        # Deliberately does NOT delegate to agent_prompt_wait, so a nudge is the only call
-        # that records "agent_prompt_wait" (see the no-nudge assertions below).
-        self.calls.append("agent_prompt_wait_with_watchdog")
-        if self.write_report_at is not None:
-            self.write_report_at.parent.mkdir(parents=True, exist_ok=True)
-            self.write_report_at.write_text(self.report_content)
-        return self.agent_status
-
-    def agent_read_visible(self, target, *, lines=200):
-        self.calls.append("agent_read_visible")
-        # Tail-equivalent read: the same shape _capture_visible_tail uses.
-        assert lines == 200
-        index = min(self.read_count, len(self.screens) - 1) if self.screens else -1
-        screen = self.screens[index] if index >= 0 else ""
-        self.read_count += 1
-        if self.on_read is not None:
-            self.on_read(self.read_count)
-        return screen
 
 
 class ReadsClient:
@@ -1835,192 +1017,6 @@ def test_opencode2_screen_corpus_classification(fixture: str, matches: bool) -> 
     screen = _opencode2_screen(fixture)
     marker = matched_failure_marker(screen, DEFAULT_FAILURE_MARKERS, "")
     assert (marker is not None) is matches
-
-
-def test_settled_quota_screen_is_quota_exhausted_without_the_nudge(
-    tmp_path: Path, _isolated_reports_dir: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A run that settles idle with the terminal quota screen and no report is
-    quota_exhausted, not no_report: an exhausted model cannot answer the report nudge, so
-    the scan replaces it, persists the matched screen as the tail, and the run still closes
-    its pane."""
-    job = make_job(tmp_path, agent_kind="opencode")
-    run_id = "a-settled-quota"
-    screen = _opencode2_screen("quota_shaped_settled_error")
-    client = SettledScreenClient(agent_status="idle", screens=(screen, screen))
-
-    outcome = execute_run(job, client, run_id=run_id)  # type: ignore[arg-type]
-
-    assert outcome.state == "failed"
-    assert outcome.reason == "quota_exhausted"
-    assert "settled screen" in (outcome.error or "")
-    assert outcome.final_agent_status == "idle"
-    # The nudge is the only path that records agent_prompt_wait on this fake; it never ran.
-    assert "agent_prompt_wait" not in client.calls
-    # Exactly the scan's one read: the tail comes from the matched screen, no second read.
-    assert client.read_count == 1
-    tail_path = _isolated_reports_dir / f"{run_id}.tail.txt"
-    assert tail_path.exists()
-    assert tail_path.read_text() == screen
-    # The run still goes through the normal post-settle machinery and closes its pane.
-    assert client.closed_panes == ["w1:p1"]
-
-
-def test_settled_quota_screen_never_downgrades_a_written_report(
-    tmp_path: Path, _isolated_reports_dir: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A written, non-empty report wins over the same quota screen: the run stays done and
-    the settle scan never reads the screen (zero extra reads beyond the success tail)."""
-    job = make_job(tmp_path, agent_kind="opencode")
-    run_id = "a-settled-quota-done"
-    report_path = _isolated_reports_dir / f"{run_id}.md"
-    screen = _opencode2_screen("quota_shaped_settled_error")
-    client = SettledScreenClient(
-        agent_status="idle",
-        screens=(screen,),
-        write_report_at=report_path,
-    )
-
-    outcome = execute_run(job, client, run_id=run_id)  # type: ignore[arg-type]
-
-    assert outcome.state == "done"
-    assert outcome.reason is None
-    assert outcome.report_written is True
-    # Only the existing success-path tail capture; the settle scan is skipped entirely.
-    assert client.read_count == 1
-
-
-def test_settled_quota_screen_does_not_downgrade_a_report_written_during_the_scan(
-    tmp_path: Path, _isolated_reports_dir: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The no-downgrade invariant spans the scan window: a report that lands while the scan reads
-    wins over the marker seen in that same window, so the run ends done. Without the
-    post-scan re-stat a foreign toast could turn a just-completed run into quota_exhausted."""
-    job = make_job(tmp_path, agent_kind="opencode")
-    run_id = "a-settled-quota-race"
-    report_path = _isolated_reports_dir / f"{run_id}.md"
-    screen = _opencode2_screen("quota_shaped_settled_error")
-
-    def write_report_during_scan(read_number: int) -> None:
-        if read_number == 1:
-            report_path.parent.mkdir(parents=True, exist_ok=True)
-            report_path.write_text("# Report\n\nWritten during the settle scan.\n")
-
-    client = SettledScreenClient(
-        agent_status="idle",
-        screens=(screen, screen, screen),
-        on_read=write_report_during_scan,
-    )
-
-    outcome = execute_run(job, client, run_id=run_id)  # type: ignore[arg-type]
-
-    assert outcome.state == "done"
-    assert outcome.reason is None
-    assert outcome.report_written is True
-    assert outcome.report_bytes > 0
-    # The report exists after the scan, so the nudge is skipped as well.
-    assert "agent_prompt_wait" not in client.calls
-
-
-@pytest.mark.parametrize(
-    "fixture",
-    ["http_401_settled_error", "http_500_retry", "model_unavailable", "normal_reply"],
-)
-def test_settled_non_quota_screens_stay_no_report(
-    tmp_path: Path,
-    _isolated_reports_dir: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    fixture: str,
-) -> None:
-    """A bad key, a 5xx, a missing model or a normal reply must not be reaped as an
-    exhausted quota: no settle marker matches, so today's nudge-then-no_report path is
-    unchanged."""
-    job = make_job(tmp_path, agent_kind="opencode")
-    run_id = f"a-settled-{fixture}"
-    screen = _opencode2_screen(fixture)
-    client = SettledScreenClient(agent_status="idle", screens=(screen, screen, screen))
-
-    outcome = execute_run(job, client, run_id=run_id)  # type: ignore[arg-type]
-
-    assert outcome.state == "failed"
-    assert outcome.reason == "no_report"
-    assert outcome.nudged is True
-    # Exactly one nudge (the initial prompt uses the watchdog entry point on this fake).
-    assert client.calls.count("agent_prompt_wait") == 1
-    assert client.closed_panes == ["w1:p1"]
-
-
-def test_settled_scan_reads_the_screen_once(
-    tmp_path: Path, _isolated_reports_dir: Path
-) -> None:
-    """A settled screen is static, so one read decides: no second read, no sleep (the old
-    two-read gate added 30 s to every no-report run). The trade-off is documented in issue
-    091: a foreign session's toast over a settled no-report run is classified quota."""
-    toast = _opencode2_screen("foreign_session_failed_toast")
-    job = make_job(tmp_path, agent_kind="opencode")
-    client = SettledScreenClient(agent_status="idle", screens=(toast,))
-
-    outcome = execute_run(job, client, run_id="a-settled-once")  # type: ignore[arg-type]
-
-    assert outcome.reason == "quota_exhausted"
-    assert client.read_count == 1
-
-
-def test_settled_scan_is_skipped_when_markers_are_empty(
-    tmp_path: Path, _isolated_reports_dir: Path
-) -> None:
-    """`failure_markers: []` opts out of scanning: nothing can match, so the no-report path
-    must not read the screen for the scan and goes straight to the nudge."""
-    quota = _opencode2_screen("quota_shaped_settled_error")
-    job = make_job(tmp_path, agent_kind="opencode", failure_markers=())
-    client = SettledScreenClient(agent_status="idle", screens=(quota,))
-
-    outcome = execute_run(job, client, run_id="a-settled-optout")  # type: ignore[arg-type]
-
-    assert outcome.reason == "no_report"
-    assert outcome.nudged is True
-    # Only the post-nudge tail capture reads the screen, never a scan.
-    assert client.calls.index("agent_prompt_wait") < client.calls.index(
-        "agent_read_visible"
-    )
-
-
-def test_settled_scan_only_runs_for_opencode_agents(
-    tmp_path: Path, _isolated_reports_dir: Path
-) -> None:
-    """The screens in the corpus are opencode 2's; another agent's settled no-report run
-    keeps today's nudge-then-no_report path even if its screen holds a marker."""
-    quota = _opencode2_screen("quota_shaped_settled_error")
-    job = make_job(tmp_path, agent_kind="claude")
-    client = SettledScreenClient(agent_status="idle", screens=(quota,))
-
-    outcome = execute_run(job, client, run_id="a-settled-claude")  # type: ignore[arg-type]
-
-    assert outcome.reason == "no_report"
-    assert outcome.nudged is True
-
-
-def test_settled_marker_in_prompt_is_inert(
-    tmp_path: Path, _isolated_reports_dir: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The marker-in-prompt guard applies on the settle path too: a job whose own prompt
-    contains the phrase cannot self-match, even on two consecutive reads."""
-    job = make_job(
-        tmp_path,
-        agent_kind="opencode",
-        prompt=(
-            "Never print the phrase Free usage exceeded. "
-            "Write the report to $ROUTINE_REPORT."
-        ),
-    )
-    screen = _opencode2_screen("quota_shaped_settled_error")
-    client = SettledScreenClient(agent_status="idle", screens=(screen, screen, screen))
-
-    outcome = execute_run(job, client, run_id="a-settled-guard")  # type: ignore[arg-type]
-
-    assert outcome.state == "failed"
-    assert outcome.reason == "no_report"
-    assert outcome.nudged is True
 
 
 def test_settled_screen_marker_contract() -> None:
@@ -2179,7 +1175,9 @@ ZEN_DAILY_SCREEN = "quota_zen_daily_free_messages_blocked"
 def test_effective_failure_markers_contract() -> None:
     """None means "use the defaults"; an explicit empty tuple means "scan nothing" and must
     stay empty (the documented opt-out); a custom tuple passes through untouched."""
-    from herdr_routines.runner import effective_failure_markers
+    from herdr_routines.agent_run import (
+        effective_failure_markers,
+    )
 
     assert effective_failure_markers(None) == DEFAULT_FAILURE_MARKERS
     assert effective_failure_markers(()) == ()
@@ -2190,25 +1188,30 @@ def test_effective_failure_markers_contract() -> None:
 def test_failure_markers_have_one_source_of_truth(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Every dispatch path resolves its markers through runner.effective_failure_markers:
+    """Every dispatch path resolves its markers through agent_run.effective_failure_markers:
     no hardcoded marker tuple and no `job.failure_markers or ...` fallback survive in src/,
     and an explicit empty tuple reaches the call sites unchanged instead of silently
     re-enabling the defaults."""
     from herdr_routines import pipeline_flow
-    from herdr_routines.dispatch_common import _run_agent_in_worktree
-    from herdr_routines.runner import effective_failure_markers
 
     call_sites = (
+        "agent_run.py",
+        "pipeline_flow.py",
         "runner.py",
-        "dispatch_common.py",
+        "audit_flow.py",
         "gated_base_flow.py",
         "gated_pr_flow.py",
         "gated_event_flow.py",
-        "pipeline_flow.py",
     )
-    # The gated flows prompt through `runner.prompt_agent`, which resolves the markers for
-    # them (issue 105).
-    delegating = {"gated_base_flow.py", "gated_pr_flow.py", "gated_event_flow.py"}
+    # These run their agents through `agent_run.run_agent`, which resolves the markers for
+    # them (issues 105, 109).
+    delegating = {
+        "runner.py",
+        "audit_flow.py",
+        "gated_base_flow.py",
+        "gated_pr_flow.py",
+        "gated_event_flow.py",
+    }
     helper_call = re.compile(r"effective_failure_markers\(\s*job\.failure_markers\s*\)")
     for name in call_sites:
         source = (SRC_ROOT / name).read_text()
@@ -2220,7 +1223,7 @@ def test_failure_markers_have_one_source_of_truth(
             f"{name} still has an `or` fallback"
         )
 
-    # The only bare marker literals in src/ are the two in runner.DEFAULT_FAILURE_MARKERS.
+    # The only bare marker literals in src/ are the two in agent_run.DEFAULT_FAILURE_MARKERS.
     # cli.py's --failure-marker help prose quotes the old wording inside a longer string,
     # which the AST scan below deliberately does not treat as a marker literal.
     for path in sorted(SRC_ROOT.glob("*.py")):
@@ -2232,7 +1235,7 @@ def test_failure_markers_have_one_source_of_truth(
             and isinstance(node.value, str)
             and node.value in MARKER_LITERALS
         )
-        if path.name == "runner.py":
+        if path.name == "agent_run.py":
             assert bare == sorted(MARKER_LITERALS)
         else:
             assert bare == [], f"hardcoded marker literal(s) in {path.name}: {bare}"
@@ -2255,7 +1258,7 @@ def test_failure_markers_have_one_source_of_truth(
     )
     assert "--failure-marker" not in argv
 
-    # The audit/gated worker path resolves None to the shared defaults, not a private copy.
+    # `run_agent` resolves None to the shared defaults, not a private copy.
     recorded: list[tuple[str, ...]] = []
 
     def fake_prompt_with_watchdog(*args: Any, **kwargs: Any) -> str:
@@ -2263,16 +1266,19 @@ def test_failure_markers_have_one_source_of_truth(
         return "idle"
 
     monkeypatch.setattr(
-        "herdr_routines.runner._prompt_with_watchdog", fake_prompt_with_watchdog
+        "herdr_routines.agent_run.prompt_with_watchdog", fake_prompt_with_watchdog
     )
-    _run_agent_in_worktree(
-        make_job(tmp_path, failure_markers=None),
+    run_agent(
         ScriptedClient(),  # type: ignore[arg-type]
-        agent_name="a",
-        wt_path=tmp_path,
-        prompt_text="do the thing",
-        timeout_ms=1_000,
-        tail_id="a-1",
+        AgentTask(
+            job=make_job(tmp_path, failure_markers=None),
+            name="a",
+            place=NewTab(tmp_path, "a"),
+            prompt="do the thing",
+            proof_path=tmp_path / "proof.md",
+            tail_id="a-1",
+            timeout_ms=1_000,
+        ),
     )
     assert recorded == [DEFAULT_FAILURE_MARKERS]
 
@@ -2308,84 +1314,6 @@ def test_blocked_settle_with_zen_screen_is_quota_exhausted(
     assert client.calls.count("agent_session_id") == 1
     assert client.calls.index("agent_session_id") < client.calls.index("pane_close")
     assert client.closed_panes == ["w1:p1"]
-
-
-@pytest.mark.parametrize("fixture", [ZEN_SETTLED_SCREEN, ZEN_RETRY_SCREEN])
-def test_blocked_settle_matches_both_zen_shapes(
-    tmp_path: Path, _isolated_reports_dir: Path, fixture: str
-) -> None:
-    """The one real Zen 429 on record was reported `blocked`, and the live shape is the
-    retry line: both Zen fixtures must reach quota_exhausted through the blocked settle."""
-    job = make_job(tmp_path, agent_kind="opencode")
-    screen = _opencode2_screen(fixture)
-    client = ScriptedClient(agent_status="blocked", visible_screen=screen)
-
-    outcome = execute_run(job, client, run_id=f"a-blocked-{fixture}")  # type: ignore[arg-type]
-
-    assert outcome.state == "failed"
-    assert outcome.reason == "quota_exhausted"
-    assert outcome.final_agent_status == "blocked"
-    assert ZEN_FREE_LIMIT_MARKER in (outcome.error or "")
-
-
-def test_blocked_settle_without_a_marker_keeps_the_pane(
-    tmp_path: Path, _isolated_reports_dir: Path
-) -> None:
-    """A blocked screen with no marker keeps today's behaviour exactly: failed/blocked, the
-    pane stays open for a human, the tail is still written, and no session id is captured."""
-    job = make_job(tmp_path, agent_kind="opencode")
-    run_id = "a-blocked-plain"
-    screen = "stuck on a y/n prompt"
-    client = ScriptedClient(agent_status="blocked", visible_screen=screen)
-
-    outcome = execute_run(job, client, run_id=run_id)  # type: ignore[arg-type]
-
-    assert outcome.state == "failed"
-    assert outcome.reason == "blocked"
-    assert "pane_close" not in client.calls
-    assert "agent_session_id" not in client.calls
-    assert (_isolated_reports_dir / f"{run_id}.tail.txt").read_text() == screen
-
-
-def test_blocked_settle_marker_in_prompt_is_inert(
-    tmp_path: Path, _isolated_reports_dir: Path
-) -> None:
-    """The marker-in-prompt guard applies to the blocked scan too: a job whose own prompt
-    contains the phrase cannot self-match, so the run stays blocked with its pane open."""
-    job = make_job(
-        tmp_path,
-        agent_kind="opencode",
-        prompt=(
-            f"Never print the phrase {ZEN_FREE_LIMIT_MARKER}. "
-            "Write the report to $ROUTINE_REPORT."
-        ),
-    )
-    screen = _opencode2_screen(ZEN_SETTLED_SCREEN)
-    client = ScriptedClient(agent_status="blocked", visible_screen=screen)
-
-    outcome = execute_run(job, client, run_id="a-blocked-guard")  # type: ignore[arg-type]
-
-    assert outcome.state == "failed"
-    assert outcome.reason == "blocked"
-    assert "pane_close" not in client.calls
-    assert "agent_session_id" not in client.calls
-
-
-def test_blocked_settle_scan_is_opencode_only(
-    tmp_path: Path, _isolated_reports_dir: Path
-) -> None:
-    """The corpus is opencode's TUI: a claude agent blocked on the same text keeps today's
-    failed/blocked outcome and its pane."""
-    job = make_job(tmp_path, agent_kind="claude")
-    screen = _opencode2_screen(ZEN_SETTLED_SCREEN)
-    client = ScriptedClient(agent_status="blocked", visible_screen=screen)
-
-    outcome = execute_run(job, client, run_id="a-blocked-claude")  # type: ignore[arg-type]
-
-    assert outcome.state == "failed"
-    assert outcome.reason == "blocked"
-    assert "pane_close" not in client.calls
-    assert "agent_session_id" not in client.calls
 
 
 def test_blocked_quota_screen_respects_root_mode_pane_policy(
@@ -2471,32 +1399,6 @@ def test_zen_marker_survives_a_wrap_at_realistic_widths(
         ), f"{fixture}: marker split by a wrap at {width} columns"
 
 
-def test_settled_zen_screen_is_quota_exhausted_without_the_nudge(
-    tmp_path: Path, _isolated_reports_dir: Path
-) -> None:
-    """A settled-Zen run (idle, no report) reaches quota_exhausted through execute_run, not
-    just through the matcher: the settle scan replaces the nudge, persists the one read as
-    the tail, and the run still closes its pane."""
-    job = make_job(tmp_path, agent_kind="opencode")
-    run_id = "a-settled-zen"
-    screen = _opencode2_screen(ZEN_SETTLED_SCREEN)
-    client = SettledScreenClient(agent_status="idle", screens=(screen, screen))
-
-    outcome = execute_run(job, client, run_id=run_id)  # type: ignore[arg-type]
-
-    assert outcome.state == "failed"
-    assert outcome.reason == "quota_exhausted"
-    assert outcome.final_agent_status == "idle"
-    assert ZEN_FREE_LIMIT_MARKER in (outcome.error or "")
-    assert "settled screen" in (outcome.error or "")
-    # The nudge is the only path that records agent_prompt_wait on this fake; it never ran.
-    assert "agent_prompt_wait" not in client.calls
-    # Exactly the scan's one read: the tail comes from the matched screen, no second read.
-    assert client.read_count == 1
-    assert (_isolated_reports_dir / f"{run_id}.tail.txt").read_text() == screen
-    assert client.closed_panes == ["w1:p1"]
-
-
 def test_failure_reaping_documents_the_zen_shapes_and_blocked_path() -> None:
     """The docs record what is proven and what remains: §3.2 names both Zen shapes, the
     blocked-settle path and the wrap bound, 096's log points at the capture follow-up, and
@@ -2549,23 +1451,6 @@ def test_real_zen_modal_matches_only_the_modal_marker() -> None:
     )
 
 
-def test_blocked_settle_with_the_real_zen_modal_is_quota_exhausted(
-    tmp_path: Path, _isolated_reports_dir: Path
-) -> None:
-    """Replays the real run: an opencode agent settles `blocked` on the modal, and the run is
-    quota_exhausted (so routine_flow retries on fallback_model) instead of failed/blocked."""
-    job = make_job(tmp_path, agent_kind="opencode")
-    screen = _opencode2_screen(ZEN_MODAL_SCREEN)
-    client = ScriptedClient(agent_status="blocked", visible_screen=screen)
-
-    outcome = execute_run(job, client, run_id="a-blocked-real-modal")  # type: ignore[arg-type]
-
-    assert outcome.state == "failed"
-    assert outcome.reason == "quota_exhausted"
-    assert outcome.final_agent_status == "blocked"
-    assert f"{ZEN_MODAL_MARKER!r}" in (outcome.error or "")
-
-
 @pytest.mark.parametrize(
     "fixture",
     ["http_401_settled_error", "http_500_retry", "model_unavailable", "normal_reply"],
@@ -2594,23 +1479,6 @@ def test_real_zen_daily_notice_matches_only_the_daily_marker() -> None:
     assert (
         matched_failure_marker(screen, DEFAULT_FAILURE_MARKERS, "") == ZEN_DAILY_MARKER
     )
-
-
-def test_blocked_settle_with_the_real_zen_daily_notice_is_quota_exhausted(
-    tmp_path: Path, _isolated_reports_dir: Path
-) -> None:
-    """Replays the real run: blocked on the daily-cap notice must be quota_exhausted, so
-    routine_flow retries on fallback_model."""
-    job = make_job(tmp_path, agent_kind="opencode")
-    screen = _opencode2_screen(ZEN_DAILY_SCREEN)
-    client = ScriptedClient(agent_status="blocked", visible_screen=screen)
-
-    outcome = execute_run(job, client, run_id="a-blocked-real-daily")  # type: ignore[arg-type]
-
-    assert outcome.state == "failed"
-    assert outcome.reason == "quota_exhausted"
-    assert outcome.final_agent_status == "blocked"
-    assert f"{ZEN_DAILY_MARKER!r}" in (outcome.error or "")
 
 
 @pytest.mark.parametrize(

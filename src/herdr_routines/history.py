@@ -111,8 +111,9 @@ class VerifyRecord(TypedDict):
 # write-side schema home for `extra` keys.
 #
 # Producers: the two mirrored worker functions (`_dispatch_event_worker` and
-# `_dispatch_fix_worker`) and the prompt step they share
-# (`dispatch_common._prompt_fix_worker`) are the only `_WorkerFailed` construction sites.
+# `_dispatch_fix_worker`), `dispatch_common._worker_result` (which names how their agent's
+# run ended) and `audit_flow._dispatch_audit_fix` (a worktree it cannot add) are the only
+# `_WorkerFailed` construction sites.
 # Consumers: the `worktree_reuse_not_clean` comparisons in the gated flows and
 # auto_fix._UNCOUNTED_FAILURE_REASONS, which decides whether a `failed` record consumes a
 # PR's retry budget. A new producer reason must widen this Literal deliberately; the

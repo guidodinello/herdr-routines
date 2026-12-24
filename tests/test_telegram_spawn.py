@@ -75,7 +75,7 @@ class FakeSpawnClient:
     root pane is ``pane_id``; ``tab_create`` returns ``pane_id`` too.
     ``fail_at`` raises on that method ("worktree_create_full" or "agent_start").
     ``collide_once`` fails the first ``agent_start`` with ``agent_name_taken``
-    (code + ``is already used`` message, matching runner._is_agent_name_taken).
+    (code + ``is already used`` message, matching agent_run._is_agent_name_taken).
     """
 
     def __init__(

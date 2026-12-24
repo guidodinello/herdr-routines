@@ -14,7 +14,8 @@ from typing import Any
 import pytest
 import yaml
 
-from herdr_routines import audit_flow, dispatch_common, tick
+from herdr_routines import audit_flow, tick
+from herdr_routines.agent_run import AgentEnd
 from herdr_routines.auto_fix import consecutive_base_gate_failures
 from herdr_routines.config import AuditSpec, Job
 from herdr_routines.config_file import (
@@ -33,7 +34,9 @@ from herdr_routines.findings import (
     save_ledger,
 )
 from herdr_routines.history import read_job
-from herdr_routines.runner import substitute_prompt
+from herdr_routines.runner import (
+    substitute_prompt,
+)
 from tests.dispatch_modules import patch_dispatch
 
 NOW = datetime(2026, 10, 10, 4, 0, 0, tzinfo=UTC)
@@ -163,7 +166,7 @@ class _FixRecorder:
 
     def __call__(self, job: Job, **kwargs: Any) -> Any:
         self.calls.append([f.id for f in kwargs["findings"]])
-        return dispatch_common._AgentRun(final_agent_status="idle")
+        return AgentEnd("settled", status="idle")
 
 
 def _last_record(history_path: Path, job_name: str) -> Any:
@@ -784,7 +787,7 @@ def test_ledger_is_on_disk_before_the_fix_worker_is_dispatched(
         captured["ledger"] = from_disk
         captured["finding_id"] = kwargs["findings"][0].id
         captured["run_id"] = kwargs["run_id"]
-        return dispatch_common._AgentRun(final_agent_status="idle")
+        return AgentEnd("settled", status="idle")
 
     monkeypatch.setenv("HERDR_PLUGIN_STATE_DIR", str(tmp_path / "state"))
     job = _audit_job(tmp_path, adopt_baseline=False)
@@ -910,7 +913,7 @@ def test_audit_state_gate_pairings_match_the_design_table(
         "dispatch_failed",
         findings=[_finding_payload(5)],
         adopt=False,
-        fix_run=dispatch_common._AgentRun(reason="agent_start_failed", error="boom"),
+        fix_run=AgentEnd("start_failed", reason="agent_start_failed", error="boom"),
     )
     assert rec.state == "failed" and _extra_of(rec)["gate"] == "fix_dispatched"
     pairings.add(("failed", "fix_dispatched"))
@@ -1041,9 +1044,7 @@ def test_audit_extra_key_sets_are_per_path(
             "dispatch_failed",
             findings=[_finding_payload(5)],
             adopt=False,
-            fix_run=dispatch_common._AgentRun(
-                reason="agent_start_failed", error="boom"
-            ),
+            fix_run=AgentEnd("start_failed", reason="agent_start_failed", error="boom"),
         )
     )
     _assert_extra_keys(
@@ -1227,8 +1228,8 @@ def test_audit_records_never_move_consecutive_base_gate_failures(
     patch_dispatch(
         monkeypatch,
         "_dispatch_audit_fix",
-        lambda job, **_kw: dispatch_common._AgentRun(
-            reason="agent_start_failed", error="boom"
+        lambda job, **_kw: AgentEnd(
+            "start_failed", reason="agent_start_failed", error="boom"
         ),
     )
     payload = _finding_payload(1)
