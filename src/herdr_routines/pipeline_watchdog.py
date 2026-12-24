@@ -61,7 +61,7 @@ from pathlib import Path
 from logger import get_logger
 
 from herdr_routines import pipeline_state
-from herdr_routines.herdr import HerdrClient, HerdrCliError
+from herdr_routines.herdr import LIVE_AGENT_STATUSES, HerdrClient, HerdrCliError
 from herdr_routines.history import (
     TERMINAL_STATES,
     HistoryExtra,
@@ -535,6 +535,21 @@ def _resume_argv(plan: _ResumePlan, run: PipelineRun) -> list[str]:
     return argv
 
 
+def _run_panes(
+    client: HerdrClient, run_id: str, *, host_rebooted: bool
+) -> dict[str, str]:
+    """Agent name to pane for the run's agents to act on: the live ones, or all of them
+    after a reboot, since herdr restores each as `blocked`."""
+    agents = client.agent_panes_by_status()
+    return {
+        name: pane_id
+        for name, (status, pane_id) in pipeline_state.agents_of_run(
+            agents, run_id
+        ).items()
+        if host_rebooted or status in LIVE_AGENT_STATUSES
+    }
+
+
 def _resume_run(
     client: HerdrClient,
     inflight: InflightRun,
@@ -554,11 +569,7 @@ def _resume_run(
     if plan is None:
         return None, reason
     try:
-        panes = (
-            client.pipeline_agent_panes(run.run_id)
-            if host_rebooted
-            else client.live_pipeline_agent_panes(run.run_id)
-        )
+        panes = _run_panes(client, run.run_id, host_rebooted=host_rebooted)
     except HerdrCliError as e:
         log.warning("%s: could not list agents, skipping this cycle: %s", run.run_id, e)
         return None, None
@@ -752,11 +763,7 @@ def _reap_stalled_run(
         # pane's agent at boot as `blocked`, so a dead run's pl- agents come back as
         # resurrected processes holding ~550 MB each (2026-10-01: four of them pinned
         # 2.2 GB of the Pi's 4 GB), and nobody is coming to inspect them.
-        panes = (
-            client.pipeline_agent_panes(run.run_id)
-            if host_rebooted
-            else client.live_pipeline_agent_panes(run.run_id)
-        )
+        panes = _run_panes(client, run.run_id, host_rebooted=host_rebooted)
     except HerdrCliError as e:
         log.warning("%s: could not list agents, skipping this cycle: %s", run.run_id, e)
         return None

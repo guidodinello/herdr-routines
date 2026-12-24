@@ -16,6 +16,7 @@ import pytest
 
 from herdr_routines.pipeline_state import (
     RunState,
+    agents_of_run,
     branch_in_flight,
     create_state,
     read_run,
@@ -443,3 +444,20 @@ def test_a_bogus_key_does_not_pad_a_missing_stage(tmp_path: Path) -> None:
 
 def test_a_missing_sessions_key_is_reported(tmp_path: Path) -> None:
     assert _sessions_issue(tmp_path, current_stage=3) is not None
+
+
+def test_agents_of_run_keeps_only_this_runs_stage_agents() -> None:
+    """The watchdog closes what this returns, so a routine job's `rt-` agent and another
+    run's `pl-` agent must not be in it. herdr lowercases agent names."""
+    run_id = "20261001T050000Z"
+    agents = {
+        "pl-1-20261001t050000z": "w6E:p1",
+        "pl-5-20261001t050000z": "w6E:p4",
+        "pl-1-20260930t050000z": "w5:p1",
+        "rt-babysit-prs-pr141-20261001t050000z": "w2G:pF",
+    }
+
+    assert agents_of_run(agents, run_id) == {
+        "pl-1-20261001t050000z": "w6E:p1",
+        "pl-5-20261001t050000z": "w6E:p4",
+    }

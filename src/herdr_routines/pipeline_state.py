@@ -122,6 +122,16 @@ def stage_from_agent_name(name: str, run_id: str) -> int | None:
     return int(middle) if middle.isdigit() else None
 
 
+def agents_of_run[Entry](agents: Mapping[str, Entry], run_id: str) -> dict[str, Entry]:
+    """The entries of `agents`, keyed by agent name, that are this run's stage agents. No
+    `rt-<job>` routine agent is one, so closing these never sweeps one up."""
+    return {
+        name: entry
+        for name, entry in agents.items()
+        if stage_from_agent_name(name, run_id) is not None
+    }
+
+
 # -- the keys ----------------------------------------------------------------------
 
 

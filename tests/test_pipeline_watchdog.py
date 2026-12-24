@@ -51,31 +51,32 @@ def unit_not_active(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @dataclass
 class FakeWatchdogClient:
-    """Fake HerdrClient surface run_watchdog actually uses: live_pipeline_agent_panes,
-    pipeline_agent_panes, pane_close, notification_show. `panes_by_run` are `working`
-    agents; `blocked_panes_by_run` are registered but not working (e.g. restored by herdr
-    at boot), so only `pipeline_agent_panes` returns them."""
+    """Fake HerdrClient surface run_watchdog actually uses: agent_panes_by_status,
+    pane_close, notification_show. `panes_by_run` are `working` agents;
+    `blocked_panes_by_run` are registered but not working (e.g. restored by herdr at boot).
+    The first `os_errors` listings raise OSError."""
 
     panes_by_run: dict[str, dict[str, str]] = field(default_factory=dict)
     blocked_panes_by_run: dict[str, dict[str, str]] = field(default_factory=dict)
     raise_on_list: bool = False
-    raise_os_error_for: set[str] = field(default_factory=set)
+    os_errors: int = 0
     closed_panes: list[str] = field(default_factory=list)
     notifications: list[tuple[str, str | None, str]] = field(default_factory=list)
 
-    def live_pipeline_agent_panes(self, run_id: str) -> dict[str, str]:
-        if run_id in self.raise_os_error_for:
+    def agent_panes_by_status(self) -> dict[str, tuple[str, str]]:
+        if self.os_errors:
+            self.os_errors -= 1
             raise OSError("herdr socket vanished")
         if self.raise_on_list:
             raise HerdrCliError("server unreachable", exit_code=1)
-        return self.panes_by_run.get(run_id, {})
-
-    def pipeline_agent_panes(self, run_id: str) -> dict[str, str]:
-        if self.raise_on_list:
-            raise HerdrCliError("server unreachable", exit_code=1)
         return {
-            **self.panes_by_run.get(run_id, {}),
-            **self.blocked_panes_by_run.get(run_id, {}),
+            name: (status, pane_id)
+            for status, panes_by_run in (
+                ("working", self.panes_by_run),
+                ("blocked", self.blocked_panes_by_run),
+            )
+            for panes in panes_by_run.values()
+            for name, pane_id in panes.items()
         }
 
     def pane_close(self, pane_id: str) -> None:
@@ -850,7 +851,7 @@ def test_run_watchdog_continues_after_one_run_raises(tmp_path: Path) -> None:
             text="stage 5 poll\n",
         )
     client = FakeWatchdogClient(
-        raise_os_error_for={bad_run},
+        os_errors=1,  # the first run in flight is bad_run
         panes_by_run={good_run: {f"pl-6-{good_run}".lower(): "w1:p1"}},
     )
 

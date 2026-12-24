@@ -2192,10 +2192,7 @@ _REAL_STAGE_SESSIONS = {
 class RebootPipelineClient(FakePipelineClient):
     """Adds the pane lookups the watchdog makes; no agent survived the reboot."""
 
-    def pipeline_agent_panes(self, run_id: str) -> dict[str, str]:
-        return {}
-
-    def live_pipeline_agent_panes(self, run_id: str) -> dict[str, str]:
+    def agent_panes_by_status(self) -> dict[str, tuple[str, str]]:
         return {}
 
 
