@@ -42,10 +42,12 @@ from herdr_routines import tick
 from herdr_routines.auto_fix import GithubEvent
 from herdr_routines.config import load_config
 from herdr_routines.gated_event_flow import _last_seen_event_ids
+from herdr_routines.github import AuthoredText, Issue, PullRequestDetail
 from herdr_routines.history import HistoryRecord, append, read_job
 from herdr_routines.runner import RunOutcome
 from herdr_routines.tick import run_tick
 from tests.dispatch_modules import patch_dispatch
+from tests.fake_github import FakeGitHub, check, issue, pr
 from tests.test_github_event import (
     EVENT_LABEL,
     READ_CALLS,
@@ -69,64 +71,30 @@ def _issue_event_id(number: int) -> str:
     return f"evt-issue-{number}"
 
 
-class GoldenGh(EventGhClient):
-    """EventGhClient whose `pr_list`/`pr_view` serve the scripted PRs in `prs` (the
-    dict maps the number to per-PR overrides, e.g. a head ref the poll must reject)
-    and whose `issues:opened` search serves `issues`; `fail` makes the next poll
-    raise, as an auth/rate-limit error would."""
+def GoldenGh() -> FakeGitHub:
+    """`EventGhClient` with no PR and no issue yet: a test sets `prs` (`_golden_prs`) and
+    `issues` to what the next poll finds, and `fail` to make it fail."""
+    gh = EventGhClient()
+    gh.prs, gh.issues = [], []
+    return gh
 
-    def __init__(self) -> None:
-        super().__init__(user="testuser", events=True)
-        self.prs: dict[int, dict[str, Any]] = {}
-        self.issues: list[int] = []
-        self.fail = False
 
-    def _maybe_fail(self, name: str) -> None:
-        if self.fail:
-            raise RuntimeError(f"gh api {name} failed: rate limit exceeded")
+def _golden_prs(*numbers: int, head_ref: str | None = None) -> list[PullRequestDetail]:
+    return [
+        pr(
+            n,
+            title=f"PR {n}",
+            head_ref=f"feature-{n}" if head_ref is None else head_ref,
+            url=f"https://github.com/o/r/pull/{n}",
+            labels=(EVENT_LABEL,),
+            checks=(check("ci", "SUCCESS"),),
+        )
+        for n in numbers
+    ]
 
-    def _pr_doc(self, number: int) -> dict[str, object]:
-        doc: dict[str, object] = {
-            "number": number,
-            "title": f"PR {number}",
-            "headRefName": f"feature-{number}",
-            "author": {"login": self.user},
-            "url": f"https://github.com/o/r/pull/{number}",
-            "labels": [{"name": EVENT_LABEL}],
-            "isCrossRepository": False,
-        }
-        doc.update(self.prs[number])
-        return doc
 
-    def pr_list(
-        self, *, owner: str, repo: str, state: str, limit: int
-    ) -> list[dict[str, object]]:
-        self.calls.append("pr_list")
-        self._maybe_fail("pr_list")
-        return [self._pr_doc(number) for number in sorted(self.prs)]
-
-    def pr_view(self, *, owner: str, repo: str, number: int) -> dict[str, object]:
-        self.calls.append(f"pr_view:{number}")
-        if number not in self.prs:
-            return {}
-        doc = self._pr_doc(number)
-        doc["statusCheckRollup"] = [{"name": "ci", "state": "SUCCESS"}]
-        return doc
-
-    def graphql(self, query: str, **variables: str) -> dict[str, object]:
-        self.calls.append("graphql")
-        self._maybe_fail("graphql")
-        nodes = [
-            {
-                "id": f"I_{n}",
-                "number": n,
-                "title": f"Issue {n}",
-                "author": {"login": self.user},
-                "labels": [],
-            }
-            for n in self.issues
-        ]
-        return {"data": {"search": {"nodes": nodes}}}
+def _golden_issues(*numbers: int) -> list[Issue]:
+    return [issue(n, title=f"Issue {n}") for n in numbers]
 
 
 def _gated_event_yaml(
@@ -275,7 +243,7 @@ def test_gated_event_check_behaviour_unchanged_after_migration(
     )
 
     # -- clean poll: read-only, no dispatch, 014-shaped gate records -----------------
-    gh.issues = [3, 4]
+    gh.issues = _golden_issues(3, 4)
     tick(1)
     tick(2)
     assert _dispatched_numbers(client) == [4], (
@@ -317,7 +285,7 @@ def test_gated_event_check_behaviour_unchanged_after_migration(
     ], "the baseline event stays seen alongside the one that fired"
 
     # -- poll → dedup against the watermark → dispatch -------------------------------
-    gh.prs = {7: {}}
+    gh.prs = _golden_prs(7)
     tick(3)
     assert _dispatched_numbers(client) == [4, 7]
     [rec7] = _dispatch_records(history_path, "gate-fix", _pr_event_id(7))
@@ -355,12 +323,12 @@ def test_gated_event_check_behaviour_unchanged_after_migration(
     assert _pr_event_id(7) in (_last_seen_event_ids(history_path, "gate-fix") or [])
 
     # -- the event clears and comes back: the watermark catches it again --------------
-    gh.prs = {}
+    gh.prs = []
     tick(6)
     assert _last_seen_event_ids(history_path, "gate-fix") == [], (
         "a cleared poll drops the event from the watermark"
     )
-    gh.prs = {7: {}}
+    gh.prs = _golden_prs(7)
     tick(7)
     assert _dispatched_numbers(client) == [4, 7, 7], (
         "an event that clears and comes back fires again"
@@ -368,7 +336,7 @@ def test_gated_event_check_behaviour_unchanged_after_migration(
     assert len(_dispatch_records(history_path, "gate-fix", _pr_event_id(7))) == 2
 
     # -- over-cap deferral: the second event waits a tick instead of dropping ----------
-    gh.prs = {8: {}, 9: {}}
+    gh.prs = _golden_prs(8, 9)
     tick(8)
     tick(9)
     numbers = _dispatched_numbers(client)
@@ -378,7 +346,7 @@ def test_gated_event_check_behaviour_unchanged_after_migration(
     assert _pr_event_id(9) in (_last_seen_event_ids(history_path, "gate-fix") or [])
 
     # -- per-event attempt budget: over-cap -> skipped + one notification ---------------
-    gh.prs = {10: {}}
+    gh.prs = _golden_prs(10)
     for i in range(3):
         append(
             history_path,
@@ -420,8 +388,8 @@ def test_gated_event_check_behaviour_unchanged_after_migration(
     assert _dispatched_numbers(client) == numbers
 
     # -- fail-closed poll errors --------------------------------------------------------
-    gh.prs = {14: {}}
-    gh.fail = True
+    gh.prs = _golden_prs(14)
+    gh.fail = {"open_prs", "open_issues"}
     watermark_before = _last_seen_event_ids(history_path, "gate-fix")
     assert watermark_before is not None
     tick(12)
@@ -441,7 +409,7 @@ def test_gated_event_check_behaviour_unchanged_after_migration(
     assert _last_seen_event_ids(history_path, "gate-fix") == watermark_before, (
         "a failed poll must carry no watermark"
     )
-    gh.fail = False
+    gh.fail = set()
     tick(13)
     assert _dispatched_numbers(client).count(14) == 1, (
         "the failed poll must never consume the event"
@@ -449,7 +417,7 @@ def test_gated_event_check_behaviour_unchanged_after_migration(
 
     # -- head-ref validation: skip (no worktree) vs a retried failure --------------------
     adds_before = len(git.worktree_adds())
-    gh.prs = {13: {"headRefName": "-b"}}
+    gh.prs = _golden_prs(13, head_ref="-b")
     tick(14)
     [rec13] = _records_with_reason(history_path, "gate-fix", "invalid_head_ref")
     rec13_extra = rec13.extra
@@ -473,7 +441,7 @@ def test_gated_event_check_behaviour_unchanged_after_migration(
             return super().run(argv, *args, **kwargs)
 
     patch_dispatch(monkeypatch, "subprocess", _BrokenCheckRef())
-    gh.prs = {15: {}}
+    gh.prs = _golden_prs(15)
     tick(16)
     tick(17)
     tick(18)
@@ -513,7 +481,10 @@ def test_single_event_watermark_per_job(
     repo = _init_repo(tmp_path)
     monkeypatch.setenv("HERDR_PLUGIN_STATE_DIR", str(tmp_path / "state"))
     history_path = tmp_path / "state" / "history.jsonl"
-    patch_dispatch(monkeypatch, "RealGhClient", lambda: EventGhClient(events=False))
+    # A dispatched event's PR is read for its details; these events have none to give.
+    gh = EventGhClient(events=False)
+    gh.on["pull_request"] = lambda *, number: pr(number, head_ref="", head_sha=None)
+    patch_dispatch(monkeypatch, "RealGhClient", lambda: gh)
     patch_dispatch(monkeypatch, "ensure_repo", lambda job: job.repo)
     patch_dispatch(monkeypatch, "subprocess", MockSubprocess())
     # Issue 078's settle gates need a real worktree; this watermark pin stubs git and
@@ -544,10 +515,9 @@ def test_single_event_watermark_per_job(
         return GithubEvent(
             event_id=event_id,
             number=number,
-            title=f"t {number}",
+            title=AuthoredText(None, f"t {number}"),
             head_ref=None,
             label="go",
-            payload={},
         )
 
     # -- vanilla form: the job declares trigger.event directly (075 semantics) --------

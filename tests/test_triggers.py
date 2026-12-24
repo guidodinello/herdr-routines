@@ -22,6 +22,7 @@ from herdr_routines.config import (
     TelegramSpawn,
     load_config,
 )
+from herdr_routines.github import AuthoredText
 from herdr_routines.herdr import HerdrCliError
 from herdr_routines.history import (
     HistoryRecord,
@@ -155,10 +156,9 @@ def _event(event_id: str, number: int = 1) -> GithubEvent:
     return GithubEvent(
         event_id=event_id,
         number=number,
-        title="t",
+        title=AuthoredText(None, "t"),
         head_ref=None,
         label="go",
-        payload={},
     )
 
 

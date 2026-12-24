@@ -22,6 +22,7 @@ from herdr_routines.config import (
     Job,
     RoutinesConfig,
 )
+from herdr_routines.github import GitHubError, PullRequestDetail
 from herdr_routines.herdr import HerdrCliError
 from herdr_routines.history import (
     HistoryRecord,
@@ -32,6 +33,7 @@ from herdr_routines.history import (
 from herdr_routines.runner import RunOutcome
 from herdr_routines.schedule import open_run
 from tests.dispatch_modules import patch_dispatch
+from tests.fake_github import FakeGitHub, check, pr
 from tests.test_github_event import (
     EVENT_LABEL,
     MockSubprocess,
@@ -328,11 +330,14 @@ def test_manual_run_dispatches_by_kind(
         assert terminal.extra["gate"] == "failed"
 
     # review: the multi-target routine runs (here its selector stops at gh auth).
-    class _NoAuthGh:
-        def api_user(self) -> str:
-            raise RuntimeError("gh auth missing")
+    def gh_auth_missing() -> str:
+        raise GitHubError("gh auth missing")
 
-    patch_dispatch(monkeypatch, "RealGhClient", _NoAuthGh)
+    patch_dispatch(
+        monkeypatch,
+        "RealGhClient",
+        lambda: FakeGitHub(on={"api_user": gh_auth_missing}),
+    )
     review = _job(
         tmp_path,
         name="r",
@@ -475,33 +480,27 @@ def test_request_pipeline_run_refused_while_open_notifies(
     assert [n[0] for n in client.notifications] == ["herdr-routines: a request refused"]
 
 
-class _LabelledAndUnhealthyGh(ScriptedEventGh):
+def _LabelledAndUnhealthyGh(numbers: list[int]) -> FakeGitHub:
     """PRs in `numbers` carry the label the job waits for. PR 8, on an `auto/` branch, does
     not, and its CI is red."""
 
-    def pr_list(
-        self, *, owner: str, repo: str, state: str, limit: int
-    ) -> list[dict[str, object]]:
-        labelled = super().pr_list(owner=owner, repo=repo, state=state, limit=limit)
-        unhealthy = {
-            "number": 8,
-            "headRefName": "auto/feature-8",
-            "headRefOid": "8" * 40,
-            "author": {"login": self.user},
-            "url": f"https://github.com/{owner}/{repo}/pull/8",
-            "labels": [],
-            "isCrossRepository": False,
-        }
-        return [*labelled, unhealthy]
+    def open_pr(
+        number: int, head_ref: str, outcome: str, *labels: str
+    ) -> PullRequestDetail:
+        return pr(
+            number,
+            head_ref=head_ref,
+            head_sha=f"{number}" * 40,
+            labels=labels,
+            checks=(check("ci", outcome),),
+        )
 
-    def pr_view(self, *, owner: str, repo: str, number: int) -> dict[str, object]:
-        return {
-            "headRefName": "auto/feature-8" if number == 8 else f"feature-{number}",
-            "headRefOid": f"{number}" * 40,
-            "statusCheckRollup": [
-                {"context": "ci", "state": "FAILURE" if number == 8 else "SUCCESS"}
-            ],
-        }
+    gh = ScriptedEventGh([])
+    gh.prs = [
+        *(open_pr(n, f"feature-{n}", "SUCCESS", EVENT_LABEL) for n in numbers),
+        open_pr(8, "auto/feature-8", "FAILURE"),
+    ]
+    return gh
 
 
 def _event_gated_run(
@@ -569,7 +568,7 @@ def test_asked_for_run_answers_during_an_outage_the_tick_already_reported(
 ) -> None:
     job, client = _event_gated_run(tmp_path, monkeypatch, labelled=[7])
     gh = _LabelledAndUnhealthyGh([7])
-    gh.raise_on = {"pr_list"}
+    gh.fail = {"open_prs"}
     patch_dispatch(monkeypatch, "RealGhClient", lambda: gh)
     append(
         history,

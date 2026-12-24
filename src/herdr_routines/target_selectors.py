@@ -16,7 +16,7 @@ timeout. The one non-gh call is the local `git remote get-url origin` lookup.
 """
 
 import logging
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -26,10 +26,11 @@ from herdr_routines import verify
 from herdr_routines.config import MULTI_TARGET_SELECTORS, Job, TargetSelector
 from herdr_routines.gates import remote_owner_and_repo
 from herdr_routines.github import (
+    OPEN_PRS_LIMIT,
     GhClient,
-    _author_login,
-    _label_names,
-    effective_trusted_authors,
+    GitHubError,
+    PullRequest,
+    TrustedAuthors,
     repo_owner_and_name,
 )
 from herdr_routines.repos import is_repo_less
@@ -40,15 +41,6 @@ log = logging.getLogger(__name__)
 
 # What code picks is exactly what `review_posted` later checks.
 SelectedTarget = VerifyTarget
-
-# One page of open PRs. A listing that fills it may have more behind it (newest first), so
-# the lowest unreviewed number could be missing: that is a failure, not a pick.
-PR_LIST_LIMIT = 100
-
-BOT_LOGIN_MARKERS = ("dependabot", "github-actions", "copilot")
-BOT_LOGIN_SUFFIX = "[bot]"
-# `gh` shows a GitHub App's login as `app/<name>` (e.g. `app/dependabot`).
-APP_LOGIN_PREFIX = "app/"
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,65 +92,32 @@ def job_own_repo(job: Job) -> str | None:
     return f"{owner}/{repo}"
 
 
-def _is_bot_author(pr: Mapping[str, object]) -> bool:
-    """A bot author by gh's own flag, by an `app/` login, or by name. A deleted ("ghost")
-    author has no login and is not a bot, so its PR is still a candidate."""
-    author = pr.get("author")
-    if isinstance(author, dict) and author.get("is_bot") is True:
-        return True
-    login = _author_login(pr)
-    if not isinstance(login, str):
-        return False
-    login = login.casefold()
-    return (
-        login.startswith(APP_LOGIN_PREFIX)
-        or login.endswith(BOT_LOGIN_SUFFIX)
-        or any(marker in login for marker in BOT_LOGIN_MARKERS)
-    )
-
-
-def _validated_label_names(pr: Mapping[str, object]) -> list[str]:
-    """A PR's label names, or `TypeError` when the payload cannot be interpreted.
-
-    `labels` is a list (of names or `{"name": ...}` mappings) or a mapping with that list
-    under `nodes`. Every entry must be readable: unlike `github._label_names`, which
-    silently returns `[]` for garbage, a skip-label check must not read "cannot tell" as
-    "not labeled" (issue 101)."""
-    labels = pr.get("labels")
-    if isinstance(labels, Mapping):
-        labels = labels.get("nodes")
-    if not isinstance(labels, list):
-        raise TypeError(f"unreadable labels payload: {labels!r}")
-    for entry in labels:
-        if isinstance(entry, str):
-            continue
-        if isinstance(entry, Mapping) and isinstance(entry.get("name"), str):
-            continue
-        raise TypeError(f"unreadable label entry: {entry!r}")
-    return _label_names(labels)
-
-
-def _skip_label(pr: Mapping[str, object], skip: frozenset[str]) -> str | None:
+def _skip_label(pr: PullRequest, skip: frozenset[str]) -> str | None:
     """The first label on `pr` that is in `skip`, spelled as the PR spells it, if any.
 
     GitHub label identity is case-insensitive, so both sides are casefolded; matching is
     by whole name, so `release` never skips `pre-release`. Raises `TypeError` when the
-    payload cannot be read."""
-    for name in _validated_label_names(pr):
+    labels could not be read: that must not read as "not labeled" (issue 101)."""
+    if pr.labels is None:
+        raise TypeError(f"unreadable labels on #{pr.number}")
+    for name in pr.labels:
         if name.casefold() in skip:
             return name
     return None
 
 
 def oldest_unreviewed_pr(ctx: SelectorContext) -> SelectedTarget | None:
-    """The lowest-numbered open, non-draft, non-bot PR with no trusted code review on it,
-    in the job's own repo. Raises when any probe cannot answer."""
+    """The lowest-numbered open, non-draft, non-bot PR from a branch of the job's own repo
+    (never a fork's) with no trusted code review on it. Raises when any probe cannot
+    answer."""
     owner, repo = _job_owner_and_repo(ctx.job)
-    trusted = effective_trusted_authors(
+    trusted = TrustedAuthors.of(
         ctx.trusted_review_authors, viewer_login=ctx.gh.api_user()
     )
-    prs = ctx.gh.pr_list(owner=owner, repo=repo, state="open", limit=PR_LIST_LIMIT)
-    if len(prs) >= PR_LIST_LIMIT:
+    prs = ctx.gh.open_prs(owner=owner, repo=repo)
+    # A listing that fills its page may have more behind it (newest first), so the lowest
+    # unreviewed number could be missing: that is a failure, not a pick.
+    if len(prs) >= OPEN_PRS_LIMIT:
         raise RuntimeError(
             f"{owner}/{repo} has {len(prs)} open PRs, the listing limit: "
             "the oldest unreviewed one may be missing"
@@ -167,13 +126,10 @@ def oldest_unreviewed_pr(ctx: SelectorContext) -> SelectedTarget | None:
     skip = frozenset(name.casefold() for name in ctx.job.pick_skip_labels)
     candidates: list[int] = []
     for pr in prs:
-        number = pr.get("number")
-        if (
-            not isinstance(number, int)
-            or isinstance(number, bool)
-            or pr.get("isDraft") is True
-            or _is_bot_author(pr)
-        ):
+        if pr.is_draft or pr.author_is_bot:
+            continue
+        if not pr.in_this_repo:
+            log.info("%s: skipping #%d (from a fork)", ctx.job.name, pr.number)
             continue
         if skip:
             try:
@@ -182,25 +138,28 @@ def oldest_unreviewed_pr(ctx: SelectorContext) -> SelectedTarget | None:
                 # Fail closed: an unknown answer must not read as "not skipped" and spend
                 # the review the option exists to avoid (issue 101).
                 raise RuntimeError(
-                    f"could not read the labels of {owner}/{repo}#{number}"
+                    f"could not read the labels of {owner}/{repo}#{pr.number}"
                 ) from e
             if matched is not None:
-                log.info("%s: skipping #%d (label %s)", ctx.job.name, number, matched)
+                log.info(
+                    "%s: skipping #%d (label %s)", ctx.job.name, pr.number, matched
+                )
                 continue
-        candidates.append(number)
+        candidates.append(pr.number)
     for number in sorted(candidates):
-        bodies = ctx.gh.pr_review_bodies(owner=owner, repo=repo, number=number)
-        if bodies is None:
+        try:
+            comments = ctx.gh.comments(owner=owner, repo=repo, number=number)
+        except GitHubError as e:
             # Unverifiable: guessing "unreviewed" risks a double review, guessing
             # "reviewed" silently skips the PR.
             raise RuntimeError(
-                f"could not read the review thread of {owner}/{repo}#{number}"
-            )
+                f"could not read the review thread of {owner}/{repo}#{number}: {e}"
+            ) from e
         if not any(
             verify.is_trusted_review(
-                b, marker=verify.CODE_REVIEW_HEADER, trusted=trusted
+                c, marker=verify.CODE_REVIEW_HEADER, trusted=trusted
             )
-            for b in bodies
+            for c in comments
         ):
             return SelectedTarget(owner, repo, number)
     return None
@@ -228,7 +187,7 @@ def my_open_prs(ctx: SelectorContext) -> Classification:
         job,
         login=login,
         history_path=ctx.history_path,
-        trusted_authors=effective_trusted_authors(
+        trusted_authors=TrustedAuthors.of(
             ctx.trusted_review_authors, viewer_login=login
         ),
         now=ctx.now,

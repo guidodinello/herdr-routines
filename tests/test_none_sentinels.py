@@ -9,10 +9,16 @@ from typing import Any
 import pytest
 import yaml
 
-from herdr_routines.auto_fix import PRInfo, build_audit_prompt, list_open_prs
+from herdr_routines.auto_fix import build_audit_prompt, list_open_prs
 from herdr_routines.config import ConfigError, load_config
-from herdr_routines.github import ReviewPR, _parse_review_node
+from herdr_routines.github import (
+    PullRequest,
+    ReviewPR,
+    ReviewSelectMode,
+    TrustedAuthors,
+)
 from herdr_routines.review_scan import _skip_reason
+from tests.gh_wire import GhWire, read_wire
 
 
 def _node(**over: object) -> dict[str, object]:
@@ -25,29 +31,34 @@ def _node(**over: object) -> dict[str, object]:
         "headRefName": "feature-x",
         "author": {"login": "me"},
         "repository": {"nameWithOwner": "acme/widgets"},
-        "headRepository": {"nameWithOwner": "acme/widgets"},
+        "isCrossRepository": False,
     }
     node.update(over)
     return node
 
 
+def _found(
+    over: dict[str, object], mode: ReviewSelectMode = "author"
+) -> tuple[ReviewPR, ...]:
+    """What the review search makes of one node."""
+    reply: dict[str, object] = {"data": {mode: {"nodes": [_node(**over)]}}}
+    return read_wire(GhWire(graphql_reply=reply), lambda gh: gh.search_prs([mode]).prs)
+
+
 def _parsed(**over: object) -> ReviewPR:
-    pr = _parse_review_node(_node(**over), "author")
-    assert pr is not None
+    [pr] = _found(over)
     return pr
 
 
 def test_parse_review_node_present_values_are_unchanged() -> None:
     pr = _parsed()
-    assert (pr.author, pr.repo, pr.head_repo) == ("me", "acme/widgets", "acme/widgets")
+    assert (pr.author, pr.repo, pr.in_this_repo) == ("me", "acme/widgets", True)
 
 
-@pytest.mark.parametrize("head_repository", [None, {}, {"nameWithOwner": None}])
-def test_null_head_repository_reads_as_unknown_and_is_a_fork(
-    head_repository: object,
-) -> None:
-    pr = _parsed(headRepository=head_repository)
-    assert pr.head_repo is None
+@pytest.mark.parametrize("answer", [None, "false", True])
+def test_an_unknown_same_repo_answer_reads_as_a_fork(answer: object) -> None:
+    pr = _parsed(isCrossRepository=answer)
+    assert pr.in_this_repo is False
     assert _skip_reason(pr, login="me", include_auto_branches=False) == "fork_pr"
 
 
@@ -62,8 +73,7 @@ def test_null_author_reads_as_unknown(author: object) -> None:
 
 
 def test_null_author_is_kept_in_review_requested_mode() -> None:
-    pr = _parse_review_node(_node(author=None), "review_requested")
-    assert pr is not None
+    [pr] = _found({"author": None}, "review_requested")
     assert pr.author is None
     assert _skip_reason(pr, login="me", include_auto_branches=False) is None
 
@@ -77,31 +87,26 @@ def test_null_author_is_kept_in_review_requested_mode() -> None:
     ],
 )
 def test_node_without_repo_or_head_ref_is_dropped(over: dict[str, object]) -> None:
-    assert _parse_review_node(_node(**over), "author") is None
+    assert _found(over) == ()
 
 
-class _ListGh:
-    def __init__(self, prs: list[dict[str, object]]) -> None:
-        self._prs = prs
-
-    def pr_list(self, **_: Any) -> list[dict[str, object]]:
-        return self._prs
-
-
-def _listed(pr: dict[str, object]) -> list[PRInfo]:
-    return list_open_prs(
-        _ListGh([pr]),  # type: ignore[arg-type]
-        owner="o",
-        repo="r",
-        branch_prefix="auto/",
-        author="testuser",
-        trusted_authors=frozenset(),
+def _listed(pr: dict[str, object]) -> list[PullRequest]:
+    """What `list_open_prs` makes of one `gh pr list` entry."""
+    return read_wire(
+        GhWire(prs=[pr]),
+        lambda gh: list_open_prs(
+            gh,
+            owner="o",
+            repo="r",
+            branch_prefix="auto/",
+            trusted_authors=TrustedAuthors.of((), viewer_login="testuser"),
+        ),
     )
 
 
 def test_bot_pr_without_login_is_rejected() -> None:
     # Since #190 a PR is only accepted for a string login (operator or trusted author);
-    # a bot flag alone no longer qualifies, so PRInfo.author is never absent.
+    # a bot flag alone no longer qualifies, so a listed PR's author is never absent.
     assert (
         _listed(
             {

@@ -400,7 +400,7 @@ TINY_HISTORY_MAX_BYTES = 1_048_576  # 1 MiB
 # `trusted_review_authors:` is absent. Copilot's PR reviewer posts as this login (a `Bot`
 # whose `authorAssociation` is `NONE`, so the login is the only usable signal). The
 # authenticated `gh` user is always added on top at runtime
-# (`github.effective_trusted_authors`), so it is never listed here.
+# (`github.TrustedAuthors.of`), so it is never listed here.
 DEFAULT_TRUSTED_REVIEW_AUTHORS: tuple[str, ...] = ("copilot-pull-request-reviewer",)
 
 

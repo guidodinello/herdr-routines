@@ -40,3 +40,11 @@ behind the seam, with a fake for tests. The rule for which authors are trusted l
   review prompt to the leaf `review_prompt.py`. The import cycle is gone: `config` imports
   neither `auto_fix` nor `repos`, and `tests/test_import_graph.py` keeps it that way. The
   readers still return raw JSON.
+- **2026-12-24**: second of three PRs. `GhClient` returns typed facts, and no caller of it
+  reads a raw payload. Text written on GitHub is read by naming who is trusted, a failed check,
+  a reply and "belongs to this repository" each have one definition, and the tests share one
+  fake, `tests/fake_github.py`. Fixed on the way, each with a test in
+  `tests/test_github_regressions.py`: an event prompt carries the title of a trusted author, a
+  cancelled check is not a failed-CI event, `oldest_unreviewed_pr` skips forks, and a reply
+  GitHub cut short or left incomplete is a failed read, not an empty one. The `gh` reads that
+  run inside a checkout (`gc`, `pick_feature`, `issue_refinement`) are the third PR.

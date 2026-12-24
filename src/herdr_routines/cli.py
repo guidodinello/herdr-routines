@@ -44,7 +44,7 @@ from herdr_routines.gc import run_gc, run_gc_delete
 from herdr_routines.github import (
     REVIEW_SEARCH_MAX_RESULTS,
     RealGhClient,
-    effective_trusted_authors,
+    TrustedAuthors,
 )
 from herdr_routines.herdr import HerdrClient, HerdrCliError
 from herdr_routines.history import (
@@ -1720,7 +1720,7 @@ def _cmd_review_scan(args: argparse.Namespace) -> int:
         job,
         login=login,
         history_path=default_history_path(),
-        trusted_authors=effective_trusted_authors(
+        trusted_authors=TrustedAuthors.of(
             _configured_trusted_review_authors(args), viewer_login=login
         ),
         limit=args.limit,
@@ -1782,7 +1782,8 @@ def _review_scan_json_rows(classification: Classification) -> list[dict[str, obj
             "target_key": cand.target_key,
             "repo": cand.repo,
             "number": cand.number,
-            "title": cand.title,
+            # Printed for a person, so the author does not matter.
+            "title": cand.title.text_from_anyone(),
             "url": cand.url,
             "select_mode": cand.select_mode,
             "disposition": disposition,

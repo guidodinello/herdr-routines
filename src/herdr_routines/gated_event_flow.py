@@ -18,6 +18,7 @@ from herdr_routines.auto_fix import (
     build_event_fix_prompt,
     build_worker_agent_name,
     enrich_event_detail,
+    event_title,
     event_worktree_slug,
     last_quota_walls,
     poll_github_event,
@@ -222,7 +223,7 @@ def _process_event_target(
         return f"{job.name}: failed (repo_detection_failed)", True
 
     # Fail closed: an auth/rate-limit/transient `gh` failure is a gate ERROR, never
-    # "no events" — the same rule commit_check_runs follows (unverifiable != green).
+    # "no events" — the same rule every GitHub read follows (unverifiable != green).
     try:
         events = poll_github_event(
             gh,
@@ -502,6 +503,9 @@ def _process_event_target(
             owner=owner,
             repo=repo_name,
             client=client,
+            gh=gh,
+            match_author=(check.match or {}).get("author"),
+            trusted_review_authors=trusted_review_authors,
         )
 
         # Same refusal rule as the pr path (issue 070): no agent ran, so it is a `skipped`
@@ -706,6 +710,9 @@ def _dispatch_event_worker(
     owner: str,
     repo: str,
     client: HerdrClient,
+    gh: GhClient,
+    match_author: str | None,
+    trusted_review_authors: tuple[str, ...],
 ) -> _WorkerResult:
     """Dispatch one fix worker for a new GitHub event. Mirrors `_dispatch_fix_worker`
     but seeds `build_event_fix_prompt` from the event payload instead of PR CI/threads.
@@ -750,6 +757,12 @@ def _dispatch_event_worker(
         owner_repo=f"{owner}/{repo}",
         report_path=str(report_path),
         base=job.base,
+        title=event_title(
+            gh,
+            event,
+            match_author=match_author,
+            trusted_review_authors=trusted_review_authors,
+        ),
     )
     prompt_text = substitute_prompt(
         prompt_text, report_path=report_path, job_name=job.name, run_id=event_run_id

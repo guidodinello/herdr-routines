@@ -6,7 +6,6 @@ import argparse
 import json
 import logging
 import subprocess
-from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -25,7 +24,7 @@ from herdr_routines.config import (
     load_config,
     load_config_dir,
 )
-from herdr_routines.github import PostedBody, RealGhClient
+from herdr_routines.github import Comment, GitHubError, PullRequestDetail, RealGhClient
 from herdr_routines.history import read_job
 from herdr_routines.target_selectors import (
     MULTI_TARGET_REGISTRY,
@@ -37,6 +36,7 @@ from herdr_routines.target_selectors import (
 from herdr_routines.tick import run_tick
 from herdr_routines.verify import VerifyContext
 from tests.dispatch_modules import patch_dispatch
+from tests.fake_github import FakeGitHub, comment, pr
 from tests.test_runner import ScriptedClient
 from tests.test_tick import FakeFullClient
 from tests.test_tick import make_job as make_tick_job
@@ -63,6 +63,16 @@ def _pr(
     number: int,
     *,
     login: str = "alice",
+    draft: bool = False,
+    labels: tuple[str, ...] | None = (),
+) -> PullRequestDetail:
+    return pr(number, author=login, draft=draft, labels=labels)
+
+
+def _raw_pr(
+    number: int,
+    *,
+    login: str = "alice",
     is_bot: bool = False,
     draft: bool = False,
     labels: object = None,
@@ -70,15 +80,14 @@ def _pr(
     return {
         "number": number,
         "isDraft": draft,
+        "isCrossRepository": False,
         "author": {"login": login, "is_bot": is_bot},
         "labels": [] if labels is None else labels,
     }
 
 
-def _fresh(author: str = "me", body: str = REVIEW_BODY) -> PostedBody:
-    return PostedBody(
-        author=author, body=body, created_at=datetime.now(UTC) + timedelta(minutes=1)
-    )
+def _fresh(author: str = "me", body: str = REVIEW_BODY) -> Comment:
+    return comment(author, body, at=datetime.now(UTC) + timedelta(minutes=1))
 
 
 def _write_review_file(report_path: Path) -> None:
@@ -95,73 +104,51 @@ def _write_review_file(report_path: Path) -> None:
     )
 
 
-class FakeSelectorGh:
-    """The slice of GhClient the selector and the review_posted gate touch. A PR's first
-    `pr_review_bodies` call (the selector's) returns `before`, later ones (the gate's)
-    return `after`, so a test can model "unreviewed, then the agent posted a review"."""
+def FakeSelectorGh(
+    prs: list[PullRequestDetail],
+    *,
+    before: dict[int, list[Comment] | None] | None = None,
+    after: dict[int, list[Comment]] | None = None,
+    fail: str | None = None,
+) -> FakeGitHub:
+    """GitHub as the selector and the review_posted gate see it. The first read of a PR's
+    reviews (the selector's) returns `before`, later ones (the gate's) return `after`, so
+    a test can model "unreviewed, then the agent posted a review". A None in `before`
+    is a read that fails."""
+    first_reads, later_reads = before or {}, dict(after or {})
+    gh = FakeGitHub(login="me", prs=prs, fail={fail} if fail else set())
 
-    def __init__(
-        self,
-        prs: list[dict[str, object]],
-        *,
-        before: dict[int, list[PostedBody] | None] | None = None,
-        after: dict[int, list[PostedBody]] | None = None,
-        raise_on: str | None = None,
-    ) -> None:
-        self.prs = prs
-        self.before = before or {}
-        self.after = after or {}
-        self.raise_on = raise_on
-        self.probed: list[tuple[str, str, int]] = []
-        self.list_calls: list[tuple[str, str]] = []
-        self.labels_added: list[tuple[int, str]] = []
+    def comments(*, owner: str, repo: str, number: int) -> tuple[Comment, ...]:
+        first = not any(call[2] == number for call in gh.comment_calls[:-1])
+        said = (first_reads if first else later_reads).get(number, [])
+        if said is None:
+            raise GitHubError(f"could not read the reviews of #{number}")
+        return tuple(said)
 
-    def api_user(self) -> str:
-        if self.raise_on == "api_user":
-            raise RuntimeError("gh auth failed")
-        return "me"
+    def head(*, number: int) -> PullRequestDetail:
+        return pr(number, head_sha=REVIEW_HEAD_SHA)
 
-    def pr_list(
-        self, *, owner: str, repo: str, state: str, limit: int
-    ) -> list[dict[str, object]]:
-        self.list_calls.append((owner, repo))
-        if self.raise_on == "pr_list":
-            raise RuntimeError("gh pr list failed")
-        return list(self.prs)
+    def post(**review: Any) -> None:
+        posted = comment("me", review["body"], at=datetime.now(UTC))
+        later_reads.setdefault(review["number"], []).append(posted)
 
-    def pr_review_bodies(
-        self, *, owner: str, repo: str, number: int
-    ) -> list[PostedBody] | None:
-        first = not any(p[2] == number for p in self.probed)
-        self.probed.append((owner, repo, number))
-        if first:
-            return self.before.get(number, [])
-        return self.after.get(number, [])
+    gh.on |= {"comments": comments, "pull_request": head, "pr_review_create": post}
+    return gh
 
-    def pr_view(self, *, owner: str, repo: str, number: int) -> dict[str, object]:
-        return {"headRefOid": REVIEW_HEAD_SHA}
 
-    def pr_review_create(
-        self,
-        *,
-        owner: str,
-        repo: str,
-        number: int,
-        commit_id: str,
-        body: str,
-        comments: Sequence[Mapping[str, object]],
-    ) -> None:
-        self.after.setdefault(number, []).append(
-            PostedBody(author="me", body=body, created_at=datetime.now(UTC))
-        )
+def _list_as_gh_does(
+    monkeypatch: pytest.MonkeyPatch, gh: FakeGitHub, payload: list[dict[str, object]]
+) -> None:
+    """Make `gh`'s listing what the real adapter reads from `payload`, the JSON of a
+    `gh pr list`. Changing `payload` changes the next listing."""
 
-    def pr_remove_label(
-        self, *, owner: str, repo: str, number: int, label: str
-    ) -> None:
-        raise NotImplementedError
+    def fake_run(
+        self: RealGhClient, argv: list[str], *, stdin: str | None = None
+    ) -> tuple[int, str, str]:
+        return 0, json.dumps(payload), ""
 
-    def pr_add_label(self, *, owner: str, repo: str, number: int, label: str) -> None:
-        self.labels_added.append((number, label))
+    monkeypatch.setattr(RealGhClient, "_run", fake_run)
+    gh.on["open_prs"] = lambda: RealGhClient().open_prs(owner="acme", repo="widgets")
 
 
 class RecordingClient(FakeFullClient):
@@ -229,10 +216,8 @@ def _pick_job(tmp_path: Path, **overrides: Any) -> Job:
     )
 
 
-def _select(job: Job, gh: FakeSelectorGh):
-    return select_target(
-        SelectorContext(job=job, gh=gh, trusted_review_authors=())  # type: ignore[arg-type]
-    )
+def _select(job: Job, gh: FakeGitHub):
+    return select_target(SelectorContext(job=job, gh=gh, trusted_review_authors=()))
 
 
 def _tick_twice(job: Job, client: RecordingClient, history: Path):
@@ -317,25 +302,28 @@ def test_selector_target_reaches_prompt_history_and_gate(
     assert terminal.state == "done"
     assert terminal.extra is not None
     assert terminal.extra["target"] == "acme/widgets#7"
-    assert {p[2] for p in gh.probed} == {7}
+    assert {call[2] for call in gh.comment_calls} == {7}
     assert gh.list_calls == [("acme", "widgets")]
 
 
-def test_oldest_unreviewed_pr_selection_rules(tmp_path: Path) -> None:
+def test_oldest_unreviewed_pr_selection_rules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     prs = [
-        _pr(12),  # unsorted on purpose: the lowest remaining number wins
-        _pr(11, draft=True),
-        _pr(10, login="dependabot[bot]", is_bot=True),
-        _pr(9, login="app/dependabot", is_bot=True),
-        _pr(8, login="app/renovate"),  # a GitHub App by its login alone
-        _pr(7, login="deploy-helper", is_bot=True),  # a bot by gh's flag alone
-        _pr(6, login="github-actions"),
-        _pr(5, login="copilot-swe-agent"),
-        _pr(4),  # already carries a trusted code review
-        _pr(3),  # an untrusted marker and Copilot's quota notice: not a review
+        _raw_pr(12),  # unsorted on purpose: the lowest remaining number wins
+        _raw_pr(11, draft=True),
+        _raw_pr(10, login="dependabot[bot]", is_bot=True),
+        _raw_pr(9, login="app/dependabot", is_bot=True),
+        _raw_pr(8, login="app/renovate"),  # a GitHub App by its login alone
+        _raw_pr(7, login="deploy-helper", is_bot=True),  # a bot by gh's flag alone
+        _raw_pr(6, login="github-actions"),
+        _raw_pr(5, login="copilot-swe-agent"),
+        _raw_pr(4),  # already carries a trusted code review
+        _raw_pr(3),  # an untrusted marker and Copilot's quota notice: not a review
     ]
+    listed = list(prs)
     gh = FakeSelectorGh(
-        prs,
+        [],
         before={
             4: [_fresh("me")],
             3: [
@@ -344,26 +332,27 @@ def test_oldest_unreviewed_pr_selection_rules(tmp_path: Path) -> None:
             ],
         },
     )
+    _list_as_gh_does(monkeypatch, gh, listed)
     job = replace(
         make_tick_job(tmp_path),
         repository=REPO_URL,
         pick="oldest_unreviewed_pr",
         pick_skip_labels=("release",),
     )
-    ctx = SelectorContext(job=job, gh=gh, trusted_review_authors=())  # type: ignore[arg-type]
+    ctx = SelectorContext(job=job, gh=gh, trusted_review_authors=())
 
     picked = select_target(ctx)
     assert picked is not None
     assert not isinstance(picked, SelectorFailed)
     assert picked.ref == "acme/widgets#3"
 
-    gh.prs = [p for p in prs if p["number"] != 3]
+    listed[:] = [p for p in prs if p["number"] != 3]
     again = select_target(ctx)
     assert again is not None
     assert not isinstance(again, SelectorFailed)
     assert again.ref == "acme/widgets#12"
 
-    gh.prs = []
+    listed.clear()
     assert select_target(ctx) is None
 
 
@@ -374,7 +363,7 @@ def test_selector_and_gate_share_reviewed_predicate(
     job = replace(
         make_tick_job(tmp_path), repository=REPO_URL, pick="oldest_unreviewed_pr"
     )
-    selector_ctx = SelectorContext(job=job, gh=gh, trusted_review_authors=())  # type: ignore[arg-type]
+    selector_ctx = SelectorContext(job=job, gh=gh, trusted_review_authors=())
     report = tmp_path / "report.md"
     report.write_text("# ok\n")
     target = verify.VerifyTarget("acme", "widgets", 5)
@@ -386,7 +375,7 @@ def test_selector_and_gate_share_reviewed_predicate(
                 run_id="a-1",
                 started_at=datetime.now(UTC),
                 report_path=report,
-                gh=gh,  # type: ignore[arg-type]
+                gh=gh,
                 trusted_review_authors=(),
                 target=target,
             )
@@ -434,7 +423,8 @@ def test_selector_error_fails_run_before_dispatch(
     elif failure == "undecodable_json":
         gh = _json_garbage_gh(monkeypatch)
     else:
-        gh = FakeSelectorGh([_pr(5)], raise_on=failure)
+        method = {"pr_list": "open_prs"}.get(failure, failure)
+        gh = FakeSelectorGh([_pr(5)], fail=method)
     patch_dispatch(monkeypatch, "RealGhClient", lambda: gh)
     history = tmp_path / "state" / "history.jsonl"
     client = RecordingClient()
@@ -500,7 +490,7 @@ def test_manual_run_uses_selector(
     patch_dispatch(
         monkeypatch,
         "RealGhClient",
-        lambda: FakeSelectorGh([_pr(5)], raise_on="pr_list"),
+        lambda: FakeSelectorGh([_pr(5)], fail="open_prs"),
     )
     assert cli.main(argv) == 1
     assert scripted.calls == []
@@ -510,7 +500,7 @@ def test_manual_run_uses_selector(
     patch_dispatch(monkeypatch, "RealGhClient", lambda: gh)
     assert cli.main(argv) == 0
     assert "acme/widgets#5" in scripted.prompts[0]
-    assert {p[2] for p in gh.probed} == {5}
+    assert {call[2] for call in gh.comment_calls} == {5}
 
 
 def _write_jobs_d(tmp_path: Path, files: dict[str, str]) -> Path:
@@ -610,16 +600,19 @@ def test_selector_registry_matches_the_config_names() -> None:
 
 
 def test_oldest_unreviewed_pr_skips_labeled_prs_and_picks_the_next(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Two configured labels, and the two oldest PRs carry one each (in both payload
     shapes): any configured label drops a PR, and the next eligible one is returned."""
-    gh = FakeSelectorGh(
+    gh = FakeSelectorGh([])
+    _list_as_gh_does(
+        monkeypatch,
+        gh,
         [
-            _pr(1, labels=["release"]),
-            _pr(2, labels={"nodes": [{"name": "needs-review"}]}),
-            _pr(3),
-        ]
+            _raw_pr(1, labels=[{"name": "release"}]),
+            _raw_pr(2, labels={"nodes": [{"name": "needs-review"}]}),
+            _raw_pr(3),
+        ],
     )
     job = _pick_job(tmp_path, pick_skip_labels=("release", "needs-review"))
 
@@ -633,7 +626,7 @@ def test_oldest_unreviewed_pr_skips_labeled_prs_and_picks_the_next(
 def test_oldest_unreviewed_pr_returns_no_target_when_only_labeled_prs_are_open(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    gh = FakeSelectorGh([_pr(3, labels=["release"]), _pr(4, labels=["Release"])])
+    gh = FakeSelectorGh([_pr(3, labels=("release",)), _pr(4, labels=("Release",))])
     patch_dispatch(monkeypatch, "RealGhClient", lambda: gh)
     history = tmp_path / "state" / "history.jsonl"
     client = RecordingClient()
@@ -658,7 +651,7 @@ def test_oldest_unreviewed_pr_without_skip_labels_is_unchanged(
 ) -> None:
     """No configured labels means the filter does not run at all: the labeled PR is
     still the oldest eligible one."""
-    gh = FakeSelectorGh([_pr(3, labels=["release"]), _pr(4)])
+    gh = FakeSelectorGh([_pr(3, labels=("release",)), _pr(4)])
 
     # An absent key is the default `()`; an explicit `[]` resolves to it too.
     job = (
@@ -690,7 +683,7 @@ def test_pick_skip_labels_matching_is_case_insensitive(
     label: str,
     skipped: bool,
 ) -> None:
-    gh = FakeSelectorGh([_pr(3, labels=[label]), _pr(4)])
+    gh = FakeSelectorGh([_pr(3, labels=(label,)), _pr(4)])
     job = _pick_job(tmp_path, pick_skip_labels=configured)
 
     picked = _select(job, gh)
@@ -705,36 +698,41 @@ def test_pick_skip_labels_matching_is_case_insensitive(
     ["missing", "null", "string", "bad-nodes", "bad-entry", "bad-name"],
 )
 def test_oldest_unreviewed_pr_fails_closed_on_unreadable_labels(
-    tmp_path: Path, payload: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, payload: str
 ) -> None:
     """With a skip list set, "cannot tell" is a selector failure, never "not skipped"."""
-    pr = _pr(5)
+    unreadable = _raw_pr(5)
     if payload == "missing":
-        del pr["labels"]
+        del unreadable["labels"]
     elif payload == "null":
-        pr["labels"] = None
+        unreadable["labels"] = None
     elif payload == "string":
-        pr["labels"] = "release"
+        unreadable["labels"] = "release"
     elif payload == "bad-nodes":
-        pr["labels"] = {"nodes": {"name": "release"}}
+        unreadable["labels"] = {"nodes": {"name": "release"}}
     elif payload == "bad-entry":
-        pr["labels"] = [7]
+        unreadable["labels"] = [7]
     else:
-        pr["labels"] = [{"name": 7}]
+        unreadable["labels"] = [{"name": 7}]
     job = _pick_job(tmp_path, pick_skip_labels=("release",))
 
-    failed = _select(job, FakeSelectorGh([pr]))
+    listed = [unreadable]
+    gh = FakeSelectorGh([])
+    _list_as_gh_does(monkeypatch, gh, listed)
+
+    failed = _select(job, gh)
 
     assert isinstance(failed, SelectorFailed)
     assert failed.reason == "selector_failed"
     assert "acme/widgets#5" in failed.error
 
     # The cheap exclusions run first: a draft and a bot never need a readable payload.
-    draft = _pr(1, draft=True)
+    draft = _raw_pr(1, draft=True)
     del draft["labels"]
-    bot = _pr(2, login="dependabot[bot]", is_bot=True)
+    bot = _raw_pr(2, login="dependabot[bot]", is_bot=True)
     del bot["labels"]
-    picked = _select(job, FakeSelectorGh([draft, bot, _pr(3)]))
+    listed[:] = [draft, bot, _raw_pr(3)]
+    picked = _select(job, gh)
     assert picked is not None
     assert not isinstance(picked, SelectorFailed)
     assert picked.ref == "acme/widgets#3"
@@ -855,7 +853,7 @@ def test_pick_skip_labels_rejects_malformed_values(tmp_path: Path, value: str) -
 
 
 def test_a_label_skipped_pr_is_not_review_probed(tmp_path: Path) -> None:
-    gh = FakeSelectorGh([_pr(3, labels=["release"]), _pr(4)])
+    gh = FakeSelectorGh([_pr(3, labels=("release",)), _pr(4)])
     job = _pick_job(tmp_path, pick_skip_labels=("release",))
 
     picked = _select(job, gh)
@@ -864,17 +862,17 @@ def test_a_label_skipped_pr_is_not_review_probed(tmp_path: Path) -> None:
     assert not isinstance(picked, SelectorFailed)
     assert picked.ref == "acme/widgets#4"
     # The skipped PR costs no review-thread call; the eligible one is still probed.
-    assert [p[2] for p in gh.probed] == [4]
+    assert [call[2] for call in gh.comment_calls] == [4]
 
 
 def test_label_skip_logs_one_info_line_per_pr(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     gh = FakeSelectorGh(
-        [_pr(3, labels=["Release"]), _pr(4, labels=["release"]), _pr(5)]
+        [_pr(3, labels=("Release",)), _pr(4, labels=("release",)), _pr(5)]
     )
     job = _pick_job(tmp_path, pick_skip_labels=("release",))
-    ctx = SelectorContext(job=job, gh=gh, trusted_review_authors=())  # type: ignore[arg-type]
+    ctx = SelectorContext(job=job, gh=gh, trusted_review_authors=())
 
     def info_lines() -> list[str]:
         return [

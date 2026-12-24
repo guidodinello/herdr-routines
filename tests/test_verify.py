@@ -15,12 +15,20 @@ from herdr_routines.config import (
     ConfigError,
     RoutinesConfig,
 )
-from herdr_routines.github import PostedBody, RealGhClient
+from herdr_routines.github import (
+    Comment,
+    GitHubError,
+    IssueActivity,
+    RealGhClient,
+    TrustedAuthors,
+)
 from herdr_routines.history import read_job
 from herdr_routines.runner import execute_run
 from herdr_routines.tick import run_tick
 from herdr_routines.verify import VERIFY_GATES, parse_declared_target
 from tests.dispatch_modules import patch_dispatch
+from tests.fake_github import FakeGitHub, comment, pr
+from tests.gh_wire import GhWire, read_wire
 from tests.test_runner import ScriptedClient, make_job
 from tests.test_tick import FakeFullClient
 from tests.test_tick import make_job as make_tick_job
@@ -36,44 +44,32 @@ def _isolated_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     patch_dispatch(monkeypatch, "ensure_repo", lambda job: job.repo)
 
 
-class FakeVerifyGh:
-    """The slice of GhClient the verify gates touch."""
+def FakeVerifyGh(
+    bodies: list[Comment] | None = None,
+    *,
+    bodies_fail: bool = False,
+    raise_on: str | None = None,
+) -> FakeGitHub:
+    """GitHub as the verify gates see it: the reviews and comments on the PR."""
+    gh = FakeGitHub(login="me", posted=tuple(bodies or []))
 
-    def __init__(
-        self,
-        bodies: list[PostedBody] | None = None,
-        *,
-        bodies_fail: bool = False,
-        raise_on: str | None = None,
-    ) -> None:
-        self.bodies = bodies or []
-        self.bodies_fail = bodies_fail
-        self.raise_on = raise_on
-        self.bodies_calls: list[tuple[str, str, int]] = []
+    def boom(**_: object) -> None:
+        raise GitHubError("boom")
 
-    def api_user(self) -> str:
-        if self.raise_on == "api_user":
-            raise RuntimeError("gh auth failed")
-        return "me"
-
-    def pr_review_bodies(
-        self, *, owner: str, repo: str, number: int
-    ) -> list[PostedBody] | None:
-        self.bodies_calls.append((owner, repo, number))
-        if self.raise_on == "pr_review_bodies":
-            raise RuntimeError("boom")
-        return None if self.bodies_fail else list(self.bodies)
+    if bodies_fail or raise_on == "comments":
+        gh.on["comments"] = boom
+    if raise_on == "api_user":
+        gh.fail = {"api_user"}
+    return gh
 
 
-def _posted(*, age: timedelta, author: str = "me") -> PostedBody:
-    return PostedBody(
-        author=author, body=REVIEW_BODY, created_at=datetime.now(UTC) - age
-    )
+def _posted(*, age: timedelta, author: str = "me") -> Comment:
+    return comment(author, REVIEW_BODY, at=datetime.now(UTC) - age)
 
 
 def _run(
     tmp_path: Path,
-    gh: FakeVerifyGh,
+    gh: FakeGitHub,
     *,
     report: str = GOOD_REPORT,
     verify: tuple[Any, ...] = ("review_posted",),
@@ -152,7 +148,7 @@ def test_review_posted_ignores_reviews_older_than_the_run(tmp_path: Path) -> Non
         tmp_path, FakeVerifyGh([_posted(age=timedelta(minutes=-1), author="drive-by")])
     )
     assert stranger.state == "failed"
-    undated = _run(tmp_path, FakeVerifyGh([PostedBody(author="me", body=REVIEW_BODY)]))
+    undated = _run(tmp_path, FakeVerifyGh([comment("me", REVIEW_BODY)]))
     assert undated.state == "failed"
 
 
@@ -172,19 +168,19 @@ def test_review_posted_requires_declared_target(tmp_path: Path, report: str) -> 
     assert outcome.state == "failed"
     assert outcome.reason == "verify_failed:review_posted"
     assert outcome.verify[0].reason == "target_undeclared"
-    assert gh.bodies_calls == []
+    assert gh.comment_calls == []
 
 
 @pytest.mark.parametrize(
     "gh",
     [
         FakeVerifyGh(bodies_fail=True),
-        FakeVerifyGh(raise_on="pr_review_bodies"),
+        FakeVerifyGh(raise_on="comments"),
         FakeVerifyGh(raise_on="api_user"),
     ],
-    ids=["bodies-none", "bodies-raises", "viewer-raises"],
+    ids=["bodies-unreadable", "bodies-raises", "viewer-raises"],
 )
-def test_verify_probe_failure_fails_the_run(tmp_path: Path, gh: FakeVerifyGh) -> None:
+def test_verify_probe_failure_fails_the_run(tmp_path: Path, gh: FakeGitHub) -> None:
     outcome = _run(tmp_path, gh)
     assert outcome.state == "failed"
     assert outcome.reason == "verify_failed:review_posted"
@@ -278,10 +274,11 @@ def test_real_gh_client_reads_review_and_comment_timestamps(
         ],
     }
     monkeypatch.setattr(
-        RealGhClient, "_run", lambda self, argv: (0, json.dumps(payload), "")
+        RealGhClient,
+        "_run",
+        lambda self, argv, *, stdin=None: (0, json.dumps(payload), ""),
     )
-    bodies = RealGhClient().pr_review_bodies(owner="o", repo="r", number=1)
-    assert bodies is not None
+    bodies = RealGhClient().comments(owner="o", repo="r", number=1)
     assert [b.created_at for b in bodies] == [
         datetime(2026, 10, 24, 1, 4, 56, tzinfo=UTC),
         None,
@@ -309,7 +306,7 @@ def _fix_worker_ctx(tmp_path: Path, gh: Any, **overrides: Any):
         "gh": gh,
         "trusted_review_authors": (),
         "target": VerifyTarget("acme", "widgets", 211),
-        "trusted_authors": frozenset({"testuser"}),
+        "trusted_authors": TrustedAuthors.of((), viewer_login="testuser"),
         "worktree_path": tmp_path,
         "dispatch_head_sha": "sha-before",
         "given_thread_ids": ("t1",),
@@ -351,42 +348,31 @@ def test_worktree_clean_gate_reads_the_worktree(tmp_path: Path) -> None:
     )
 
 
-class _FixWorkerGh:
-    """pr_view / graphql / api_user for `pushed_or_replied`."""
-
-    def __init__(
-        self,
-        *,
-        head: object = "sha-before",
-        comments: dict[str, list[dict[str, Any]]] | None = None,
-        raise_on: str | None = None,
-    ) -> None:
-        self.head = head
-        self.comments = comments or {}
-        self.raise_on = raise_on
-
-    def api_user(self) -> str:
-        return "testuser"
-
-    def pr_view(self, *, owner: str, repo: str, number: int) -> dict[str, object]:
-        if self.raise_on == "pr_view":
-            raise RuntimeError("boom")
-        return {} if self.head is None else {"headRefOid": self.head}
-
-    def graphql(self, query: str, **variables: str) -> dict[str, object]:
-        if self.raise_on == "graphql":
-            raise RuntimeError("boom")
-        nodes = [
-            {
-                "id": tid,
-                "isResolved": True,
-                "comments": {"totalCount": len(c), "nodes": c},
-            }
-            for tid, c in self.comments.items()
-        ]
-        return {
-            "data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": nodes}}}}
+def _FixWorkerGh(
+    *,
+    head: str | None = "sha-before",
+    comments: dict[str, list[dict[str, Any]]] | None = None,
+    raise_on: str | None = None,
+) -> FakeGitHub:
+    """PR #211's head and review threads, as `pushed_or_replied` reads them."""
+    nodes = [
+        {
+            "id": tid,
+            "isResolved": True,
+            "comments": {"totalCount": len(c), "nodes": c},
         }
+        for tid, c in (comments or {}).items()
+    ]
+    threads = read_wire(
+        GhWire(threads=nodes),
+        lambda gh: gh.review_feedback(owner="acme", repo="widgets", number=211),
+    )
+    return FakeGitHub(
+        login="testuser",
+        prs=[pr(211, head_sha=head)],
+        threads=threads,
+        fail={raise_on} if raise_on else set(),
+    )
 
 
 def _reply(login: str, at: str) -> dict[str, Any]:
@@ -443,13 +429,13 @@ _ROOT = _reply("testuser", "2026-10-21T04:00:00Z")
             id="given-thread-gone-from-the-pr",
         ),
         pytest.param(
-            _FixWorkerGh(raise_on="pr_view"),
+            _FixWorkerGh(raise_on="pull_request"),
             {},
             (False, "worker_verification_failed"),
             id="pr-view-error",
         ),
         pytest.param(
-            _FixWorkerGh(raise_on="graphql"),
+            _FixWorkerGh(raise_on="review_feedback"),
             {},
             (False, "worker_verification_failed"),
             id="graphql-error",
@@ -476,7 +462,7 @@ _ROOT = _reply("testuser", "2026-10-21T04:00:00Z")
 )
 def test_pushed_or_replied_gate(
     tmp_path: Path,
-    gh: _FixWorkerGh,
+    gh: FakeGitHub,
     overrides: dict[str, Any],
     expected: tuple[bool, str | None],
 ) -> None:
@@ -489,39 +475,25 @@ def test_pushed_or_replied_gate(
 # -- issue 078: the `commented_or_linked` gate ----------------------------------------
 
 
-class _CommentedOrLinkedGh:
-    """The gh seam `commented_or_linked` reads: the viewer and an issue detail
-    (comment nodes + timeline cross-references)."""
-
-    def __init__(
-        self,
-        *,
-        raise_on: set[str] | None = None,
-        payload: dict[str, Any] | None = None,
-    ) -> None:
-        self.raise_on = raise_on or set()
-        self.payload = payload
-
-    def api_user(self) -> str:
-        if "api_user" in self.raise_on:
-            raise RuntimeError("gh auth failed")
-        return "testuser"
-
-    def graphql(self, query: str, **variables: str) -> dict[str, object]:
-        if "graphql" in self.raise_on:
-            raise RuntimeError("boom")
-        if self.payload is not None:
-            return self.payload
-        return {
-            "data": {
-                "repository": {
-                    "issue": {
-                        "comments": {"nodes": []},
-                        "timelineItems": {"nodes": []},
-                    }
-                }
+def _CommentedOrLinkedGh(*, payload: dict[str, Any] | None = None) -> FakeGitHub:
+    """The viewer and an issue detail (comment nodes + timeline cross-references), which
+    the real adapter reads from the GraphQL reply `payload`."""
+    empty: dict[str, Any] = {
+        "data": {
+            "repository": {
+                "issue": {"comments": {"nodes": []}, "timelineItems": {"nodes": []}}
             }
         }
+    }
+    wire = GhWire(graphql_reply=empty if payload is None else payload)
+
+    def issue_activity(*, number: int) -> IssueActivity:
+        return read_wire(
+            wire,
+            lambda gh: gh.issue_activity(owner="acme", repo="widgets", number=number),
+        )
+
+    return FakeGitHub(login="testuser", on={"issue_activity": issue_activity})
 
 
 def test_commented_or_linked_gate_probe_failure(tmp_path: Path) -> None:
@@ -551,15 +523,15 @@ def test_commented_or_linked_gate_probe_failure(tmp_path: Path) -> None:
         "report_path": tmp_path / "report.md",
         "trusted_review_authors": (),
         "target": VerifyTarget("acme", "widgets", 31),
-        "trusted_authors": frozenset({"testuser"}),
+        "trusted_authors": TrustedAuthors.of((), viewer_login="testuser"),
     }
-    context = VerifyContext(gh=_CommentedOrLinkedGh(), **fields)  # type: ignore[arg-type]
+    context = VerifyContext(gh=_CommentedOrLinkedGh(), **fields)
 
     verdict = VERIFY_GATES["commented_or_linked"](context)
     assert (verdict.passed, verdict.reason) == (False, "worker_verification_failed")
 
     # An unreadable/shapeless reply is a probe failure too: not a pass, not a crash.
     verdict = VERIFY_GATES["commented_or_linked"](
-        VerifyContext(gh=_CommentedOrLinkedGh(payload={}), **fields)  # type: ignore[arg-type]
+        VerifyContext(gh=_CommentedOrLinkedGh(payload={}), **fields)
     )
     assert verdict.passed is False

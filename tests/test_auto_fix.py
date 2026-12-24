@@ -7,7 +7,8 @@ import ast
 import inspect
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections import defaultdict
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import ModuleType
@@ -18,7 +19,6 @@ import yaml
 
 from herdr_routines import dispatch_common
 from herdr_routines.auto_fix import (
-    PRInfo,
     attempt_count_for_pr,
     build_fix_prompt,
     build_pr_agent_name,
@@ -35,16 +35,21 @@ from herdr_routines.config import (
 )
 from herdr_routines.dispatch_common import _WorkerSettled
 from herdr_routines.github import (
-    PostedBody,
+    GitHubError,
+    PullRequest,
+    PullRequestDetail,
     RealGhClient,
+    ReviewFeedback,
     ReviewRejectedError,
-    ReviewSearch,
-    effective_trusted_authors,
+    ReviewThread,
+    TrustedAuthors,
     repo_owner_and_name,
 )
 from herdr_routines.history import HistoryRecord, HistoryState, append, read_job
 from herdr_routines.tick import run_tick
 from tests.dispatch_modules import patch_dispatch
+from tests.fake_github import FakeGitHub, check, feedback, pr, thread
+from tests.gh_wire import GhWire, wire_pr
 
 
 def fetch_thread_bodies(gh: Any, **kwargs: Any) -> str:
@@ -53,10 +58,8 @@ def fetch_thread_bodies(gh: Any, **kwargs: Any) -> str:
 
 
 # The effective trusted set these tests run under: the authenticated user the fakes
-# report plus the default reviewer bot (what `effective_trusted_authors` builds).
-TRUSTED = effective_trusted_authors(
-    DEFAULT_TRUSTED_REVIEW_AUTHORS, viewer_login="testuser"
-)
+# report plus the default reviewer bot (what `TrustedAuthors.of` builds).
+TRUSTED = TrustedAuthors.of(DEFAULT_TRUSTED_REVIEW_AUTHORS, viewer_login="testuser")
 
 
 def _module_assignment_line(module: ModuleType, name: str) -> int:
@@ -130,121 +133,23 @@ RUNNING_ACTIONS_CHECK = FAILED_ACTIONS_CHECK | {
 }
 
 
-class FakeGhClient:
-    """In-memory gh client for testing."""
+def FakeGhClient(
+    *,
+    prs: Sequence[PullRequestDetail] = (),
+    review_threads: dict[int, ReviewFeedback] | None = None,
+) -> FakeGitHub:
+    """GitHub with these open PRs. A PR the test says nothing about has no check and no
+    review thread."""
+    listed = list(prs)
 
-    def __init__(
-        self,
-        *,
-        user: str = "testuser",
-        prs: list[dict[str, object]] | None = None,
-        pr_views: dict[int, dict[str, object]] | None = None,
-        review_threads: dict[int, dict[str, object]] | None = None,
-        raise_on: str | None = None,
-        check_runs: dict[str, list[dict[str, object]]] | None = None,
-    ) -> None:
-        self.user = user
-        self.prs = prs or []
-        self.pr_views = pr_views or {}
-        self.review_threads = review_threads or {}
-        self.raise_on = raise_on
-        self.check_runs = check_runs or {}
-        self.calls: list[str] = []
+    def pull_request(*, number: int) -> PullRequestDetail:
+        return next((p for p in listed if p.number == number), pr(number))
 
-    def api_user(self) -> str:
-        self.calls.append("api_user")
-        if self.raise_on == "api_user":
-            raise RuntimeError("gh auth failed")
-        return self.user
-
-    def pr_list(
-        self, *, owner: str, repo: str, state: str, limit: int
-    ) -> list[dict[str, object]]:
-        self.calls.append("pr_list")
-        if self.raise_on == "pr_list":
-            raise RuntimeError("gh pr list failed")
-        return self.prs
-
-    def pr_view(self, *, owner: str, repo: str, number: int) -> dict[str, object]:
-        self.calls.append(f"pr_view:{number}")
-        if self.raise_on == "pr_view":
-            raise RuntimeError(f"gh pr view {number} failed")
-        return self.pr_views.get(number, {})
-
-    def pr_remove_label(
-        self, *, owner: str, repo: str, number: int, label: str
-    ) -> None:
-        raise NotImplementedError
-
-    def pr_add_label(self, *, owner: str, repo: str, number: int, label: str) -> None:
-        raise NotImplementedError
-
-    def pr_review_create(
-        self,
-        *,
-        owner: str,
-        repo: str,
-        number: int,
-        commit_id: str,
-        body: str,
-        comments: Sequence[Mapping[str, object]],
-    ) -> None:
-        raise NotImplementedError
-
-    def pr_create(
-        self, *, owner: str, repo: str, branch: str, title: str, body: str
-    ) -> int:
-        self.calls.append(f"pr_create:{branch}")
-        if self.raise_on == "pr_create":
-            raise RuntimeError("gh pr create failed")
-        self.prs.append({"number": 4242, "headRefName": branch})
-        return 4242
-
-    def graphql(self, query: str, **variables: str) -> dict[str, object]:
-        self.calls.append("graphql")
-        if self.raise_on == "graphql":
-            raise RuntimeError("gh api graphql failed")
-        num = int(variables.get("number", "0"))
-        return self.review_threads.get(num, {"data": {}})
-
-    # `commit_check_runs` rides the `GhClient` protocol for `self-update`'s green-CI
-    # gate; this fake is passed to `GhClient`-annotated parameters, and
-    # `uv run mypy` (a required CI job) checks protocol conformance statically.
-    # Omitting it here is 15 mypy errors in this file alone (spec finding F1).
-    def commit_check_runs(
-        self, *, owner: str, repo: str, sha: str
-    ) -> list[dict[str, object]]:
-        self.calls.append(f"commit_check_runs:{sha}")
-        if self.raise_on == "commit_check_runs":
-            raise RuntimeError("gh api check-runs failed")
-        return self.check_runs.get(sha, [])
-
-    def pr_review_comments(
-        self, *, owner: str, repo: str, number: int
-    ) -> list[dict[str, object]]:
-        return []
-
-    # issue 055 widened the GhClient protocol with the review-search trio; these stubs
-    # keep the static (mypy) and runtime protocol-conformance checks green.
-    def search_prs(self, modes: Sequence[str], limit: int = 100) -> ReviewSearch | None:
-        self.calls.append("search_prs")
-        if self.raise_on == "search_prs":
-            raise RuntimeError("gh api graphql failed")
-        return None
-
-    def pr_review_bodies(
-        self, *, owner: str, repo: str, number: int
-    ) -> list[PostedBody] | None:
-        self.calls.append(f"pr_review_bodies:{owner}/{repo}#{number}")
-        if self.raise_on == "pr_review_bodies":
-            raise RuntimeError("gh pr view bodies failed")
-        return None
-
-    def repo_info(self, *, owner: str, repo: str) -> dict[str, object] | None:
-        self.calls.append(f"repo_info:{owner}/{repo}")
-        if self.raise_on == "repo_info":
-            raise RuntimeError("gh api repo failed")
-        return None
+    return FakeGitHub(
+        prs=listed,
+        threads=defaultdict(feedback, review_threads or {}),
+        on={"pull_request": pull_request},
+    )
 
 
 class FakeFullClient:
@@ -303,70 +208,13 @@ def test_auto_fix_finds_eligible_prs(tmp_path: Path) -> None:
     """Criterion 1: PRs with headRefName starting with branch_prefix and matching
     author whose CI is red or threads are unresolved are found eligible."""
     gh = FakeGhClient(
-        user="testuser",
         prs=[
-            {
-                "number": 10,
-                "headRefName": "auto/fix-1",
-                "author": {"login": "testuser"},
-                "isCrossRepository": False,
-                "url": "https://github.com/test/repo/pull/10",
-            },
-            {
-                "number": 20,
-                "headRefName": "auto/fix-2",
-                "author": {"login": "testuser"},
-                "isCrossRepository": False,
-                "url": "https://github.com/test/repo/pull/20",
-            },
+            pr(10, head_ref="auto/fix-1", checks=[check()]),
+            pr(20, head_ref="auto/fix-2", checks=[check(outcome="SUCCESS")]),
         ],
-        pr_views={
-            10: {
-                "statusCheckRollup": [FAILED_ACTIONS_CHECK],
-                "headRefName": "auto/fix-1",
-            },
-            20: {
-                "statusCheckRollup": [GREEN_ACTIONS_CHECK],
-                "headRefName": "auto/fix-2",
-            },
-        },
         review_threads={
-            10: {
-                "data": {
-                    "repository": {
-                        "pullRequest": {
-                            "reviewThreads": {
-                                "nodes": [
-                                    {"isResolved": True, "comments": {"nodes": []}}
-                                ]
-                            }
-                        }
-                    }
-                }
-            },
-            20: {
-                "data": {
-                    "repository": {
-                        "pullRequest": {
-                            "reviewThreads": {
-                                "nodes": [
-                                    {
-                                        "isResolved": False,
-                                        "comments": {
-                                            "nodes": [
-                                                {
-                                                    "author": {"login": "testuser"},
-                                                    "body": "fix this",
-                                                }
-                                            ]
-                                        },
-                                    }
-                                ]
-                            }
-                        }
-                    }
-                }
-            },
+            10: feedback(thread(resolved=True)),
+            20: feedback(thread(body="fix this")),
         },
     )
 
@@ -375,7 +223,6 @@ def test_auto_fix_finds_eligible_prs(tmp_path: Path) -> None:
         owner="test",
         repo="repo",
         branch_prefix="auto/",
-        author="testuser",
         trusted_authors=TRUSTED,
     )
     assert len(open_prs) == 2
@@ -386,8 +233,8 @@ def test_auto_fix_finds_eligible_prs(tmp_path: Path) -> None:
         owner="test",
         repo="repo",
         trusted_authors=TRUSTED,
-        pr=PRInfo(
-            number=10,
+        pr=pr(
+            10,
             head_ref="auto/fix-1",
             author="testuser",
             url="https://github.com/test/repo/pull/10",
@@ -402,8 +249,8 @@ def test_auto_fix_finds_eligible_prs(tmp_path: Path) -> None:
         owner="test",
         repo="repo",
         trusted_authors=TRUSTED,
-        pr=PRInfo(
-            number=20,
+        pr=pr(
+            20,
             head_ref="auto/fix-2",
             author="testuser",
             url="https://github.com/test/repo/pull/20",
@@ -421,31 +268,13 @@ def test_auto_fix_finds_eligible_prs(tmp_path: Path) -> None:
 def test_auto_fix_ignores_non_auto_branch(tmp_path: Path) -> None:
     """Criterion 2: PRs whose headRefName does not start with branch_prefix
     are never eligible even when CI is red."""
-    gh = FakeGhClient(
-        user="testuser",
-        prs=[
-            {
-                "number": 30,
-                "headRefName": "feature/not-auto",
-                "author": {"login": "testuser"},
-                "isCrossRepository": False,
-                "url": "https://github.com/test/repo/pull/30",
-            },
-        ],
-        pr_views={
-            30: {
-                "statusCheckRollup": [FAILED_ACTIONS_CHECK],
-                "headRefName": "feature/not-auto",
-            },
-        },
-    )
+    gh = FakeGhClient(prs=[pr(30, head_ref="feature/not-auto", checks=[check()])])
 
     open_prs = list_open_prs(
         gh,
         owner="test",
         repo="repo",
         branch_prefix="auto/",
-        author="testuser",
         trusted_authors=TRUSTED,
     )
     assert len(open_prs) == 0
@@ -460,22 +289,7 @@ def test_auto_fix_ignores_foreign_author(tmp_path: Path) -> None:
     """Criterion 3: PRs whose author.login does not match the authenticated
     gh user are not dispatched or modified."""
     gh = FakeGhClient(
-        user="testuser",
-        prs=[
-            {
-                "number": 40,
-                "headRefName": "auto/fix-foreign",
-                "author": {"login": "otheruser"},
-                "isCrossRepository": False,
-                "url": "https://github.com/test/repo/pull/40",
-            },
-        ],
-        pr_views={
-            40: {
-                "statusCheckRollup": [FAILED_ACTIONS_CHECK],
-                "headRefName": "auto/fix-foreign",
-            },
-        },
+        prs=[pr(40, head_ref="auto/fix-foreign", author="otheruser", checks=[check()])]
     )
 
     open_prs = list_open_prs(
@@ -483,7 +297,6 @@ def test_auto_fix_ignores_foreign_author(tmp_path: Path) -> None:
         owner="test",
         repo="repo",
         branch_prefix="auto/",
-        author="testuser",
         trusted_authors=TRUSTED,
     )
     assert len(open_prs) == 0
@@ -498,24 +311,10 @@ def test_auto_fix_caps_max_prs_per_tick(tmp_path: Path) -> None:
     """Criterion 4: When eligible PRs exceed max_prs_per_tick, only the
     oldest-first (PR number ascending) up to the cap are dispatched."""
     gh = FakeGhClient(
-        user="testuser",
         prs=[
-            {
-                "number": n,
-                "headRefName": f"auto/fix-{n}",
-                "author": {"login": "testuser"},
-                "isCrossRepository": False,
-                "url": f"https://github.com/test/repo/pull/{n}",
-            }
+            pr(n, head_ref=f"auto/fix-{n}", checks=[check()])
             for n in [50, 10, 30, 20, 40]
-        ],
-        pr_views={
-            n: {
-                "statusCheckRollup": [FAILED_ACTIONS_CHECK],
-                "headRefName": f"auto/fix-{n}",
-            }
-            for n in [10, 20, 30, 40, 50]
-        },
+        ]
     )
 
     open_prs = list_open_prs(
@@ -523,16 +322,15 @@ def test_auto_fix_caps_max_prs_per_tick(tmp_path: Path) -> None:
         owner="test",
         repo="repo",
         branch_prefix="auto/",
-        author="testuser",
         trusted_authors=TRUSTED,
     )
     assert len(open_prs) == 5
 
     # Check eligibility for all
     eligible = []
-    for pr in open_prs:
+    for open_pr in open_prs:
         elig = is_eligible(
-            gh, owner="test", repo="repo", pr=pr, trusted_authors=TRUSTED
+            gh, owner="test", repo="repo", pr=open_pr, trusted_authors=TRUSTED
         )
         if elig is not None:
             eligible.append(elig)
@@ -808,20 +606,7 @@ def test_auto_fix_tick_integration(
     config = RoutinesConfig(jobs=(job,))
 
     # Mock the gh client to return no PRs (empty enumeration)
-    class MockGhClient:
-        def api_user(self) -> str:
-            return "testuser"
-
-        def pr_list(self, *, owner, repo, state, limit):
-            return []
-
-        def pr_view(self, *, owner, repo, number):
-            return {}
-
-        def graphql(self, query, **variables):
-            return {"data": {}}
-
-    patch_dispatch(monkeypatch, "RealGhClient", MockGhClient)
+    patch_dispatch(monkeypatch, "RealGhClient", FakeGhClient)
     patch_dispatch(
         monkeypatch,
         "subprocess",
@@ -863,65 +648,31 @@ def test_auto_fix_tick_integration(
 # ---------------------------------------------------------------------------
 
 
-def test_auto_fix_graphql_thread_eligibility(tmp_path: Path) -> None:
+def test_auto_fix_graphql_thread_eligibility(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Criterion 10: Only FAILURE|ERROR|TIMED_OUT count as failing CI.
     PENDING/IN_PROGRESS are not failing. Unresolved threads by isResolved==false.
     GraphQL 404 falls back to empty eligibility with warning."""
-    gh = FakeGhClient(
-        user="testuser",
-        pr_views={
-            1: {
-                "statusCheckRollup": [{"context": "ci", "state": "PENDING"}],
-                "headRefName": "auto/fix-1",
-            },
-            2: {
-                "statusCheckRollup": [RUNNING_ACTIONS_CHECK],
-                "headRefName": "auto/fix-2",
-            },
-            3: {
-                "statusCheckRollup": [FAILED_ACTIONS_CHECK],
-                "headRefName": "auto/fix-3",
-            },
-            4: {
-                "statusCheckRollup": [{"context": "ci", "state": "ERROR"}],
-                "headRefName": "auto/fix-4",
-            },
-            5: {
-                "statusCheckRollup": [TIMED_OUT_ACTIONS_CHECK],
-                "headRefName": "auto/fix-5",
-            },
-        },
-        review_threads={
-            6: {
-                "data": {
-                    "repository": {
-                        "pullRequest": {
-                            "reviewThreads": {
-                                "nodes": [
-                                    {
-                                        "isResolved": False,
-                                        "comments": {
-                                            "nodes": [
-                                                {
-                                                    "author": {"login": "testuser"},
-                                                    "body": "blocking",
-                                                }
-                                            ]
-                                        },
-                                    }
-                                ]
-                            }
-                        }
-                    }
-                }
-            },
-        },
-        raise_on=None,
-    )
+    rollups: dict[int, dict[str, object]] = {
+        1: {"context": "ci", "state": "PENDING"},
+        2: RUNNING_ACTIONS_CHECK,
+        3: FAILED_ACTIONS_CHECK,
+        4: {"context": "ci", "state": "ERROR"},
+        5: TIMED_OUT_ACTIONS_CHECK,
+    }
+    wire = GhWire(
+        prs=[
+            wire_pr(n, statusCheckRollup=[rollups[n]] if n in rollups else [])
+            for n in [1, 2, 3, 4, 5, 6, 999]
+        ],
+        threads={6: [_wire_thread("testuser", "blocking")]},
+    ).install(monkeypatch)
+    gh = RealGhClient()
 
-    def _pr(n: int) -> PRInfo:
-        return PRInfo(
-            number=n,
+    def _pr(n: int) -> PullRequest:
+        return pr(
+            n,
             head_ref=f"auto/fix-{n}",
             author="t",
             url=f"https://github.com/t/r/pull/{n}",
@@ -958,7 +709,8 @@ def test_auto_fix_graphql_thread_eligibility(tmp_path: Path) -> None:
     assert elig6.reason == "unresolved_threads"
 
     # GraphQL failure: falls back to empty (no crash)
-    gh_fail = FakeGhClient(user="testuser", raise_on="graphql")
+    wire.graphql_reply = {"errors": [{"message": "Could not resolve"}]}
+    gh_fail = RealGhClient()
     assert (
         is_eligible(gh_fail, owner="t", repo="r", pr=_pr(999), trusted_authors=TRUSTED)
         is None
@@ -1018,7 +770,11 @@ def test_worker_agent_name_unique_per_attempt() -> None:
 
 def test_auto_fix_gh_auth_validation(tmp_path: Path) -> None:
     """Criterion 12: gh auth failure raises RuntimeError, no dispatch occurs."""
-    gh = FakeGhClient(user="testuser", raise_on="api_user")
+
+    def auth_fails() -> str:
+        raise GitHubError("gh auth failed")
+
+    gh = FakeGitHub(on={"api_user": auth_fails})
     with pytest.raises(RuntimeError, match="gh auth"):
         gh.api_user()
 
@@ -1406,19 +1162,9 @@ def test_auto_fix_pr_trigger_unchanged(tmp_history_path: Path) -> None:
     assert count == 2
 
     # Verify is_eligible still works (pr_health path unchanged)
-    gh = FakeGhClient(
-        user="testuser",
-        pr_views={
-            1: {
-                "statusCheckRollup": [FAILED_ACTIONS_CHECK],
-                "headRefName": "auto/fix-1",
-            },
-        },
-    )
-    pr = PRInfo(
-        number=1, head_ref="auto/fix-1", author="testuser", url="https://example.com"
-    )
-    elig = is_eligible(gh, owner="t", repo="r", pr=pr, trusted_authors=TRUSTED)
+    gh = FakeGhClient(prs=[pr(1, head_ref="auto/fix-1", checks=[check()])])
+    target = pr(1, head_ref="auto/fix-1", url="https://example.com")
+    elig = is_eligible(gh, owner="t", repo="r", pr=target, trusted_authors=TRUSTED)
     assert elig is not None
     assert elig.reason == "ci_failure"
 
@@ -1592,40 +1338,23 @@ def test_base_gate_budget_skips_infra_and_skipped_records(
 # ---------------------------------------------------------------------------
 
 
-def _thread(login: str | None, body: str, *, resolved: bool = False) -> dict[str, Any]:
-    root: dict[str, Any] = {"body": body}
+def _wire_thread(login: str | None, body: str) -> dict[str, object]:
+    root: dict[str, object] = {"body": body}
     root["author"] = None if login is None else {"login": login}
-    return {
-        "id": f"PRRT_{body[:8]}",
-        "isResolved": resolved,
-        "comments": {"nodes": [root]},
-    }
+    comments = {"totalCount": 1, "nodes": [root]}
+    return {"id": f"PRRT_{body[:8]}", "isResolved": False, "comments": comments}
 
 
-def _threads_payload(*threads: dict[str, Any]) -> dict[str, object]:
-    return {
-        "data": {
-            "repository": {"pullRequest": {"reviewThreads": {"nodes": list(threads)}}}
-        }
-    }
+def _thread(login: str | None, body: str, *, resolved: bool = False) -> ReviewThread:
+    return thread(f"PRRT_{body[:8]}", body, author=login, resolved=resolved)
 
 
-def _auto_pr(n: int = 7) -> PRInfo:
-    return PRInfo(
-        number=n,
-        head_ref=f"auto/fix-{n}",
-        author="testuser",
-        url=f"https://github.com/t/r/pull/{n}",
-    )
+def _threads_payload(*threads: ReviewThread) -> ReviewFeedback:
+    return feedback(*threads)
 
 
-def test_effective_trusted_authors_adds_the_viewer_and_casefolds() -> None:
-    trusted = effective_trusted_authors(
-        ["Copilot-Pull-Request-Reviewer"], viewer_login="Owner"
-    )
-    assert trusted == frozenset({"copilot-pull-request-reviewer", "owner"})
-    # An empty configured list still trusts the authenticated user.
-    assert effective_trusted_authors([], viewer_login="owner") == frozenset({"owner"})
+def _auto_pr(n: int = 7) -> PullRequest:
+    return pr(n, head_ref=f"auto/fix-{n}", url=f"https://github.com/t/r/pull/{n}")
 
 
 def test_untrusted_only_threads_are_not_eligible_and_never_reach_the_prompt() -> None:
@@ -1699,19 +1428,21 @@ def test_thread_from_a_deleted_account_is_untrusted() -> None:
     assert "GHOST TEXT" not in bodies
 
 
-def _listed(*prs: dict[str, object]) -> list[int]:
-    gh = FakeGhClient(prs=list(prs))
-    return [
-        p.number
-        for p in list_open_prs(
-            gh,
+def _list_prs(*prs: dict[str, object]) -> list[PullRequest]:
+    """What `list_open_prs` makes of these `gh pr list` entries."""
+    with pytest.MonkeyPatch.context() as patch:
+        GhWire(prs=list(prs)).install(patch)
+        return list_open_prs(
+            RealGhClient(),
             owner="t",
             repo="r",
             branch_prefix="auto/",
-            author="testuser",
             trusted_authors=TRUSTED,
         )
-    ]
+
+
+def _listed(*prs: dict[str, object]) -> list[int]:
+    return [p.number for p in _list_prs(*prs)]
 
 
 def _pr_payload(
@@ -1745,38 +1476,6 @@ def test_list_open_prs_excludes_a_fork_pr_even_from_a_trusted_author() -> None:
 
 def test_list_open_prs_includes_a_configured_trusted_author() -> None:
     assert _listed(_pr_payload(5, "copilot-pull-request-reviewer", is_bot=True)) == [5]
-
-
-def test_real_pr_list_requests_is_cross_repository(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from herdr_routines.github import RealGhClient
-
-    seen: list[list[str]] = []
-
-    def _run(self: RealGhClient, argv: list[str]) -> tuple[int, str, str]:
-        seen.append(argv)
-        return 0, "[]", ""
-
-    monkeypatch.setattr(RealGhClient, "_run", _run)
-    RealGhClient().pr_list(owner="o", repo="r", state="open", limit=10)
-    fields = seen[0][seen[0].index("--json") + 1].split(",")
-    assert "isCrossRepository" in fields
-    assert "author" in fields
-
-
-def test_review_threads_query_asks_for_the_root_comment_author() -> None:
-    gh = FakeGhClient()
-    seen: list[str] = []
-    original = gh.graphql
-
-    def _graphql(query: str, **variables: str) -> dict[str, object]:
-        seen.append(query)
-        return original(query, **variables)
-
-    gh.graphql = _graphql  # type: ignore[method-assign]
-    fetch_thread_bodies(gh, owner="t", repo="r", number=7, trusted_authors=TRUSTED)
-    assert "author { login }" in seen[0]
 
 
 @pytest.mark.parametrize(
@@ -1815,7 +1514,7 @@ def test_tick_uses_the_configured_trusted_review_authors(
     )
     config = RoutinesConfig(jobs=(job,), trusted_review_authors=configured)
     gh = FakeGhClient(
-        prs=[_pr_payload(7, "testuser")],
+        prs=[pr(7, head_ref="auto/fix-7")],
         review_threads={7: _threads_payload(_thread("alice", "ALICE NOTE"))},
     )
     patch_dispatch(monkeypatch, "RealGhClient", lambda: gh)
@@ -1943,83 +1642,16 @@ def test_run_checks_runner_param_is_callable_contract(tmp_path: Path) -> None:
     assert outcome.passed is True
 
 
-def test_github_event_payload_is_mapping_str_object() -> None:
-    """AC 4 (blocking): ``GithubEvent`` declares ``payload: Mapping[str, object]``;
-    ``build_event_fix_prompt`` builds from ``event.*`` fields only, so event-fix
-    prompt output is byte-identical for any ``Mapping`` shape of the payload (a
-    read-only ``MappingProxyType`` round-trips through the polled event untouched)."""
-    import inspect
-    from collections.abc import Mapping
-    from types import MappingProxyType
-    from typing import get_type_hints
-
-    from herdr_routines.auto_fix import GithubEvent, build_event_fix_prompt
-
-    hints = get_type_hints(GithubEvent)
-    assert hints["payload"] == Mapping[str, object]
-
-    src = inspect.getsource(GithubEvent)
-    assert "payload: Mapping[str, object]" in src
-
-    payload: dict[str, object] = {"action": "opened", "labels": [{"name": "bug"}]}
-    dict_prompt = build_event_fix_prompt(
-        "pr-health",
-        GithubEvent(
-            payload=payload,
-            event_id="event-1",
-            number=7,
-            title="Bug report",
-            head_ref="auto/fix",
-            label="bug",
-        ),
-        "owner/repo",
-        "report.md",
-        "main",
-    )
-    view_prompt = build_event_fix_prompt(
-        "pr-health",
-        GithubEvent(
-            payload=MappingProxyType(payload),
-            event_id="event-1",
-            number=7,
-            title="Bug report",
-            head_ref="auto/fix",
-            label="bug",
-        ),
-        "owner/repo",
-        "report.md",
-        "main",
-    )
-    assert dict_prompt == view_prompt
-    assert "Bug report" in dict_prompt
-    assert "auto/fix" in dict_prompt
-
-
 # -- issue 070 ---------------------------------------------------------------------------
 
 
 def test_list_open_prs_carries_the_head_commit() -> None:
-    gh = FakeGhClient(prs=[_pr_payload(1, "testuser")])
-    [pr] = list_open_prs(
-        gh,
-        owner="t",
-        repo="r",
-        branch_prefix="auto/",
-        author="testuser",
-        trusted_authors=TRUSTED,
-    )
-    assert pr.head_sha == "sha-1"
+    [listed] = _list_prs(_pr_payload(1, "testuser"))
+    assert listed.head_sha == "sha-1"
 
     payload = _pr_payload(2, "testuser")
     del payload["headRefOid"]
-    [no_sha] = list_open_prs(
-        FakeGhClient(prs=[payload]),
-        owner="t",
-        repo="r",
-        branch_prefix="auto/",
-        author="testuser",
-        trusted_authors=TRUSTED,
-    )
+    [no_sha] = _list_prs(payload)
     assert no_sha.head_sha is None
 
 

@@ -24,7 +24,8 @@ Contract notes for the implementer (deliberate, from the spec):
 
 import re
 import subprocess as _sp
-from collections.abc import Mapping, Sequence
+from collections import defaultdict
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
@@ -42,11 +43,19 @@ from herdr_routines.auto_fix import (
 from herdr_routines.config import ConfigError, GateCheck, Job, RoutinesConfig
 from herdr_routines.dispatch_common import _WorkerFailed, _WorkerResult, _WorkerSettled
 from herdr_routines.gated_event_flow import _verify_event_worker
-from herdr_routines.github import PostedBody, ReviewSearch
+from herdr_routines.github import (
+    AuthoredText,
+    Issue,
+    PullRequest,
+    PullRequestDetail,
+    ReviewSearch,
+)
 from herdr_routines.herdr import HerdrCliError
 from herdr_routines.history import HistoryRecord, append, read_job
 from herdr_routines.tick import run_tick
 from tests.dispatch_modules import patch_dispatch
+from tests.fake_github import FakeGitHub, check, feedback, issue, pr
+from tests.gh_wire import GhWire, Json, read_wire, wire_check
 
 SPEC_PATH = (
     Path(__file__).resolve().parent.parent
@@ -66,11 +75,15 @@ EVENT_BRANCH = "auto/add-widget-exporter"
 READ_CALLS = frozenset(
     {
         "api_user",
-        "pr_list",
-        "pr_view",
-        "graphql",
-        "commit_check_runs",
-        "pr_review_comments",
+        "open_prs",
+        "prs_with_failed_ci",
+        "open_issues",
+        "pull_request",
+        "commit_checks",
+        "review_feedback",
+        "comments",
+        "inline_comments",
+        "issue_activity",
     }
 )
 
@@ -146,170 +159,50 @@ def _make_event_job(repo: Path, **overrides: Any) -> Job:
     )
     if not overrides:
         return job
-    from dataclasses import replace
-
     return replace(job, **overrides)
 
 
-class EventGhClient:
-    """Fake `GhClient` serving one canned `ready-for-agent` event (PR #42) on
-    every read-only seam (`pr_list` carries the label, `pr_view` confirms it,
-    `graphql` returns the event node). Pass `events=False` for the clean case,
-    `raise_on={"pr_list", "graphql"}` for the auth/rate-limit failure case."""
-
-    def __init__(
-        self,
-        *,
-        user: str = "testuser",
-        events: bool = True,
-        raise_on: set[str] | None = None,
-    ) -> None:
-        self.user = user
-        self.events = events
-        self.raise_on = raise_on or set()
-        self.calls: list[str] = []
-
-    def _maybe_raise(self, name: str) -> None:
-        self.calls.append(name)
-        if name in self.raise_on:
-            raise RuntimeError(f"gh api {name} failed: rate limit exceeded")
-
-    def api_user(self) -> str:
-        self.calls.append("api_user")
-        if "api_user" in self.raise_on:
-            raise RuntimeError("gh auth failed")
-        return self.user
-
-    def pr_list(
-        self, *, owner: str, repo: str, state: str, limit: int
-    ) -> list[dict[str, object]]:
-        self._maybe_raise("pr_list")
-        if not self.events:
-            return []
-        return [
-            {
-                "number": EVENT_NUMBER,
-                "headRefName": EVENT_BRANCH,
-                "author": {"login": self.user, "is_bot": False},
-                "url": f"https://github.com/{owner}/{repo}/pull/{EVENT_NUMBER}",
-                "labels": [{"name": EVENT_LABEL}],
-                "isCrossRepository": False,
-            }
-        ]
-
-    def pr_view(self, *, owner: str, repo: str, number: int) -> dict[str, object]:
-        self.calls.append(f"pr_view:{number}")
-        if "pr_view" in self.raise_on:
-            raise RuntimeError("gh pr view failed")
-        if not self.events or number != EVENT_NUMBER:
-            return {}
-        return {
-            "statusCheckRollup": [{"name": "ci", "state": "SUCCESS"}],
-            "headRefName": EVENT_BRANCH,
-            "title": EVENT_TITLE,
-            "labels": [{"name": EVENT_LABEL}],
-        }
-
-    def graphql(self, query: str, **variables: str) -> dict[str, object]:
-        self._maybe_raise("graphql")
-        node: dict[str, object] = {
-            "id": EVENT_ID,
-            "number": EVENT_NUMBER,
-            "title": EVENT_TITLE,
-            "labels": [EVENT_LABEL],
-            "headRefName": EVENT_BRANCH,
-            "author": {"login": self.user},
-            "isCrossRepository": False,
-        }
-        nodes = [node] if self.events else []
-        return {
-            "data": {
-                "repository": {"pullRequests": {"nodes": nodes}},
-                "search": {"nodes": nodes},
-                "events": nodes,
-            }
-        }
-
-    def commit_check_runs(
-        self, *, owner: str, repo: str, sha: str
-    ) -> list[dict[str, object]]:
-        self.calls.append(f"commit_check_runs:{sha}")
-        return []
-
-    def pr_review_comments(
-        self, *, owner: str, repo: str, number: int
-    ) -> list[dict[str, object]]:
-        self.calls.append(f"pr_review_comments:{number}")
-        return []
-
-    def pr_remove_label(
-        self, *, owner: str, repo: str, number: int, label: str
-    ) -> None:
-        raise NotImplementedError
-
-    def pr_add_label(self, *, owner: str, repo: str, number: int, label: str) -> None:
-        raise NotImplementedError
-
-    def pr_review_create(
-        self,
-        *,
-        owner: str,
-        repo: str,
-        number: int,
-        commit_id: str,
-        body: str,
-        comments: Sequence[Mapping[str, object]],
-    ) -> None:
-        raise NotImplementedError
-
-    def pr_create(
-        self, *, owner: str, repo: str, branch: str, title: str, body: str
-    ) -> int:
-        self.calls.append(f"pr_create:{branch}")
-        return 1
-
-    # kind: review (issue 055) members of the GhClient protocol; never polled here.
-    def search_prs(self, modes: Sequence[str], limit: int = 100) -> ReviewSearch | None:
-        return ReviewSearch(prs=())
-
-    def pr_review_bodies(
-        self, *, owner: str, repo: str, number: int
-    ) -> list[PostedBody] | None:
-        return []
-
-    def repo_info(self, *, owner: str, repo: str) -> dict[str, object] | None:
-        return None
+def _event_pr(user: str, *, checks: str = "SUCCESS") -> PullRequestDetail:
+    return pr(
+        EVENT_NUMBER,
+        head_ref=EVENT_BRANCH,
+        author=user,
+        title=EVENT_TITLE,
+        labels=(EVENT_LABEL,),
+        checks=(check("ci", checks),),
+    )
 
 
-class CiGhClient(EventGhClient):
-    """EventGhClient whose `graphql` read returns one open PR's status rollup, so
-    the batched `ci:failed` poll can be exercised without any per-PR `pr_view`."""
+def EventGhClient(
+    *,
+    user: str = "testuser",
+    events: bool = True,
+    fail: tuple[str, ...] = (),
+) -> FakeGitHub:
+    """GitHub with one `ready-for-agent` event: PR #42 to the PR reads and issue #42 to
+    the issue search. Pass `events=False` for the clean case, `fail` for the
+    auth/rate-limit failure case."""
+    listed = [_event_pr(user)] if events else []
+    found = [issue(EVENT_NUMBER, author=user, title=EVENT_TITLE, labels=(EVENT_LABEL,))]
+    return FakeGitHub(
+        login=user,
+        prs=listed,
+        issues=found if events else [],
+        threads=defaultdict(feedback),
+        posted=defaultdict(tuple),
+        inline=defaultdict(tuple),
+        commit_runs=[],
+        search=ReviewSearch(prs=(), truncated_modes=()),
+        created_pr=1,
+        fail=set(fail),
+    )
 
-    def __init__(self, *, ci_state: str = "FAILURE", **kwargs: Any) -> None:
-        super().__init__(**kwargs)
-        self.ci_state = ci_state
 
-    def graphql(self, query: str, **variables: str) -> dict[str, object]:
-        self.calls.append("graphql")
-        return {
-            "data": {
-                "repository": {
-                    "pullRequests": {
-                        "nodes": [
-                            {
-                                "number": EVENT_NUMBER,
-                                "title": EVENT_TITLE,
-                                "headRefName": EVENT_BRANCH,
-                                "author": {"login": self.user},
-                                "isCrossRepository": False,
-                                "labels": {"nodes": [{"name": EVENT_LABEL}]},
-                                "statusCheckRollup": {"state": self.ci_state},
-                            }
-                        ]
-                    }
-                }
-            }
-        }
+def CiGhClient(*, ci_state: str = "FAILURE") -> FakeGitHub:
+    """`EventGhClient` whose event PR has one check with the outcome `ci_state`."""
+    gh = EventGhClient()
+    gh.prs = [_event_pr(gh.login, checks=ci_state)]
+    return gh
 
 
 class RecordingHerdrClient:
@@ -383,7 +276,7 @@ def _register_then_tick(
     job: Job,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    gh_client: EventGhClient,
+    gh_client: FakeGitHub,
     client: RecordingHerdrClient,
     *,
     at: datetime,
@@ -702,7 +595,7 @@ def test_github_event_api_failure_fails_closed(
     never a silent green pass — surfaced like other gate errors."""
     repo = _init_repo(tmp_path)
     job = _make_event_job(repo)
-    gh = EventGhClient(events=True, raise_on={"pr_list", "graphql"})
+    gh = EventGhClient(events=True, fail=("open_prs", "open_issues"))
     client = RecordingHerdrClient()
 
     t0 = datetime(2026, 10, 13, 5, 0, 0, tzinfo=UTC)
@@ -950,25 +843,25 @@ def test_issue_event_enrichment_skips_pr_view() -> None:
     assert len(events) == 1
     event = events[0]
     assert event.is_issue is True
-    assert event.title == EVENT_TITLE
+    assert event.title == AuthoredText("testuser", EVENT_TITLE)
 
     before = len(gh.calls)
     detailed = enrich_event_detail(gh, event, owner="test", repo="repo")
     assert detailed is event
-    assert not any(c.startswith("pr_view") for c in gh.calls[before:]), (
+    assert not any(c.startswith("pull_request") for c in gh.calls[before:]), (
         "issue enrichment must not call the PR-only pr_view endpoint"
     )
 
 
 def test_ci_failed_polls_once_without_per_pr_view() -> None:
-    """`ci:failed` batches the status rollup into one GraphQL read instead of a
-    `pr_list` + per-PR `pr_view` N+1."""
+    """`ci:failed` batches the status rollup into one read instead of a listing and
+    one read per PR."""
     gh = CiGhClient(ci_state="FAILURE")
     check = GateCheck(kind="github_event", query="ci:failed", match={})
     events = poll_github_event(gh, owner="owner", repo="repo", check=check)
     assert [e.event_id for e in events] == [f"evt-ci-{EVENT_NUMBER}"]
-    assert events[0].title == EVENT_TITLE
-    assert gh.calls == ["graphql"], (
+    assert events[0].title == AuthoredText("testuser", EVENT_TITLE)
+    assert gh.calls == ["prs_with_failed_ci"], (
         f"ci:failed must be one batched read, got {gh.calls}"
     )
 
@@ -1003,6 +896,7 @@ def test_build_event_fix_prompt_matches_worktree_checkout() -> None:
         owner_repo="test/repo",
         report_path="/tmp/report.md",
         base="main",
+        title=EVENT_TITLE,
     )
     assert EVENT_BRANCH in prompt
     assert "already checked out" in prompt
@@ -1020,6 +914,7 @@ def test_build_event_fix_prompt_matches_worktree_checkout() -> None:
         owner_repo="test/repo",
         report_path="/tmp/report.md",
         base="main",
+        title=EVENT_TITLE,
     )
     assert "Create a branch" in issue_prompt
     assert "gh pr create --base main" in issue_prompt
@@ -1040,29 +935,16 @@ def test_github_event_empty_match_validates(tmp_config_path: Path) -> None:
 # -- dedup watermark: retry, over-cap and re-fire ----------------------------------
 
 
-class ScriptedEventGh(EventGhClient):
-    """EventGhClient whose `pr_list` returns whichever labelled PRs `numbers` holds
-    right now, so a test can add, keep or clear events between ticks."""
+def _labelled(*numbers: int) -> list[PullRequestDetail]:
+    return [pr(n, head_ref=f"feature-{n}", labels=(EVENT_LABEL,)) for n in numbers]
 
-    def __init__(self, numbers: list[int]) -> None:
-        super().__init__(events=True)
-        self.numbers = numbers
 
-    def pr_list(
-        self, *, owner: str, repo: str, state: str, limit: int
-    ) -> list[dict[str, object]]:
-        self._maybe_raise("pr_list")
-        return [
-            {
-                "number": n,
-                "headRefName": f"feature-{n}",
-                "author": {"login": self.user},
-                "url": f"https://github.com/{owner}/{repo}/pull/{n}",
-                "labels": [{"name": EVENT_LABEL}],
-                "isCrossRepository": False,
-            }
-            for n in self.numbers
-        ]
+def ScriptedEventGh(numbers: list[int]) -> FakeGitHub:
+    """`EventGhClient` listing the labelled PRs `numbers`; a test sets `prs` to add,
+    keep or clear events between ticks."""
+    gh = EventGhClient()
+    gh.prs = _labelled(*numbers)
+    return gh
 
 
 class StatusHerdrClient(RecordingHerdrClient):
@@ -1090,7 +972,7 @@ def _event_ticks(
     job: Job,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    gh: EventGhClient,
+    gh: FakeGitHub,
     client: RecordingHerdrClient,
 ) -> Any:
     """Register the job, then return a `tick(minute)` callable for later ticks."""
@@ -1170,54 +1052,22 @@ def test_github_event_refires_after_it_clears(
 
     tick(1)  # fires
     tick(2)  # same event: deduped
-    gh.numbers = []
+    gh.prs = []
     tick(3)  # cleared
-    gh.numbers = [7]
+    gh.prs = _labelled(7)
     tick(4)  # back: fires again
     assert _dispatched_numbers(client) == [7, 7]
 
 
-def test_real_pr_list_requests_labels(monkeypatch: pytest.MonkeyPatch) -> None:
-    """`prs:labels` matches on `labels`, so the real `gh pr list` must ask for them
-    (the fakes above always return labels, which hid their absence)."""
-    from herdr_routines.github import RealGhClient
-
-    seen: list[list[str]] = []
-
-    def _run(self: RealGhClient, argv: list[str]) -> tuple[int, str, str]:
-        seen.append(argv)
-        return 0, "[]", ""
-
-    monkeypatch.setattr(RealGhClient, "_run", _run)
-    RealGhClient().pr_list(owner="o", repo="r", state="open", limit=10)
-    fields = seen[0][seen[0].index("--json") + 1].split(",")
-    assert "labels" in fields
+def _issues(*numbers: int) -> list[Issue]:
+    return [issue(n, title=f"Issue {n}") for n in numbers]
 
 
-class ScriptedIssueGh(EventGhClient):
-    """EventGhClient whose `issues:opened` search returns whichever issues `numbers`
-    holds right now; `fail` makes the next poll raise, as an auth error would."""
-
-    def __init__(self, numbers: list[int]) -> None:
-        super().__init__(events=True)
-        self.numbers = numbers
-        self.fail = False
-
-    def graphql(self, query: str, **variables: str) -> dict[str, object]:
-        self._maybe_raise("graphql")
-        if self.fail:
-            raise RuntimeError("gh api graphql failed: rate limit exceeded")
-        nodes = [
-            {
-                "id": f"I_{n}",
-                "number": n,
-                "title": f"Issue {n}",
-                "author": {"login": self.user},
-                "labels": [],
-            }
-            for n in self.numbers
-        ]
-        return {"data": {"search": {"nodes": nodes}}}
+def ScriptedIssueGh(numbers: list[int]) -> FakeGitHub:
+    """`EventGhClient` whose issue search finds `numbers`."""
+    gh = EventGhClient()
+    gh.issues = _issues(*numbers)
+    return gh
 
 
 def _issue_job(repo: Path) -> Job:
@@ -1246,7 +1096,7 @@ def test_issues_opened_first_poll_adopts_open_issues_as_baseline(
     assert terminal.extra.get("gate") == "baseline"
     assert terminal.extra.get("last_seen_event_ids") == ["evt-issue-3", "evt-issue-4"]
 
-    gh.numbers = [3, 4, 5]
+    gh.issues = _issues(3, 4, 5)
     tick(2)
     assert _dispatched_numbers(client) == [5]
 
@@ -1262,9 +1112,9 @@ def test_issues_opened_failed_first_poll_does_not_count_as_baseline(
     client = RecordingHerdrClient()
     tick = _event_ticks(job, tmp_path, monkeypatch, gh, client)
 
-    gh.fail = True
+    gh.fail = {"open_issues"}
     tick(1)
-    gh.fail = False
+    gh.fail = set()
     tick(2)
     assert client.tab_creates == []
 
@@ -1281,7 +1131,7 @@ def test_issues_opened_empty_baseline_still_counts_as_polled(
     tick = _event_ticks(job, tmp_path, monkeypatch, gh, client)
 
     tick(1)
-    gh.numbers = [9]
+    gh.issues = _issues(9)
     tick(2)
     assert _dispatched_numbers(client) == [9]
 
@@ -1289,36 +1139,44 @@ def test_issues_opened_empty_baseline_still_counts_as_polled(
 # -- Same-repo PRs, trusted issue authors, head ref validation --------------------
 
 
-class _PrPollGh(EventGhClient):
-    """Serves `prs` on both PR read seams: `pr_list` (prs:labels) and the batched
-    `ci:failed` GraphQL read."""
+def _PrPollGh(prs: list[Json]) -> FakeGitHub:
+    """`EventGhClient` whose PR reads are what the real adapter makes of the payloads
+    `prs`, on both listings (prs:labels and ci:failed)."""
+    gh = EventGhClient()
+    wire = GhWire(prs=prs, aggregate="FAILURE")
 
-    def __init__(self, prs: list[dict[str, object]]) -> None:
-        super().__init__(events=True)
-        self.prs = prs
+    def open_prs() -> tuple[PullRequest, ...]:
+        return read_wire(wire, lambda real: real.open_prs(owner="o", repo="r"))
 
-    def pr_list(
-        self, *, owner: str, repo: str, state: str, limit: int
-    ) -> list[dict[str, object]]:
-        self._maybe_raise("pr_list")
-        return self.prs
+    def failed_ci() -> tuple[PullRequest, ...]:
+        return read_wire(
+            wire, lambda real: real.prs_with_failed_ci(owner="o", repo="r")
+        )
 
-    def graphql(self, query: str, **variables: str) -> dict[str, object]:
-        self._maybe_raise("graphql")
-        return {"data": {"repository": {"pullRequests": {"nodes": self.prs}}}}
+    def pull_request(*, number: int) -> PullRequestDetail:
+        return read_wire(
+            wire,
+            lambda real: real.pull_request(owner="o", repo="r", number=number),
+        )
+
+    gh.on |= {
+        "open_prs": open_prs,
+        "prs_with_failed_ci": failed_ci,
+        "pull_request": pull_request,
+    }
+    return gh
 
 
-def _poll_pr(number: int, **fields: object) -> dict[str, object]:
-    pr: dict[str, object] = {
+def _poll_pr(number: int, **fields: object) -> Json:
+    payload: Json = {
         "number": number,
         "title": f"PR {number}",
         "headRefName": f"feature-{number}",
         "author": {"login": "testuser"},
         "labels": [{"name": EVENT_LABEL}],
-        "statusCheckRollup": {"state": "FAILURE"},
+        "statusCheckRollup": [wire_check("ci", "FAILURE")],
     }
-    pr.update(fields)
-    return pr
+    return payload | fields
 
 
 @pytest.mark.parametrize("query", ["prs:labels", "ci:failed"])
@@ -1339,47 +1197,37 @@ def test_pr_events_only_come_from_same_repo_prs(query: str) -> None:
     assert [e.number for e in events] == [1]
 
 
-def test_ci_failed_query_requests_is_cross_repository() -> None:
-    gh = _PrPollGh([])
-    seen: list[str] = []
-    real_graphql = gh.graphql
+def _IssueAuthorsGh(
+    authors: dict[int, str | None],
+    *,
+    missing: frozenset[int] = frozenset(),
+    fail: tuple[str, ...] = (),
+) -> FakeGitHub:
+    """An `issues:opened` search whose issue N is authored by `authors[N]` (a login, or
+    None for a deleted account); an issue in `missing` has no `author` key at all. The
+    real adapter reads them, and `authors` is read again at each poll."""
+    gh = EventGhClient(user="owner", fail=fail)
 
-    def _graphql(query: str, **variables: str) -> dict[str, object]:
-        seen.append(query)
-        return real_graphql(query, **variables)
-
-    gh.graphql = _graphql  # type: ignore[method-assign]
-    check = GateCheck(kind="github_event", query="ci:failed", match={})
-    poll_github_event(gh, owner="o", repo="r", check=check)
-    assert "isCrossRepository" in seen[0]
-
-
-class _IssueAuthorsGh(EventGhClient):
-    """`issues:opened` search whose issue N is authored by `authors[N]` (a login, None
-    for a deleted account, or absent for a node with no `author` key at all)."""
-
-    def __init__(self, authors: dict[int, str | None], **kwargs: Any) -> None:
-        super().__init__(user="owner", **kwargs)
-        self.authors = authors
-        self.missing: set[int] = set()
-
-    def graphql(self, query: str, **variables: str) -> dict[str, object]:
-        self._maybe_raise("graphql")
-        nodes: list[dict[str, object]] = []
-        for n, login in self.authors.items():
-            node: dict[str, object] = {"number": n, "title": f"Issue {n}"}
-            if n not in self.missing:
+    def open_issues() -> tuple[Issue, ...]:
+        nodes: list[Json] = []
+        for n, login in authors.items():
+            node: Json = {"number": n, "title": f"Issue {n}", "labels": {"nodes": []}}
+            if n not in missing:
                 node["author"] = None if login is None else {"login": login}
             nodes.append(node)
-        return {"data": {"search": {"nodes": nodes}}}
+        wire = GhWire(issues=nodes)
+        return read_wire(wire, lambda real: real.open_issues(owner="o", repo="r"))
+
+    gh.on["open_issues"] = open_issues
+    return gh
 
 
 def test_issues_opened_without_author_match_only_fires_for_trusted_authors() -> None:
     """Without `match.author`, only issues from the trusted set fire: the configured
     logins (case-insensitive) plus the gh user. Anyone else, a deleted account and a
     node with no author are all dropped."""
-    gh = _IssueAuthorsGh({1: "owner", 2: "Alice", 3: "stranger", 4: None, 5: "alice"})
-    gh.missing = {5}
+    authors = {1: "owner", 2: "Alice", 3: "stranger", 4: None, 5: "alice"}
+    gh = _IssueAuthorsGh(authors, missing=frozenset({5}))
     check = GateCheck(kind="github_event", query="issues:opened", match={})
     events = poll_github_event(
         gh, owner="o", repo="r", check=check, trusted_review_authors=("alice",)
@@ -1401,7 +1249,7 @@ def test_issues_opened_explicit_author_match_stays_exact() -> None:
 
 
 def test_issues_opened_fails_closed_when_the_gh_user_is_unknown() -> None:
-    gh = _IssueAuthorsGh({1: "owner"}, raise_on={"api_user"})
+    gh = _IssueAuthorsGh({1: "owner"}, fail=("api_user",))
     check = GateCheck(kind="github_event", query="issues:opened", match={})
     with pytest.raises(RuntimeError):
         poll_github_event(gh, owner="o", repo="r", check=check)
@@ -1413,7 +1261,8 @@ def test_issues_opened_tick_uses_configured_trusted_authors(
     """`run_tick` hands the config's `trusted_review_authors` to the poll."""
     repo = _init_repo(tmp_path)
     job = _issue_job(repo)
-    gh = _IssueAuthorsGh({})
+    authors: dict[int, str | None] = {}
+    gh = _IssueAuthorsGh(authors)
     client = RecordingHerdrClient()
     monkeypatch.setenv("HERDR_PLUGIN_STATE_DIR", str(tmp_path / "state"))
     history_path = tmp_path / "state" / "history.jsonl"
@@ -1430,7 +1279,7 @@ def test_issues_opened_tick_uses_configured_trusted_authors(
         client=client,  # type: ignore[arg-type]
         now=t0 + timedelta(minutes=1),
     )
-    gh.authors = {7: "alice", 8: "stranger"}
+    authors |= {7: "alice", 8: "stranger"}
     run_tick(
         config,
         history_path,
@@ -1594,18 +1443,6 @@ def test_event_worktree_reuse_not_clean_does_not_consume_attempt(
     assert str(retained) in (blocked[0][1] or "")
 
 
-class _RelabelledGh(EventGhClient):
-    """PR #42 with a label that changes: each one is a new event on the same branch."""
-
-    label = EVENT_LABEL
-
-    def pr_list(
-        self, *, owner: str, repo: str, state: str, limit: int
-    ) -> list[dict[str, object]]:
-        [pr] = super().pr_list(owner=owner, repo=repo, state=state, limit=limit)
-        return [pr | {"labels": [{"name": self.label}]}]
-
-
 def _refusals(history_path: Path, job: Job) -> list[str]:
     return [
         str(_extra(r)["event_id"])
@@ -1652,13 +1489,15 @@ def test_each_event_on_a_dirty_worktree_is_reported_once(
 ) -> None:
     repo, _worktree = _dirty_event_worktree(tmp_path)
     job = _make_event_job(repo)
-    gh = _RelabelledGh()
+    # PR #42 with a label that changes: each one is a new event on the same branch.
+    gh = EventGhClient()
     client = RecordingHerdrClient()
     history_path, tick = _gated_ticks(job, tmp_path, monkeypatch, gh, client)
 
     for minute in (1, 2):
         tick(minute)
-    gh.label = "needs-docs"
+    assert gh.prs is not None
+    gh.prs = [replace(p, labels=("needs-docs",)) for p in gh.prs]
     for minute in (3, 4):
         tick(minute)
 
@@ -1679,35 +1518,21 @@ def test_each_event_on_a_dirty_worktree_is_reported_once(
 # here (`_gated_ticks` does not stub `subprocess`), so the gates see them.
 
 
-class _HeadShaGh(EventGhClient):
-    """EventGhClient whose `pr_view` also reports `headRefOid` — what
+def _HeadShaGh(shas: list[str]) -> FakeGitHub:
+    """`EventGhClient` whose event PR reports a head commit, which is what
     `enrich_event_detail` captures as the dispatch head for the settle gates.
-    `shas` is consumed one per `pr_view` call; once empty, the last sha repeats
+    `shas` is consumed one per `pull_request` read; once empty, the last sha repeats
     (a PR head does not move on its own)."""
+    gh = EventGhClient()
+    left, current = list(shas), [shas[0]]
 
-    def __init__(self, shas: list[str], **kwargs: Any) -> None:
-        super().__init__(**kwargs)
-        self.shas = list(shas)
-        self.current_sha = shas[0]
+    def pull_request(*, number: int) -> PullRequestDetail:
+        if left:
+            current[0] = left.pop(0)
+        return replace(_event_pr(gh.login), head_sha=current[0])
 
-    def _next_sha(self) -> str:
-        if self.shas:
-            self.current_sha = self.shas.pop(0)
-        return self.current_sha
-
-    def pr_view(self, *, owner: str, repo: str, number: int) -> dict[str, object]:
-        self.calls.append(f"pr_view:{number}")
-        if "pr_view" in self.raise_on:
-            raise RuntimeError("gh pr view failed")
-        if not self.events or number != EVENT_NUMBER:
-            return {}
-        return {
-            "statusCheckRollup": [{"name": "ci", "state": "SUCCESS"}],
-            "headRefName": EVENT_BRANCH,
-            "title": EVENT_TITLE,
-            "labels": [{"name": EVENT_LABEL}],
-            "headRefOid": self._next_sha(),
-        }
+    gh.on["pull_request"] = pull_request
+    return gh
 
 
 class _DirtyWorktreeClient(RecordingHerdrClient):
@@ -1739,54 +1564,29 @@ class _DirtyWorktreeClient(RecordingHerdrClient):
         return "idle"
 
 
-class _IssueOutcomeGh(ScriptedIssueGh):
-    """`issues:opened` search + the issue detail the `commented_or_linked` gate
-    reads: comment nodes and timeline cross-references for the polled issue, the
-    real GraphQL shapes (__typename / createdAt / source). Serves the issue shape
-    for any read that is not the `search(` poll."""
-
-    def __init__(
-        self,
-        numbers: list[int],
-        *,
-        comments: list[dict[str, object]],
-        cross_refs: list[dict[str, object]],
-    ) -> None:
-        super().__init__(numbers)
-        self.comments = comments
-        self.cross_refs = cross_refs
-
-    def graphql(self, query: str, **variables: str) -> dict[str, object]:
-        self._maybe_raise("graphql")
-        if "search(" not in query:
-            return {
-                "data": {
-                    "repository": {
-                        "issue": {
-                            "comments": {"nodes": list(self.comments)},
-                            "timelineItems": {"nodes": list(self.cross_refs)},
-                        }
-                    }
-                }
-            }
-        return super().graphql(query, **variables)
-
-    def pr_view(self, *, owner: str, repo: str, number: int) -> dict[str, object]:
-        self.calls.append(f"pr_view:{number}")
-        if "pr_view" in self.raise_on:
-            raise RuntimeError("gh pr view failed")
-        return {
-            "title": f"Linked {number}",
-            "headRefName": f"link-{number}",
-            "headRefOid": f"sha-{number}",
-        }
+def _IssueOutcomeGh(
+    numbers: list[int], *, comments: list[Json], cross_refs: list[Json]
+) -> FakeGitHub:
+    """`issues:opened` search + the issue detail the `commented_or_linked` gate reads:
+    comment nodes and timeline cross-references for the polled issue, the real GraphQL
+    shapes (__typename / createdAt / source), read by the real adapter."""
+    gh = ScriptedIssueGh(numbers)
+    detail = {
+        "comments": {"nodes": comments},
+        "timelineItems": {"nodes": cross_refs},
+    }
+    wire = GhWire(graphql_reply={"data": {"repository": {"issue": detail}}})
+    gh.activity = read_wire(
+        wire, lambda real: real.issue_activity(owner="test", repo="repo", number=9)
+    )
+    return gh
 
 
 def _gated_ticks(
     job: Job,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    gh: EventGhClient,
+    gh: FakeGitHub,
     client: RecordingHerdrClient,
 ) -> tuple[Path, Any]:
     """Register on one tick, then a `tick(minute)` callable for later ticks. Real
@@ -1973,8 +1773,8 @@ def test_prs_labels_event_worker_done_gates_pass(
 def _issue_ticks(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    gh: _IssueOutcomeGh,
-) -> tuple[Path, Any, _IssueOutcomeGh, Job]:
+    gh: FakeGitHub,
+) -> tuple[Path, Any, FakeGitHub, Job]:
     """The `issues:opened` shape: register, adopt an empty baseline on the first
     poll, return the `tick(minute)` callable, the fake (so the test can add the
     issue between polls) and the job."""
@@ -2008,7 +1808,7 @@ def test_issues_opened_event_worker_done_via_linked_pr(
     )
     history_path, tick, gh, job = _issue_ticks(tmp_path, monkeypatch, gh)
 
-    gh.numbers = [9]
+    gh.issues = _issues(9)
     tick(2)
 
     attempts = _gate_attempt_records(history_path, job.name)
@@ -2044,7 +1844,7 @@ def test_issues_opened_event_worker_done_via_comment(
     )
     history_path, tick, gh, job = _issue_ticks(tmp_path, monkeypatch, gh)
 
-    gh.numbers = [9]
+    gh.issues = _issues(9)
     tick(2)
 
     attempts = _gate_attempt_records(history_path, job.name)
@@ -2119,10 +1919,9 @@ def test_verify_event_worker_rejects_unmapped_query(tmp_path: Path) -> None:
     event = GithubEvent(
         event_id="evt-unknown",
         number=9,
-        title="Unknown",
+        title=AuthoredText(None, "Unknown"),
         head_ref=None,
         label=None,
-        payload={},
         is_issue=True,
     )
     with pytest.raises(ValueError, match="no settle gates defined"):
@@ -2223,12 +2022,12 @@ def test_event_that_clears_and_returns_during_the_wait_fires_afterwards(
 
     tick(1)  # 7 is handled
     client.walled = True
-    gh.numbers = [7, 8]
+    gh.prs = _labelled(7, 8)
     tick(2)  # 8 hits the wall
     client.walled = False
-    gh.numbers = [8]
+    gh.prs = _labelled(8)
     tick(3)  # 7 clears
-    gh.numbers = [7, 8]
+    gh.prs = _labelled(7, 8)
     tick(4)  # 7 is back
     assert _dispatched_numbers(client) == [7, 8]
 
@@ -2257,7 +2056,7 @@ def test_event_poll_outage_notifies_once(
 
     def set_outage(value: bool) -> None:
         if outage == "gh":
-            gh.raise_on = {"pr_list"} if value else set()
+            gh.fail = {"open_prs"} if value else set()
         else:
             down["now"] = value
 
@@ -2289,11 +2088,11 @@ def test_event_poll_outage_during_a_quota_wait_is_not_silent_the_second_time(
     client.walled = True
     tick(1)
     before = len(_failure_notifications(client))
-    gh.raise_on = {"pr_list"}
+    gh.fail = {"open_prs"}
     tick(2)
-    gh.raise_on = set()
+    gh.fail = set()
     assert "quota_wait" in tick(3)
-    gh.raise_on = {"pr_list"}
+    gh.fail = {"open_prs"}
     tick(4)
 
     assert _failure_notifications(client)[before:] == ["github_event_poll_failed"] * 2
@@ -2305,15 +2104,6 @@ def test_event_refused_before_a_worker_starts_takes_no_worker_slot(
     """With a cap of 1: an invalid head ref and a dirty worktree come first, and the third
     event still gets its worker; the fourth is left for a later tick."""
 
-    class BadRefGh(ScriptedEventGh):
-        def pr_list(
-            self, *, owner: str, repo: str, state: str, limit: int
-        ) -> list[dict[str, object]]:
-            prs = super().pr_list(owner=owner, repo=repo, state=state, limit=limit)
-            return [
-                {**pr, "headRefName": "-bad"} if pr["number"] == 7 else pr for pr in prs
-            ]
-
     repo = _init_repo(tmp_path)
     for number in (8, 9, 10):
         _git("branch", f"feature-{number}", cwd=repo)
@@ -2322,9 +2112,12 @@ def test_event_refused_before_a_worker_starts_takes_no_worker_slot(
     (held / "leftover.txt").write_text("edited, never committed\n")
     job = _make_event_job(repo)
     client = RecordingHerdrClient()
-    history_path, tick = _gated_ticks(
-        job, tmp_path, monkeypatch, BadRefGh([7, 8, 9, 10]), client
-    )
+    gh = ScriptedEventGh([])
+    gh.prs = [
+        replace(p, head_ref="-bad") if p.number == 7 else p
+        for p in _labelled(7, 8, 9, 10)
+    ]
+    history_path, tick = _gated_ticks(job, tmp_path, monkeypatch, gh, client)
 
     tick(1)
 
@@ -2452,12 +2245,12 @@ def test_quiet_poll_records_a_cleared_event_once(
     tick(5)
     fired = len(read_job(history, job.name))
 
-    gh.numbers = []
+    gh.prs = _labelled()
     tick(10)
     tick(15)
     cleared = read_job(history, job.name)[fired:]
     assert [(r.extra or {}).get("last_seen_event_ids") for r in cleared] == [[]]
 
-    gh.numbers = [7]
+    gh.prs = _labelled(7)
     tick(20)
     assert _dispatched_numbers(client) == [7, 7]

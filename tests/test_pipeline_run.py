@@ -25,7 +25,7 @@ import re
 import shutil
 import subprocess
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Final, cast
@@ -35,10 +35,14 @@ import pytest
 from herdr_routines import gates, pipeline_run, runner, tick
 from herdr_routines.gates import GATE_STAGE_CHOICES, PR_GATE_STAGES, gate3_test_names
 from herdr_routines.github import (
+    Comment,
     GhClient,
-    PostedBody,
+    GitHubError,
+    PullRequestDetail,
+    RealGhClient,
+    ReviewFeedback,
     ReviewRejectedError,
-    ReviewSearch,
+    TrustedAuthors,
 )
 from herdr_routines.herdr import HerdrClient, HerdrCliError, PromptWatchdogKilled
 from herdr_routines.pipeline_run import (
@@ -64,6 +68,8 @@ from herdr_routines.pipeline_watchdog import (
     validate_stage_sessions,
 )
 from herdr_routines.ps import TOTAL_PIPELINE_STAGES
+from tests.fake_github import FakeGitHub
+from tests.gh_wire import GhWire, read_wire, wire_pr
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -455,13 +461,12 @@ RED_CHECK: dict[str, Any] = GREEN_CHECK | {"conclusion": "FAILURE"}
 
 
 class FakeGh:
-    """GhClient-shaped fake: only the two calls stage 4 and gate 4/5/6 make."""
+    """GitHub as the stage loop sees it: one PR whose state a test changes mid-run, held
+    as the raw payloads the real adapter parses. `client` is the `GhClient` over it."""
 
     def __init__(self, *, pr_number: int = 42, head_ref: str = BRANCH) -> None:
         self.pr_number = pr_number
         self.head_ref = head_ref
-        self.created: list[dict[str, Any]] = []
-        self.viewed: list[int] = []
         # What `pr_review_create` posted, and what gate 6 then reads back: the review
         # bodies (`reviews`) and the inline comments (`inline_comments`).
         self.reviews: list[dict[str, Any]] = []
@@ -473,69 +478,69 @@ class FakeGh:
         # One error per failing `pr_review_create` call, in order; then calls succeed.
         self.review_post_errors: list[str] = []
         self.head_sha = HEAD_SHA
-        # The bare origin, so `pr_view` reports the branch's real head as GitHub does,
+        # The bare origin, so a PR read reports the branch's real head as GitHub does,
         # and `head_sha` only until the branch is pushed.
         self.origin: Path | None = None
         self.checks: list[dict[str, Any]] = [GREEN_CHECK]
         self.pr_view_error: str | None = None
-        self.labels_added: list[tuple[int, str]] = []
         self.label_error: str | None = None
         # The shape a PR with no review feedback returns. It answers both gate 7's
         # thread query and stage 7's review-feedback pre-fetch; a response without the
         # `pullRequest` object would (rightly) fail stage 7 closed.
-        self.threads: dict[str, Any] = {
-            "data": {
-                "repository": {
-                    "pullRequest": {
-                        "reviewThreads": {"nodes": []},
-                        "reviews": {"nodes": []},
-                    }
-                }
-            }
-        }
-        # What stage 7's review-feedback query gets instead of `threads`: a response
-        # to return, or an exception to raise. None = `threads`, like every other query.
+        self.threads: dict[str, Any] = _feedback_payload()
+        # What the first feedback read (stage 7's, made before its worker starts) gets
+        # instead of `threads`: a response to return, or an exception to raise. None =
+        # `threads`, like every later read.
         self.feedback: dict[str, Any] | Exception | None = None
+        self._feedback_read = False
         self.api_user_error: str | None = None
         # How many `api_user` calls succeed before `api_user_error` applies: gate 6
         # resolves the gh user before stage 7 does.
         self.api_user_ok_calls = 0
         # Set to make gate 5's inline-comment fetch fail the way an expired token does.
         self.inline_comments_error: str | None = None
+        self.client = FakeGitHub(
+            login="tester",
+            created_pr=pr_number,
+            on={
+                "api_user": self._api_user,
+                "pull_request": self._pull_request,
+                "comments": self._comments,
+                "inline_comments": self._inline_comments,
+                "review_feedback": self._review_feedback,
+                "pr_review_create": self._pr_review_create,
+                "pr_add_label": self._pr_add_label,
+            },
+        )
 
-    def api_user(self) -> str:
+    @property
+    def created(self) -> list[dict[str, Any]]:
+        return self.client.created
+
+    @property
+    def labels_added(self) -> list[tuple[int, str]]:
+        return self.client.labels_added
+
+    def _api_user(self) -> str:
         if self.api_user_error is not None:
             if self.api_user_ok_calls <= 0:
-                raise RuntimeError(self.api_user_error)
+                raise GitHubError(self.api_user_error)
             self.api_user_ok_calls -= 1
         return "tester"
 
-    def pr_create(
-        self, *, owner: str, repo: str, branch: str, title: str, body: str
-    ) -> int:
-        self.created.append(
-            {
-                "owner": owner,
-                "repo": repo,
-                "branch": branch,
-                "title": title,
-                "body": body,
-            }
-        )
-        return self.pr_number
-
-    def pr_view(self, *, owner: str, repo: str, number: int) -> dict[str, object]:
-        self.viewed.append(number)
+    def _pull_request(self, *, number: int) -> PullRequestDetail:
         if self.pr_view_error is not None:
-            raise RuntimeError(self.pr_view_error)
-        return {
-            "state": "OPEN",
-            "url": f"https://github.com/{owner}/{repo}/pull/{number}",
-            "headRefName": self.head_ref,
-            "headRefOid": self._origin_head() or self.head_sha,
-            "statusCheckRollup": self.checks,
-            "reviews": self.reviews,
-        }
+            raise GitHubError(self.pr_view_error)
+        payload = wire_pr(
+            number,
+            headRefName=self.head_ref,
+            headRefOid=self._origin_head() or self.head_sha,
+            statusCheckRollup=self.checks,
+        )
+        return read_wire(
+            GhWire(prs=[payload]),
+            lambda gh: gh.pull_request(owner="o", repo="r", number=number),
+        )
 
     def _origin_head(self) -> str | None:
         if self.origin is None:
@@ -549,43 +554,32 @@ class FakeGh:
         )
         return proc.stdout.strip() or None
 
-    def graphql(self, query: str, **variables: str) -> dict[str, object]:
-        if query == pipeline_run.REVIEW_FEEDBACK_QUERY and self.feedback is not None:
-            if isinstance(self.feedback, Exception):
-                raise self.feedback
-            return self.feedback
-        return self.threads
+    def _comments(self, *, owner: str, repo: str, number: int) -> tuple[Comment, ...]:
+        if self.pr_view_error is not None:
+            raise GitHubError(self.pr_view_error)
+        return read_wire(
+            GhWire(prs=[wire_pr(number, reviews=self.reviews)]),
+            lambda gh: gh.comments(owner=owner, repo=repo, number=number),
+        )
 
-    # The rest of the GhClient protocol: nothing on the stage-loop path calls these.
-
-    def pr_list(
-        self, *, owner: str, repo: str, state: str, limit: int
-    ) -> list[dict[str, object]]:
-        raise NotImplementedError
-
-    def commit_check_runs(
-        self, *, owner: str, repo: str, sha: str
-    ) -> list[dict[str, object]]:
-        raise NotImplementedError
-
-    def pr_review_comments(
-        self, *, owner: str, repo: str, number: int
-    ) -> list[dict[str, object]]:
+    def _inline_comments(self, *, number: int) -> tuple[Comment, ...]:
         if self.inline_comments_error is not None:
-            raise RuntimeError(self.inline_comments_error)
-        return self.inline_comments
+            raise GitHubError(self.inline_comments_error)
+        return read_wire(
+            GhWire(inline=self.inline_comments),
+            lambda gh: gh.inline_comments(owner="o", repo="r", number=number),
+        )
 
-    def pr_remove_label(
-        self, *, owner: str, repo: str, number: int, label: str
-    ) -> None:
-        raise NotImplementedError
+    def _review_feedback(self, *, number: int) -> ReviewFeedback:
+        reply: dict[str, Any] | Exception = self.threads
+        if self.feedback is not None and not self._feedback_read:
+            reply = self.feedback
+        self._feedback_read = True
+        if isinstance(reply, Exception):
+            raise reply
+        return _read_feedback(reply, number=number)
 
-    def pr_add_label(self, *, owner: str, repo: str, number: int, label: str) -> None:
-        if self.label_error is not None:
-            raise RuntimeError(self.label_error)
-        self.labels_added.append((number, label))
-
-    def pr_review_create(
+    def _pr_review_create(
         self,
         *,
         owner: str,
@@ -593,37 +587,28 @@ class FakeGh:
         number: int,
         commit_id: str,
         body: str,
-        comments: Sequence[Mapping[str, object]],
+        comments: list[dict[str, Any]],
     ) -> None:
         self.posted.append(
             {
                 "number": number,
                 "commit_id": commit_id,
                 "body": body,
-                "comments": [dict(c) for c in comments],
+                "comments": comments,
             }
         )
         if self.review_post_errors:
             message = self.review_post_errors.pop(0)
-            raise (ReviewRejectedError if "422" in message else RuntimeError)(message)
+            raise (ReviewRejectedError if "422" in message else GitHubError)(message)
         author = {"login": self.poster_login}
         self.reviews.append({"author": author, "body": body})
         self.inline_comments.extend(
             {"user": author, "body": c["body"]} for c in comments
         )
 
-    # kind: review (issue 055) members of the GhClient protocol; the pipeline never
-    # calls them.
-    def search_prs(self, modes: Sequence[str], limit: int = 100) -> ReviewSearch | None:
-        return ReviewSearch(prs=())
-
-    def pr_review_bodies(
-        self, *, owner: str, repo: str, number: int
-    ) -> list[PostedBody] | None:
-        return []
-
-    def repo_info(self, *, owner: str, repo: str) -> dict[str, object] | None:
-        return None
+    def _pr_add_label(self, *, number: int, label: str) -> None:
+        if self.label_error is not None:
+            raise GitHubError(self.label_error)
 
 
 class PipelineFixture:
@@ -744,7 +729,7 @@ def _run(
         prompts_dir=prepared.prompts_dir,
         failure_markers=("Free usage exceeded",),
         client=client,  # type: ignore[arg-type]
-        gh=gh,
+        gh=gh.client,
         heartbeat_dir=prepared.heartbeat_dir,
         runner=_git_runner,
         session_export=session_export,
@@ -790,7 +775,7 @@ def test_pipeline_run_records_real_stage_sessions(prepared: PipelineFixture) -> 
         report=prepared.report,
         prompts_dir=prepared.prompts_dir,
         client=orphan,  # type: ignore[arg-type]
-        gh=FakeGh(),
+        gh=FakeGh().client,
         heartbeat_dir=prepared.heartbeat_dir,
         runner=_git_runner,
     )
@@ -1921,7 +1906,7 @@ def test_pipeline_run_never_raises_on_a_broken_state_file(tmp_path: Path) -> Non
         report=tmp_path / "reports" / f"pipeline-{RUN_ID}.md",
         prompts_dir=REPO_ROOT / "docs" / "pipeline" / "stages",
         client=_client(),  # type: ignore[arg-type]
-        gh=FakeGh(),
+        gh=FakeGh().client,
         runner=_git_runner,
     )
 
@@ -2556,7 +2541,9 @@ def test_a_check_that_exits_while_being_killed_is_still_a_timeout(
 # Stage 7: review feedback is fetched and filtered to trusted authors in code
 # ---------------------------------------------------------------------------
 
-TRUSTED_FEEDBACK = frozenset({"tester", "copilot-pull-request-reviewer"})
+TRUSTED_FEEDBACK = TrustedAuthors.of(
+    ["copilot-pull-request-reviewer"], viewer_login="tester"
+)
 
 
 def _review_thread(
@@ -2607,7 +2594,10 @@ def _feedback_payload(
         "data": {
             "repository": {
                 "pullRequest": {
-                    "reviewThreads": {"nodes": list(threads)},
+                    "reviewThreads": {
+                        "pageInfo": {"hasNextPage": False},
+                        "nodes": list(threads),
+                    },
                     "reviews": {"nodes": list(reviews)},
                 }
             }
@@ -2615,8 +2605,12 @@ def _feedback_payload(
     }
 
 
-def _pull_request(payload: dict[str, Any]) -> dict[str, Any]:
-    return payload["data"]["repository"]["pullRequest"]
+def _read_feedback(payload: dict[str, Any], *, number: int = 42) -> ReviewFeedback:
+    """What the real adapter makes of the review-feedback reply `payload`."""
+    return read_wire(
+        GhWire(graphql_reply=payload),
+        lambda gh: gh.review_feedback(owner="o", repo="r", number=number),
+    )
 
 
 def test_render_review_feedback_keeps_only_trusted_actionable_items() -> None:
@@ -2639,7 +2633,9 @@ def test_render_review_feedback_keeps_only_trusted_actionable_items() -> None:
         ],
     )
 
-    items = pipeline_run._trusted_review_items(_pull_request(payload), TRUSTED_FEEDBACK)
+    items = pipeline_run._trusted_review_items(
+        _read_feedback(payload), TRUSTED_FEEDBACK
+    )
     rendered = pipeline_run._render_review_feedback(items)
 
     for kept in ("OWNER THREAD", "COPILOT THREAD", "OUTDATED THREAD", "OWNER REVIEW"):
@@ -2681,7 +2677,9 @@ def test_render_review_feedback_says_so_when_nothing_remains() -> None:
         threads=[_review_thread("drive-by", "UNTRUSTED THREAD")],
         reviews=[_review("drive-by", "UNTRUSTED REVIEW")],
     )
-    items = pipeline_run._trusted_review_items(_pull_request(payload), TRUSTED_FEEDBACK)
+    items = pipeline_run._trusted_review_items(
+        _read_feedback(payload), TRUSTED_FEEDBACK
+    )
     assert items == []
     assert (
         pipeline_run._render_review_feedback(items)
@@ -2738,7 +2736,7 @@ def test_stage_7_prompt_states_when_there_is_no_trusted_feedback(
 @pytest.mark.parametrize(
     "failure",
     [
-        RuntimeError("gh api graphql failed: HTTP 401"),
+        GitHubError("gh api graphql failed: HTTP 401"),
         {},  # undecodable gh output comes back as an empty mapping
         {"data": {}},
         {"data": {"repository": {"pullRequest": None}}},
@@ -2964,26 +2962,29 @@ def test_an_unconfirmed_final_ci_check_is_reported_and_does_not_fail_the_run(
 def test_stage_7_is_not_started_when_the_ci_status_cannot_be_read(
     prepared: PipelineFixture, answer: str
 ) -> None:
-    class GhLostAfterGate6(FakeGh):
-        """Gate 6 reads the PR, then its inline comments; every later view fails, or
-        comes back empty as undecodable `gh` output does."""
+    # Gate 6 reads the PR, then its inline comments; every later view fails, or comes
+    # back empty as undecodable `gh` output does.
+    gh = FakeGh()
+    lost = False
 
-        lost = False
+    def pull_request(*, number: int) -> PullRequestDetail:
+        if not lost:
+            return gh._pull_request(number=number)
+        if answer == "error":
+            raise GitHubError("gh pr view failed: HTTP 502")
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(RealGhClient, "_run", lambda *_a, **_kw: (0, "", ""))
+            return RealGhClient().pull_request(owner="o", repo="r", number=number)
 
-        def pr_view(self, *, owner: str, repo: str, number: int) -> dict[str, object]:
-            if not self.lost:
-                return super().pr_view(owner=owner, repo=repo, number=number)
-            if answer == "error":
-                raise RuntimeError("gh pr view failed: HTTP 502")
-            return {}
+    def inline_comments(*, number: int) -> tuple[Comment, ...]:
+        nonlocal lost
+        lost = True
+        return gh._inline_comments(number=number)
 
-        def pr_review_comments(
-            self, *, owner: str, repo: str, number: int
-        ) -> list[dict[str, object]]:
-            self.lost = True
-            return super().pr_review_comments(owner=owner, repo=repo, number=number)
+    gh.client.on["pull_request"] = pull_request
+    gh.client.on["inline_comments"] = inline_comments
 
-    outcome, client, _gh = _run(prepared, gh=GhLostAfterGate6())
+    outcome, client, _gh = _run(prepared, gh=gh)
 
     assert outcome.reason == "ci_status_unavailable", outcome
     assert outcome.stage == 7

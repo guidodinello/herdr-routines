@@ -167,13 +167,6 @@ def folded_body(review: Review) -> str:
     return f"{review.body}\n\n#### Findings\n\n{items}"
 
 
-def _has_label(view: dict[str, object], label: str) -> bool:
-    labels = view.get("labels")
-    return isinstance(labels, list) and any(
-        isinstance(entry, dict) and entry.get("name") == label for entry in labels
-    )
-
-
 def publish_review(
     gh: GhClient,
     *,
@@ -202,12 +195,11 @@ def publish_review(
     review = with_marker(read_review_file(review_file), ensure_marker)
 
     try:
-        view: object = gh.pr_view(owner=owner, repo=repo, number=number)
+        pr = gh.pull_request(owner=owner, repo=repo, number=number)
     except (RuntimeError, OSError) as e:
         raise ReviewPublishError("review_post_failed", str(e)) from e
-    pr = view if isinstance(view, dict) else {}
-    head = pr.get("headRefOid")
-    if not (isinstance(head, str) and _HEAD_SHA_RE.fullmatch(head)):
+    head = pr.head_sha
+    if head is None or not _HEAD_SHA_RE.fullmatch(head):
         raise ReviewPublishError(
             "review_post_failed", f"PR head SHA unreadable: {head!r}"
         )
@@ -258,7 +250,7 @@ def publish_review(
     except (RuntimeError, OSError) as e:
         label_added = False
         notes.append(f"could not add `{reviewed_label}`: {e}")
-    if clear_label is not None and _has_label(pr, clear_label):
+    if clear_label is not None and clear_label in (pr.labels or ()):
         try:
             gh.pr_remove_label(owner=owner, repo=repo, number=number, label=clear_label)
         except (RuntimeError, OSError) as e:

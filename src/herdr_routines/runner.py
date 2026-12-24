@@ -17,7 +17,7 @@ from herdr_routines.config import (
     OPENCODE_KIND,
     Job,
 )
-from herdr_routines.github import GhClient, RealGhClient
+from herdr_routines.github import GhClient, RealGhClient, TrustedAuthors
 from herdr_routines.herdr import (
     AGENT_STATUS_BLOCKED,
     AGENT_STATUS_UNKNOWN,
@@ -602,7 +602,7 @@ class TargetPlacement:
     report_path: Path
     review_file: Path | None = None
     marker: str | None = None
-    trusted_authors: frozenset[str] | None = None
+    trusted_authors: TrustedAuthors | None = None
 
 
 @dataclass(frozen=True, slots=True)
