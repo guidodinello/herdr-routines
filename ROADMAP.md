@@ -288,6 +288,38 @@ considered met). One-liner index; full detail in the issue file.
 - **Move the Pi's review job prompts to the review-file contract** — since #332 a host prompt
   that posts its own review fails every run with `review_file_invalid`. →
   [`103`](docs/process/issues/103-pi-review-prompts-file-contract.md)
+- **Retry cap for every job kind** — only routines respect `retry_attempts`; gated, audit and
+  pipeline jobs run again on every tick while a failure lasts. →
+  [`104`](docs/process/issues/104-retry-cap-non-routine-kinds.md)
+- **Honest outcomes for gated jobs** — a quota outage uses up a PR's fix attempts for good,
+  some failures never notify, and the summary can contradict the record. →
+  [`105`](docs/process/issues/105-gated-outcomes-and-attempt-budget.md)
+- **`babysit-prs` and failed Actions checks** — it reads a field that Actions checks do not
+  have, so red CI looks healthy; gate 7 also asks for replies to threads stage 7 never saw. →
+  [`106`](docs/process/issues/106-failed-actions-checks-unseen.md)
+- **One owner for a pipeline run after a reboot** — the tick files it as failed and the
+  watchdog then resumes it. →
+  [`107`](docs/process/issues/107-pipeline-run-after-reboot.md)
+- **Digest and `status` against the tick** — a healthy pipeline is listed as missed, and event
+  jobs show as due. →
+  [`108`](docs/process/issues/108-digest-status-due-and-running.md)
+- **One module that runs an agent in a pane** — five copies today; `fallback_model` starts to
+  work for gated and audit jobs. →
+  [`109`](docs/process/issues/109-agent-run-module.md)
+- **One module for facts read from GitHub** — seven modules parse the same payloads by their
+  own rules. →
+  [`110`](docs/process/issues/110-github-facts-module.md)
+- **One module for a pipeline run's state** — `state.json` is parsed in eight places. →
+  [`111`](docs/process/issues/111-pipeline-run-state-module.md)
+- **One answer to whether a job is due and how long it may run** — the tick, the digest,
+  `status` and `list` each work it out. →
+  [`112`](docs/process/issues/112-due-and-run-limits-module.md)
+- **One module for how a run ends** — record, notification, retry and attempt count are decided
+  again in 67 places. →
+  [`113`](docs/process/issues/113-run-endings-module.md)
+- **Job types apart from the config parser** — `config.py` holds both, and the rules of
+  `validate` live in the CLI. →
+  [`114`](docs/process/issues/114-config-types-and-validate-rules.md)
 
 ## Later
 
