@@ -1,5 +1,6 @@
 import functools
 import os
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, cast
@@ -117,6 +118,32 @@ def _hermetic_git_config(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+
+# The longest real `time.sleep` a test may ask for. Lock and timeout tests poll in
+# fractions of a second; the production intervals (1 s and up) are what this refuses.
+LONGEST_REAL_SLEEP_S = 0.5
+
+
+@pytest.fixture(autouse=True)
+def _no_long_real_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail a test that sleeps for real, instead of letting it wait.
+
+    Autouse for the same reason as `_hermetic_tmp_diagnosis`: a test that forgets to
+    shorten a polling interval still passes, only slowly. One left the readiness poll at
+    its default and waited out the whole 30 s `start_timeout_ms`, a fifth of the suite.
+    """
+    real_sleep = time.sleep
+
+    def sleep(seconds: float) -> None:
+        if seconds > LONGEST_REAL_SLEEP_S:
+            pytest.fail(
+                f"the code under test slept {seconds} s for real: shorten the interval "
+                "it polls with (for example `runner.READY_POLL_INTERVAL_S`)"
+            )
+        real_sleep(seconds)
+
+    monkeypatch.setattr(time, "sleep", sleep)
 
 
 @pytest.fixture(autouse=True)
