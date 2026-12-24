@@ -97,7 +97,9 @@ class AuthoredText:
         return self._text if trusted.trusts(self.author) else None
 
     def text_from_anyone(self) -> str:
-        """The text whoever wrote it. Never for a prompt or an eligibility decision."""
+        """The text whoever wrote it. Never for a prompt or an eligibility decision,
+        unless the job's `match.author` names that author: that is the owner's own
+        decision to act on them."""
         return self._text
 
 

@@ -961,11 +961,11 @@ def event_title(
     match_author: str | None,
     trusted_review_authors: Iterable[str],
 ) -> str | None:
-    """The event's title, if the worker's prompt may carry it: the check names its author
-    with `match.author`, the author is trusted, or it is an issue (the poll applied that
-    rule already). None otherwise, and when the viewer cannot be read."""
-    named = match_author is not None and event.title.author == match_author
-    if event.is_issue or named:
+    """The event's title, if the worker's prompt may carry it: it is an issue or the
+    check names an author with `match.author` (the poll applied either rule already, and
+    a PR's author never changes), or the author is trusted. None otherwise, and when the
+    viewer cannot be read."""
+    if event.is_issue or match_author is not None:
         return event.title.text_from_anyone()
     try:
         viewer = gh.api_user()

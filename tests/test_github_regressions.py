@@ -370,3 +370,18 @@ def test_a_new_issue_left_over_the_cap_is_not_taken_for_backlog(
     tick(3)
 
     assert _dispatched_numbers(client) == [11, 10]
+
+
+def test_a_bot_the_check_names_keeps_its_title(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The poll names the bot `dependabot`, `gh pr view` names it `app/dependabot`."""
+    bot = {"login": "dependabot", "is_bot": True}
+    pr = wire_pr(7, author=bot, statusCheckRollup=RED)
+    GhWire(prs=[pr], aggregate="FAILURE").install(monkeypatch)
+
+    (prompt,) = _event_prompts(
+        tmp_path, monkeypatch, "ci:failed", {"author": bot["login"]}
+    )
+
+    assert "Title: Title of PR 7" in _lines(prompt)

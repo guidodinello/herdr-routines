@@ -21,7 +21,7 @@ _Avoid_: allowed user, maintainer
 
 **Authored text**:
 Text somebody wrote on GitHub (a title, a comment, a review). Only a **Trusted author**'s
-reaches an unattended agent's prompt.
+reaches an unattended agent's prompt, or that of the author a job's `match.author` names.
 _Avoid_: user input, content
 
 **Check**:

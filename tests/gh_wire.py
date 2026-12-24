@@ -122,6 +122,11 @@ class GhWire:
 
     def _fields(self, pr: Json, argv: list[str]) -> Json:
         wanted = argv[argv.index("--json") + 1].split(",")
+        author = pr["author"]
+        assert isinstance(author, dict)
+        if author.get("is_bot"):
+            # `gh` spells an app's login `app/<name>`, GraphQL just `<name>`.
+            pr = pr | {"author": author | {"login": f"app/{author['login']}"}}
         return {name: pr[name] for name in wanted if name in pr}
 
     def _threads(self, argv: list[str]) -> list[Json]:
@@ -162,7 +167,10 @@ class GhWire:
         author = pr["author"]
         assert isinstance(author, dict)
         return pr | {
-            "author": {"__typename": "User", "login": author["login"]},
+            "author": {
+                "__typename": "Bot" if author.get("is_bot") else "User",
+                "login": author["login"],
+            },
             "labels": {"nodes": pr["labels"]},
             "statusCheckRollup": {
                 "state": self.aggregate,
