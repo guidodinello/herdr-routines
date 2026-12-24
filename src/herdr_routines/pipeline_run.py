@@ -53,6 +53,7 @@ from logger import get_logger
 from herdr_routines import pipeline_state
 from herdr_routines.agent_run import (
     DEFAULT_FAILURE_MARKERS,
+    FALLBACK_PREAMBLE,
     NewTab,
     StartFailed,
     not_ready_message,
@@ -1555,17 +1556,6 @@ def _start_and_prompt(
         _close_pane(client, pane_id)
         raise _Abort("stage_prompt_failed", detail=str(e)) from e
     return pane_id, status
-
-
-# Prepended to a stage's prompt when it is retried in a fresh session on
-# `StageSpec.fallback_model`. The failed model may have left edits or commits in the
-# shared worktree, and the new session has no memory of them.
-FALLBACK_PREAMBLE = (
-    "A previous attempt at this task, on a different model, failed with a provider "
-    "error or ran out of quota part-way through. It may have left work in this "
-    "worktree: check `git status`, `git diff` and `git log` first, keep what is "
-    "correct, and finish the task below exactly as instructed."
-)
 
 
 # opencode 2 types a provider-side failure `provider.<kind>` (`provider.free-limit`,

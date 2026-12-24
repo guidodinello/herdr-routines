@@ -13,6 +13,7 @@ import pytest
 
 from herdr_routines import agent_run
 from herdr_routines.agent_run import (
+    FALLBACK_PREAMBLE,
     AgentEnd,
     AgentTask,
     KeepPane,
@@ -22,6 +23,7 @@ from herdr_routines.agent_run import (
     StartFailed,
     not_ready_message,
     run_agent,
+    run_agent_with_fallback,
     start_agent,
 )
 from herdr_routines.config import Job
@@ -784,3 +786,224 @@ def test_run_agent_returns_when_a_wind_up_call_fails(
     assert end.pane_id == "w1:p1"
     assert end.kind in ("blocked", "settled")
     assert client.calls[-1] == "close"
+
+
+# -- the fallback model ----------------------------------------------------------------
+
+
+class TwoRuns(FakeHerdr):
+    """A FakeHerdr whose every new pane behaves as the next of `runs`, and whose prompts
+    take `prompt_s` of the clock it is given."""
+
+    def __init__(
+        self,
+        *runs: dict[str, Any],
+        clock: list[float] | None = None,
+        prompt_s: float = 0.0,
+    ) -> None:
+        super().__init__()
+        self.runs = list(runs)
+        self.clock = clock
+        self.prompt_s = prompt_s
+
+    def _open(self, how: str, **kwargs: Any) -> str:
+        for name, value in self.runs.pop(0).items():
+            setattr(self, name, value)
+        return super()._open(how, **kwargs)
+
+    def agent_prompt_wait_with_watchdog(self, **kwargs: Any) -> str | None:
+        if self.clock is not None:
+            self.clock[0] += self.prompt_s
+        return super().agent_prompt_wait_with_watchdog(**kwargs)
+
+
+def _killed() -> dict[str, Any]:
+    return {"status": PromptWatchdogKilled("killed", marker=WALL, screen_text=WALL)}
+
+
+_SETTLED_ON_WALL: dict[str, Any] = {"status": "idle", "screen": WALL}
+_WORKED: dict[str, Any] = {"status": "idle", "screen": "all done"}
+
+
+def _two_models(tmp_path: Path, **overrides: Any) -> AgentTask:
+    job = _job(tmp_path, model="vendor/first", fallback_model="vendor/second")
+    return _task(tmp_path, job=job, **overrides)
+
+
+def _fall_back(
+    client: FakeHerdr,
+    task: AgentTask,
+    already_done: Callable[[AgentEnd], bool] | None = None,
+) -> AgentEnd:
+    return run_agent_with_fallback(
+        cast(HerdrClient, client), task, already_done=already_done
+    )
+
+
+@pytest.mark.parametrize(
+    "first", [_killed(), _SETTLED_ON_WALL], ids=["killed", "settled"]
+)
+def test_a_quota_wall_runs_the_agent_once_more_on_the_fallback_model(
+    tmp_path: Path, first: dict[str, Any]
+) -> None:
+    client = TwoRuns(first, _WORKED)
+
+    end = _fall_back(client, _two_models(tmp_path))
+
+    assert (end.kind, end.fallback_model, end.error) == (
+        "settled",
+        "vendor/second",
+        None,
+    )
+    assert [start["model"] for start in client.started] == [
+        "vendor/first",
+        "vendor/second",
+    ]
+    assert client.opened[0] == client.opened[1]
+    assert client.prompts == ["do the thing", f"{FALLBACK_PREAMBLE}\n\ndo the thing"]
+    assert client.timeouts[1] <= client.timeouts[0]
+    # The first pane is closed before the second opens, and the wall's screen is kept.
+    assert client.calls.index("close") < client.calls.index("tab_create", 1)
+    assert _tail(tmp_path).read_text() == WALL
+    assert (tmp_path / "a-1-fallback.tail.txt").read_text() == "all done"
+
+
+@pytest.mark.parametrize(
+    ("model", "fallback_model", "first"),
+    [
+        ("vendor/first", None, _killed()),
+        ("vendor/first", "vendor/first", _killed()),
+        ("vendor/first", "vendor/second", {"status": "blocked"}),
+    ],
+    ids=["no_fallback", "same_model", "not_a_wall"],
+)
+def test_runs_that_get_no_second_agent(
+    tmp_path: Path, model: str, fallback_model: str | None, first: dict[str, Any]
+) -> None:
+    client = TwoRuns(first, _WORKED)
+    job = _job(tmp_path, model=model, fallback_model=fallback_model)
+
+    end = _fall_back(client, _task(tmp_path, job=job))
+
+    assert len(client.started) == 1
+    assert end.fallback_model is None
+
+
+@pytest.mark.parametrize(
+    ("timeout_ms", "first_takes_ms", "second_timeout_ms"),
+    [
+        (1_000_000, 600_000, 400_000),
+        (1_000_000, 701_000, None),
+        # A limit of five seconds is shorter than any fixed floor would be.
+        (5_000, 2_000, 3_000),
+        (5_000, 3_000, None),
+    ],
+    ids=["enough", "too_late", "short_job", "short_job_too_late"],
+)
+def test_both_agents_share_one_time_limit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    timeout_ms: int,
+    first_takes_ms: int,
+    second_timeout_ms: int | None,
+) -> None:
+    clock = [0.0]
+    monkeypatch.setattr("herdr_routines.agent_run.time.monotonic", lambda: clock[0])
+    client = TwoRuns(_killed(), _WORKED, clock=clock, prompt_s=first_takes_ms / 1000)
+
+    end = _fall_back(client, _two_models(tmp_path, timeout_ms=timeout_ms))
+
+    if second_timeout_ms is None:
+        assert (end.kind, len(client.started)) == ("quota", 1)
+    else:
+        assert client.timeouts == [timeout_ms, second_timeout_ms]
+
+
+@pytest.mark.parametrize(("done", "starts"), [(True, 1), (False, 2)])
+def test_a_finished_agent_that_already_did_the_work_gets_no_second_one(
+    tmp_path: Path, done: bool, starts: int
+) -> None:
+    client = TwoRuns(_SETTLED_ON_WALL, _WORKED)
+    asked: list[AgentEnd] = []
+
+    def already_done(end: AgentEnd) -> bool:
+        asked.append(end)
+        return done
+
+    end = _fall_back(client, _two_models(tmp_path), already_done)
+
+    assert len(client.started) == starts
+    assert [e.kind for e in asked] == ["quota"]
+    assert end.kind == ("quota" if done else "settled")
+
+
+def test_an_agent_the_wall_stopped_is_not_asked_about(tmp_path: Path) -> None:
+    client = TwoRuns(_killed(), _WORKED)
+
+    end = _fall_back(client, _two_models(tmp_path), lambda _end: pytest.fail("asked"))
+
+    assert end.fallback_model == "vendor/second"
+
+
+def test_the_first_agents_proof_file_is_removed(tmp_path: Path) -> None:
+    """Left behind, it would hide a second wall."""
+    (tmp_path / "proof.md").write_text("half a report")
+    client = TwoRuns(_killed(), _SETTLED_ON_WALL)
+
+    end = _fall_back(client, _two_models(tmp_path))
+
+    assert (end.kind, end.finished) == ("quota", True)
+    assert not (tmp_path / "proof.md").exists()
+
+
+def test_a_proof_file_that_cannot_be_removed_keeps_the_wall(tmp_path: Path) -> None:
+    (tmp_path / "proof.md").mkdir()
+    client = TwoRuns(_killed(), _WORKED)
+
+    end = _fall_back(client, _two_models(tmp_path))
+
+    assert (end.kind, len(client.started)) == ("quota", 1)
+
+
+@pytest.mark.parametrize(
+    ("second", "kind"),
+    [
+        (_killed(), "quota"),
+        (_SETTLED_ON_WALL, "quota"),
+        ({"status": "blocked", "screen": "?"}, "blocked"),
+        ({"status": RuntimeError("crash")}, "prompt_error"),
+    ],
+    ids=["killed", "settled_on_wall", "blocked", "rejected"],
+)
+def test_a_prompted_second_agent_is_the_one_reported(
+    tmp_path: Path, second: dict[str, Any], kind: str
+) -> None:
+    client = TwoRuns(_killed(), second)
+
+    end = _fall_back(client, _two_models(tmp_path))
+
+    assert (end.kind, end.fallback_model) == (kind, "vendor/second")
+    if kind == "quota" or kind == "prompt_error":
+        assert end.error is not None
+        assert "; before it: failure marker matched" in end.error
+
+
+@pytest.mark.parametrize(
+    "second",
+    [
+        {"pane_error": OSError("no herdr")},
+        {"start_errors": [ValueError("no such model")]},
+        {"ready": [False]},
+    ],
+    ids=["no_pane", "start_failed", "not_ready"],
+)
+def test_a_second_agent_that_never_got_the_prompt_leaves_the_first_end(
+    tmp_path: Path, second: dict[str, Any]
+) -> None:
+    client = TwoRuns(_killed(), second)
+
+    end = _fall_back(client, _two_models(tmp_path))
+
+    assert (end.kind, end.fallback_model) == ("quota", None)
+    assert end.error is not None
+    assert "; fallback_model=vendor/second did not start" in end.error

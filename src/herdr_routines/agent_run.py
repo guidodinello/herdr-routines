@@ -5,11 +5,13 @@ send the prompt, work out how it ended, save the screen and close the pane. It r
 it saw (`AgentEnd`) and records nothing: worktrees, prompts, settle gates, history rows and
 notifications belong to the flows that call it. `start_agent` is its first half, for a
 caller that keeps the pane while it judges the work (the pipeline's stages).
+`run_agent_with_fallback` adds one more run on `fallback_model` after a quota wall.
 """
 
 import logging
 import subprocess
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -42,6 +44,18 @@ log = logging.getLogger(__name__)
 
 # How often _wait_for_agent_ready re-checks `agent get` while waiting for the agent's TUI to
 # accept typed input. Module-level so tests can zero it out.
+# A fallback with less time left than this, or than half the limit, is not worth starting.
+MIN_FALLBACK_MS: Final = 300_000
+
+# Prepended to the prompt of a second agent run on another model. The failed one may have
+# left edits or commits in the worktree, which the second one starts from.
+FALLBACK_PREAMBLE: Final = (
+    "A previous attempt at this task, on a different model, failed with a provider "
+    "error or ran out of quota part-way through. It may have left work in this "
+    "worktree: check `git status`, `git diff` and `git log` first, keep what is "
+    "correct, and finish the task below exactly as instructed."
+)
+
 READY_POLL_INTERVAL_S = 1.0
 
 
@@ -220,6 +234,8 @@ class AgentEnd:
     reaped_stale_agent: bool = False
     # For `start_failed` and `not_ready`.
     tmp: TmpDiagnosis | None = None
+    # Set when this is the end of a second agent, on this model, after a quota wall.
+    fallback_model: str | None = None
 
     @property
     def finished(self) -> bool:
@@ -325,6 +341,82 @@ def run_agent(client: HerdrClient, task: AgentTask) -> AgentEnd:
         nudged=nudged,
         reaped_stale_agent=started.reaped_stale_agent,
     )
+
+
+def has_fallback(job: Job) -> bool:
+    """Whether a quota wall on `job.model` has another model to go to."""
+    return bool(job.fallback_model) and job.fallback_model != job.model
+
+
+def run_agent_with_fallback(
+    client: HerdrClient,
+    task: AgentTask,
+    *,
+    already_done: Callable[[AgentEnd], bool] | None = None,
+) -> AgentEnd:
+    """`run_agent`, and once more on `fallback_model` if the model hit its quota wall.
+
+    The second agent works in the same place, is told a first one ran, and gets what is left
+    of `task.timeout_ms`, so both fit in the time limit of one. `already_done` is asked about
+    an agent that finished with the wall on its screen: it has perhaps done the work already,
+    and a second agent would do it twice.
+
+    Returns the second agent's end once it was prompted. Otherwise the first one stands, with
+    why the second never got there added to its error."""
+    begun = time.monotonic()
+    first = run_agent(client, task)
+    if first.kind != "quota" or not has_fallback(task.job):
+        return first
+    if first.finished and already_done is not None and already_done(first):
+        return first
+
+    model = task.job.fallback_model
+    left_ms = task.timeout_ms - int((time.monotonic() - begun) * 1000)
+    if left_ms < min(MIN_FALLBACK_MS, task.timeout_ms // 2):
+        log.warning(
+            "%s: quota wall with %dms left, not starting fallback_model=%r",
+            task.name,
+            left_ms,
+            model,
+        )
+        return first
+    # A proof file left by the first agent would hide a second wall, or be read as the
+    # second agent's work.
+    try:
+        task.proof_path.unlink(missing_ok=True)
+    except OSError as e:
+        log.warning(
+            "%s: could not remove %s, not starting fallback_model=%r: %s",
+            task.name,
+            task.proof_path,
+            model,
+            e,
+        )
+        return first
+
+    log.info("%s: quota wall, retrying once with fallback_model=%r", task.name, model)
+    second = run_agent(
+        client,
+        replace(
+            task,
+            job=replace(task.job, model=model),
+            prompt=f"{FALLBACK_PREAMBLE}\n\n{task.prompt}",
+            tail_id=f"{task.tail_id}-fallback",
+            timeout_ms=left_ms,
+        ),
+    )
+    if second.kind in ("no_pane", "start_failed", "not_ready"):
+        why = f"fallback_model={model} did not start: {second.error or second.reason}"
+        return replace(first, error=_join_errors(first.error, why))
+    if second.error is not None:
+        second = replace(
+            second, error=_join_errors(second.error, f"before it: {first.error}")
+        )
+    return replace(second, fallback_model=model)
+
+
+def _join_errors(error: str | None, more: str) -> str:
+    return more if error is None else f"{error}; {more}"
 
 
 def start_agent(

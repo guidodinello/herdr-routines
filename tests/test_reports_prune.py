@@ -256,6 +256,7 @@ def test_prune_reports_survives_per_entry_error(
 # history roll.
 _DELETE_CALL_RE = re.compile(r"\.(?:unlink|rmdir)\(|\bos\.remove\(|\bshutil\.rmtree\(")
 _EXPECTED_DELETERS = {
+    "agent_run.py",
     "claims.py",
     "findings.py",
     "gc.py",

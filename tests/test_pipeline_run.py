@@ -33,6 +33,7 @@ from typing import Any, Final
 import pytest
 
 from herdr_routines import gates, pipeline_run, tick
+from herdr_routines.agent_run import FALLBACK_PREAMBLE
 from herdr_routines.gates import GATE_STAGE_CHOICES, PR_GATE_STAGES, gate3_test_names
 from herdr_routines.github import (
     Comment,
@@ -47,7 +48,6 @@ from herdr_routines.github import (
 from herdr_routines.herdr import HerdrCliError, PromptWatchdogKilled
 from herdr_routines.pipeline_run import (
     CI_FIX_PROMPT,
-    FALLBACK_PREAMBLE,
     RunOutcome,
     _pr_body,
     _session_api_error,

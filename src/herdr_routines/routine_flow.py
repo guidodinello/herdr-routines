@@ -11,7 +11,7 @@ from pathlib import Path
 
 from logger import get_logger
 
-from herdr_routines.agent_run import extract_prompt_excerpt
+from herdr_routines.agent_run import extract_prompt_excerpt, has_fallback
 from herdr_routines.config import (
     MULTI_TARGET_SELECTORS,
     Job,
@@ -204,8 +204,7 @@ def _run_routine(
     if (
         outcome.state == "failed"
         and outcome.reason == "quota_exhausted"
-        and job.fallback_model
-        and job.fallback_model != job.model
+        and has_fallback(job)
     ):
         used_fallback = True
         append(
