@@ -24,6 +24,7 @@ from herdr_routines.config import GateCheck, Job, RoutinesConfig
 from herdr_routines.herdr import HerdrCliError
 from herdr_routines.history import TERMINAL_STATES, HistoryRecord, append, read_job
 from herdr_routines.reasons import retried_by_default
+from herdr_routines.repos import CheckoutBusy
 from herdr_routines.schedule import open_run
 from herdr_routines.tick import run_tick
 from tests.dispatch_modules import patch_dispatch
@@ -467,6 +468,29 @@ def test_a_nightly_gated_job_whose_run_comes_early_is_told_on_both_nights(
         len([r for r in read_job(history_path, job.name) if r.state == "failed"]) == 2
     )
     assert counts == [1, 2]
+
+
+def test_a_raise_of_a_run_served_again_is_recorded_and_told(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A busy checkout leaves the occurrence owed, so it is dispatched again under the
+    same run_id. The first pass's skip did not end the run."""
+    config, history_path = _daily_routine(tmp_path, monkeypatch)
+    client = FakeClient()
+
+    def busy(*args: Any, **kwargs: Any) -> Any:
+        raise CheckoutBusy("held by another dispatch")
+
+    for after, run in enumerate((busy, _boom, _boom)):
+        patch_dispatch(monkeypatch, "execute_run", run)
+        at = CRON_AT + after * TICK_INTERVAL
+        run_tick(config, history_path, client=client, now=at)  # type: ignore[arg-type]
+
+    name = config.jobs[0].name
+    records = read_job(history_path, name)
+    assert _states(records) == ["registered", "running", "skipped", "running", "failed"]
+    assert len({r.run_id for r in records[1:]}) == 1
+    assert [body for _, body, _ in client.notifications] == ["unexpected_error"]
 
 
 def _fail_lock_releases(monkeypatch: pytest.MonkeyPatch) -> None:

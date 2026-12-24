@@ -523,8 +523,13 @@ def pass_over(
 
 
 def _has_ended(records: list[HistoryRecord], run_id: str) -> bool:
+    """Whether the run wrote its ending. A row that leaves the occurrence owed is none:
+    the run is served again under the same run_id."""
     return any(
-        r.run_id == run_id and r.state in TERMINAL_STATES and not is_progress(r)
+        r.run_id == run_id
+        and r.state in TERMINAL_STATES
+        and not is_progress(r)
+        and rule((r.extra or {}).get("reason")).owed != "occurrence"
         for r in records
     )
 
