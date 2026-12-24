@@ -1556,7 +1556,8 @@ def test_execute_run_keeps_underlying_reason_when_disk_not_full(
         "herdr_routines.runner._best_effort_tmp_diagnosis",
         lambda *_a, **_k: {"tmp_full": False, "df_tmp": "10%", "du_tmp": ""},
     )
-    job = make_job(tmp_path)
+    monkeypatch.setattr("herdr_routines.runner.READY_POLL_INTERVAL_S", 0.0)
+    job = make_job(tmp_path, start_timeout_ms=50)
     client = ScriptedClient(raise_on="agent_interactive_ready")
     outcome = execute_run(job, client, run_id="a-run-038c")  # type: ignore[arg-type]
     assert outcome.state == "failed"
