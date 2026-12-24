@@ -7,7 +7,7 @@ Split out of `tick.py` (issue 060).
 import os
 import shutil
 import subprocess
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Final, Literal
@@ -400,6 +400,9 @@ def _run_audit(
                 tail_id=f"{run_id}-audit",
                 timeout_ms=audit.timeout_ms,
             ),
+            already_done=lambda _: (
+                load_findings_manifest_full(paths.manifest) is not None
+            ),
         )
         failure_reason = _agent_failure_reason(end)
         if failure_reason is not None:
@@ -477,7 +480,7 @@ def _dispatch_audit_fix(
         )
         agent_name = build_gate_worker_agent_name(job.name, run_id)
         branch = build_branch_name(job.name, run_id)
-        end = run_agent_with_fallback(
+        return run_agent_with_fallback(
             client,
             AgentTask(
                 job=job,
@@ -490,9 +493,6 @@ def _dispatch_audit_fix(
             ),
             already_done=lambda _: _fix_pr_is_open(job, branch),
         )
-        if end.kind == "quota" and _fix_pr_is_open(job, branch):
-            return replace(end, kind="settled", reason=None, error=None)
-        return end
     finally:
         _cleanup_worktree(job.repo, wt_path)
 
@@ -512,7 +512,10 @@ def _diff_and_fix(
 
     Fail-closed on an unverifiable manifest or a corrupt ledger: record `failed`,
     notify, act on nothing. The ledger is written *before* the dispatch (write-ahead),
-    so a dispatch that fails has still consumed its attempt."""
+    so a dispatch that fails or crashes has still consumed its attempt; only one that a
+    quota wall stopped gets it back.
+
+    `fallback_model` is the audit agent's."""
     job.require_audit()  # fail before the ledger is written, not in the dispatch
 
     def _fail(reason: str) -> tuple[str, bool]:
@@ -641,11 +644,14 @@ def _diff_and_fix(
         suppressed_ids=list(suppressed_ids[:_AUDIT_SUPPRESSED_ID_CAP]),
     )
 
+    on_fallback = [] if fallback_model is None else ["audit agent"]
+
     def _notify_outcome(body: str) -> None:
         kind = _AUDIT_GATE_NOTIFY_KIND[gate]
-        if "fallback_model" in extra:
+        if on_fallback:
             # As on every other job, needing the fallback is worth telling.
-            kind, body = "finding", f"{body}; {_fallback_note(job)}"
+            who = " and ".join(on_fallback)
+            kind, body = "finding", f"{body}; {who} {_fallback_note(job)}"
         if _notify_gate(job, kind):
             _notify(client, f"herdr-routines: {job.name} {gate}", body=body)
 
@@ -677,6 +683,10 @@ def _diff_and_fix(
         findings=[by_id[fid] for fid in dispatched_ids],
         paths=paths,
     )
+    # From here on the row names the fix worker, and `fallback_model` is about it.
+    extra.pop("fallback_model", None)
+    if fallback_model is not None:
+        extra["audit_fallback_model"] = fallback_model
     fix_report_written = paths.fix_report.exists()
     gate_branch = build_branch_name(job.name, run_id)
     extra.update(
@@ -700,6 +710,7 @@ def _diff_and_fix(
         )
         if worker.fallback_model is not None:
             extra["fallback_model"] = worker.fallback_model
+            on_fallback.append("fix worker")
     else:
         reason = worker.reason
 

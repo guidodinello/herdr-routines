@@ -38,6 +38,7 @@ from herdr_routines.history import (
     HistoryExtra,
     HistoryRecord,
     append,
+    default_reports_dir,
     read_job,
     rolled_history_paths,
     rolled_path,
@@ -4273,6 +4274,29 @@ def test_a_walled_base_fix_worker_is_followed_by_one_on_the_fallback_model(
     assert client.models == ["vendor/first", "vendor/second"]
     assert [n[1] for n in client.notifications] == ["via fallback_model=vendor/second"]
     assert "quota_wait" not in world.tick(2)
+
+
+@pytest.mark.parametrize("first", ["quota", "quota_blocked"])
+def test_a_walled_base_fix_worker_that_wrote_its_report_gets_no_second_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: str
+) -> None:
+    """The report is its last step, so the work is done."""
+    client = _BaseWorkerClient(ending=first)
+
+    def write_report(cwd: str) -> None:
+        run_id = Path(cwd).name.removeprefix("fix-")
+        report = default_reports_dir() / f"{run_id}.md"
+        report.parent.mkdir(parents=True, exist_ok=True)
+        report.write_text("fixed, pushed, opened the PR")
+
+    client.on_prompt = write_report
+    world = _two_model_base(tmp_path, monkeypatch, client)
+
+    assert world.tick(1) == "a: done"
+
+    assert client.models == ["vendor/first"]
+    assert world.last()["reason"] == "gate_failed"
+    assert "fallback_model" not in world.last()
 
 
 def test_two_walled_base_fix_workers_give_one_row_and_start_the_wait(

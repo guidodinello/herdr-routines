@@ -935,7 +935,34 @@ def test_a_walled_agent_that_already_did_the_work_gets_no_second_one(
 
     assert len(client.started) == starts
     assert [e.kind for e in asked] == ["quota"]
-    assert end.kind == ("quota" if done else "settled")
+    assert (end.kind, end.reason, end.error) == ("settled", None, None)
+
+
+def test_finished_work_settles_without_a_fallback_model_too(tmp_path: Path) -> None:
+    client = TwoRuns(_killed())
+
+    end = _fall_back(client, _task(tmp_path), lambda _end: True)
+
+    assert (end.kind, end.reason, end.error) == ("settled", None, None)
+
+
+def test_the_second_agent_is_asked_about_its_own_wall(tmp_path: Path) -> None:
+    client = TwoRuns(_killed(), _killed())
+    answers = [False, True]
+
+    end = _fall_back(client, _two_models(tmp_path), lambda _end: answers.pop(0))
+
+    assert answers == []
+    assert (end.kind, end.reason, end.error) == ("settled", None, None)
+    assert end.fallback_model == "vendor/second"
+
+
+def test_the_second_agent_is_told_to_look_on_github_first(tmp_path: Path) -> None:
+    client = TwoRuns(_killed(), _WORKED)
+
+    _fall_back(client, _two_models(tmp_path))
+
+    assert "opened a PR or replied on GitHub" in client.prompts[1]
 
 
 def test_the_first_agents_proof_file_is_removed(tmp_path: Path) -> None:

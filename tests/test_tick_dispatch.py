@@ -1372,6 +1372,12 @@ class _Walled(_FakeHerdr):
         self._status = status
         self._times = times
         self._on_wall = False
+        self.bodies: list[str | None] = []
+
+    def notification_show(
+        self, title: str, *, body: str | None = None, sound: str = "none"
+    ) -> None:
+        self.bodies.append(body)
 
     def _settle(self, agent: Any) -> str:
         self._on_wall = agent.name == self._walled and self._times > 0
@@ -1482,7 +1488,17 @@ def test_a_walled_audit_agent_is_followed_by_one_on_the_fallback_model(
 
     record, extra = _last_audit(history)
     assert (record.state, extra["gate"]) == ("done", "fix_dispatched")
-    assert extra["fallback_model"] == "vendor/second"
+    # The row names the fix worker, so `fallback_model` is about that agent alone.
+    who, key, other = (
+        ("audit agent", "audit_fallback_model", "fallback_model")
+        if walled == AUDIT_AGENT
+        else ("fix worker", "fallback_model", "audit_fallback_model")
+    )
+    assert extra[key] == "vendor/second"
+    assert other not in extra
+    assert client.bodies == [
+        f"fix worker ran for 1 findings; {who} via fallback_model=vendor/second"
+    ]
     assert [a.name for a in client.agents].count(walled) == 2
 
 
@@ -1611,3 +1627,49 @@ def test_the_wall_stands_when_github_cannot_say_whether_a_pr_is_open(
 
     record, extra = _last_audit(history)
     assert (record.state, extra["reason"]) == ("failed", "quota_exhausted")
+
+
+@pytest.mark.parametrize("with_fallback", [False, True])
+def test_a_walled_audit_agent_that_wrote_its_manifest_has_done_its_work(
+    audit_repo: Path, history: Path, with_fallback: bool
+) -> None:
+    job = (
+        _two_model_audit(audit_repo, history)
+        if with_fallback
+        else _due_audit_job(audit_repo, history, agent_kind="opencode")
+    )
+
+    class _WroteThenWalled(_Walled):
+        def _settle(self, agent: Any) -> str:
+            if agent.name == AUDIT_AGENT:
+                _auditor([_finding(1)])(agent)
+            return super()._settle(agent)
+
+    client = _WroteThenWalled(AUDIT_AGENT, None)
+
+    _tick_audit(job, history, client)
+
+    record, extra = _last_audit(history)
+    assert (record.state, extra["gate"]) == ("done", "fix_dispatched")
+    assert [a.name for a in client.agents] == [AUDIT_AGENT, FIX_AGENT]
+
+
+def test_the_fix_pr_is_looked_for_once_for_each_agent(
+    audit_repo: Path, history: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A second read could fail and take back what the first one proved."""
+    job = _two_model_audit(audit_repo, history)
+    asked: list[str] = []
+
+    def answers_once(_repo: Path, branch: str) -> bool:
+        asked.append(branch)
+        if len(asked) > 1:
+            raise GitHubError("gh pr list failed")
+        return True
+
+    patch_dispatch(monkeypatch, "has_open_pr", answers_once)
+
+    _tick_audit(job, history, _Walled(FIX_AGENT, None))
+
+    record, _extra = _last_audit(history)
+    assert (record.state, len(asked)) == ("done", 1)

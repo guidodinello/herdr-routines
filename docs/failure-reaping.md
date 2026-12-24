@@ -358,16 +358,26 @@ and event fix workers, the `target: base` fix worker, the audit agent and the au
   was left there. Its prompt opens with a note that says so.
 - **One time limit:** both agents share the job's `timeout_ms` (an audit agent, `audit.timeout_ms`),
   so the run is no longer than before. With too little of it left, no second agent starts.
-- **Work already done:** a PR or event worker that finished with the wall on its screen has its
-  settle gates run first, and gets no second agent when they all pass. An audit fix worker that
-  the wall stopped, killed or finished, and whose branch has an open PR, is `done`: no second
-  agent, and its findings are handed off. When GitHub cannot be read the wall stands. A base or audit agent that wrote its
-  report or manifest is not read as walled.
+- **Work already done:** each agent the wall stopped is asked about once, with or without a
+  `fallback_model`. One whose work is complete is `settled`, and gets no second agent:
+  - a PR or event worker that finished, when its settle gates all pass. A killed one skips the
+    gates;
+  - a `target: base` fix worker, when it wrote its report;
+  - an audit agent, when its manifest loads;
+  - an audit fix worker, when its branch has an open PR. When GitHub cannot be read the wall
+    stands, and a second agent then starts although a PR may exist.
+- **What the code cannot see:** the second agent's note says the first may have pushed a branch,
+  opened a PR or replied on GitHub, and to look there before doing any of it again.
 - **No attempt spent:** an audit fix row that is `quota_exhausted` gives its findings their attempt
   back, so walls never suppress a finding (issue 105).
-- **One record:** the row is the second agent's, with `fallback_model` set. A wall that stands after
-  both is `quota_exhausted` and starts the wait as before. A second agent that never got a prompt
-  leaves the first one's result, with the reason added to `error`.
+- **A second agent's own failure costs an attempt:** it got its prompt, so it was a try, and not
+  counting it would repeat a broken fallback without end. A provider whose wall text is not known
+  belongs in the job's `failure_markers`.
+- **One record:** the row is the second agent's, with `fallback_model` set. An audit row that
+  names the fix worker keeps the audit agent's in `audit_fallback_model`. A wall that stands after
+  both is `quota_exhausted`. A gated job then waits as before; an audit job has no wait, because
+  its cron is its wait and every wall notifies. A second agent that never got a prompt leaves the
+  first one's result, with the reason added to `error`.
 
 `validate` warns about a `fallback_model` that can never be used.
 

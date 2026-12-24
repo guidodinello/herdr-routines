@@ -167,8 +167,11 @@ class HistoryExtra(TypedDict, total=False):
     agent: str | None
     agent_name: str
     fix_worker_agent: str
-    # Set when a second agent ran on `fallback_model` after a quota wall.
+    # Set when the agent the row names was a second one, on `fallback_model` after a quota
+    # wall. On an audit row that names the fix worker, the audit agent's is in
+    # `audit_fallback_model`.
     fallback_model: str
+    audit_fallback_model: str
     pane_id: str | None
     branch: str | None
     gate_branch: str

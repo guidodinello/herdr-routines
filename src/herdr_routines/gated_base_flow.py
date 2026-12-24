@@ -10,7 +10,12 @@ from pathlib import Path
 
 from logger import get_logger
 
-from herdr_routines.agent_run import AgentTask, NewTab, run_agent_with_fallback
+from herdr_routines.agent_run import (
+    AgentTask,
+    NewTab,
+    has_report,
+    run_agent_with_fallback,
+)
 from herdr_routines.auto_fix import (
     build_base_fix_prompt,
     build_gate_worker_agent_name,
@@ -257,6 +262,8 @@ def _process_base_target(
             tail_id=run_id,
             timeout_ms=job.timeout_ms,
         ),
+        # Writing the report is the worker's last step.
+        already_done=lambda _: has_report(report_path),
     )
     _cleanup_worktree(job.repo, fix_wt_path)
     # A quota wall that stopped the agent still writes the full row below.

@@ -175,7 +175,8 @@ def _run_fix_worker(
 ) -> _WorkerResult:
     """Run one PR or event fix worker, and a second on `fallback_model` if it met the
     quota wall. A worker that finished with the wall on its screen and passes every gate of
-    `verify_worker` has done the work."""
+    `verify_worker` has done the work. A killed one skips the gates: the second agent is told
+    to look on GitHub instead."""
     result = partial(
         _worker_result,
         report_path=task.proof_path,
