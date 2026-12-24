@@ -49,6 +49,7 @@ from herdr_routines.pipeline_flow import _classify_pipeline_outcome
 from herdr_routines.runner import (
     make_run_id,
 )
+from herdr_routines.schedule import open_run
 from herdr_routines.self_update import pipeline_run_open
 from herdr_routines.tick import DispatchOutcome, _process_pipeline_job, run_tick
 from tests.dispatch_modules import patch_dispatch
@@ -2408,6 +2409,10 @@ def test_reboot_the_watchdog_gives_up_on_is_recorded_from_its_report(
         ("failed", host.run_id, "watchdog_killed")
     ]
     assert host.resumes == []
+    # One message for the one ending: the watchdog leaves it to the tick (issue 113).
+    assert [body for _, body, _ in host.client.notifications] == [
+        f"watchdog_killed; see {host.reports}/pipeline-{host.bare_run_id}.md"
+    ]
 
 
 def test_reboot_without_a_watchdog_ends_as_no_report_and_is_never_resumed(
@@ -2425,6 +2430,42 @@ def test_reboot_without_a_watchdog_ends_as_no_report_and_is_never_resumed(
     )
     assert host.watchdog(host.boot + timedelta(minutes=62)) == [False]
     assert host.resumes == []
+    assert [body for _, body, _ in host.client.notifications] == ["no_report"]
+
+
+@pytest.mark.parametrize(
+    ("report", "ending"),
+    [("failed (launch_failed)", "launch_failed"), (None, "no_report")],
+    ids=["report", "no-report"],
+)
+def test_a_disabled_pipeline_job_still_ends_its_open_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    report: str | None,
+    ending: str,
+) -> None:
+    """`herdr-routines run` starts disabled jobs too, and the tick sends the only message.
+    Nothing else happens: no retry marker and no launch."""
+    host = _RebootedHost(
+        tmp_path,
+        monkeypatch,
+        outage=timedelta(hours=10),
+        retry_attempts=1,
+        retry_on=("launch_failed", "no_report"),
+    )
+    host.config = RoutinesConfig(jobs=(replace(host.job, enabled=False),))
+    if report is not None:
+        host.finish(report)
+    launched = len(host.launches)
+
+    later = host.boot + timedelta(minutes=61)
+    assert host.tick(later) == (f"nightly-pipeline: failed ({ending})",)
+    assert host.tick(later + timedelta(days=1)) == ()
+
+    states = [state for state, _, _ in host.records()]
+    assert states == ["registered", "running", "failed"]
+    assert len(host.launches) == launched
+    assert len(host.client.notifications) == 1
 
 
 def test_reboot_resumes_a_manual_run_with_its_markers_and_trigger(
@@ -3827,8 +3868,9 @@ def _raising_process_job(*, open_running_for: set[str], raising: set[str]) -> An
 def test_run_tick_continues_after_job_raises(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """One job raising unexpectedly must not skip the rest, and its open `running`
-    record gets a terminal `failed` so it isn't left to go stale."""
+    """One job raising unexpectedly must not skip the rest. The tick holds no job lock, so
+    a run that is open may be another process's: it stays open, and the failure gets a row
+    of its own (issue 113)."""
     history_path = tmp_path / "state" / "history.jsonl"
     config = RoutinesConfig(
         jobs=(make_job(tmp_path, name="a"), make_job(tmp_path, name="b"))
@@ -3843,10 +3885,14 @@ def test_run_tick_continues_after_job_raises(
 
     assert outcome.summaries == ("a: failed (unexpected_error)", "b: done")
     assert outcome.any_job_failed is True
-    last = read_job(history_path, "a")[-1]
-    assert (last.state, last.run_id) == ("failed", "run-1")
-    assert last.extra is not None
-    assert last.extra["reason"] == "unexpected_error"
+    records = read_job(history_path, "a")
+    assert [(r.state, r.run_id) for r in records] == [
+        ("running", "run-1"),
+        ("failed", None),
+    ]
+    assert open_run(records) == records[0]
+    assert records[-1].extra is not None
+    assert records[-1].extra["reason"] == "unexpected_error"
 
 
 def test_run_tick_job_raising_before_running_record_gets_failed_record(
@@ -3899,7 +3945,12 @@ def test_run_tick_pipeline_job_raising_leaves_running_record_open(
 
     assert outcome.summaries[-1] == "b: done"
     assert outcome.any_job_failed is True
-    assert [r.state for r in read_job(history_path, "p")] == ["running"]
+    records = read_job(history_path, "p")
+    assert [(r.state, r.run_id) for r in records] == [
+        ("running", "run-1"),
+        ("failed", None),
+    ]
+    assert open_run(records) == records[0]
 
 
 def test_pipeline_open_run_without_run_id_raises_a_clear_error(
@@ -3998,7 +4049,7 @@ def _run_base_gate(
         history_path,
         client=FakeBaseGateClient(),  # type: ignore[arg-type]
         now=datetime(2026, 8, 30, 7, 0, tzinfo=UTC),
-        run_id="a-20260830T070000Z",
+        occurrence=tick_module.Occurrence("a-20260830T070000Z", {"trigger": "cron"}),
     )
 
 

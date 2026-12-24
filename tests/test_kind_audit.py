@@ -33,7 +33,7 @@ from herdr_routines.findings import (
     load_ledger,
     save_ledger,
 )
-from herdr_routines.history import read_job
+from herdr_routines.history import default_reports_dir, read_job
 from herdr_routines.runner import (
     substitute_prompt,
 )
@@ -153,7 +153,7 @@ def _diff_step(
         history_path,
         client=client,
         now=now,
-        run_id=run_id,
+        occurrence=tick.Occurrence(run_id, {"trigger": "cron"}),
         paths=audit_flow._AuditPaths.for_run(job.name, run_id),
     )
 
@@ -758,7 +758,7 @@ def _scenario(
         tmp_path / "state" / name / "history.jsonl",
         client=_FakeAuditClient(),  # type: ignore[arg-type]
         now=NOW,
-        run_id=RUN_ID,
+        occurrence=tick.Occurrence(RUN_ID, {"trigger": "cron"}),
         paths=audit_flow._AuditPaths.for_run(job.name, RUN_ID),
     )
     records = read_job(tmp_path / "state" / name / "history.jsonl", job.name)
@@ -799,7 +799,7 @@ def test_ledger_is_on_disk_before_the_fix_worker_is_dispatched(
         tmp_path / "history.jsonl",
         client=_FakeAuditClient(),  # type: ignore[arg-type]
         now=NOW,
-        run_id=RUN_ID,
+        occurrence=tick.Occurrence(RUN_ID, {"trigger": "cron"}),
         paths=audit_flow._AuditPaths.for_run(job.name, RUN_ID),
     )
 
@@ -954,8 +954,10 @@ _COMMON_KEYS = {
     "ledger_path",
     "report_path",
     "report_written",
+    "trigger",
 }
 _DIFF_KEYS = {
+    "report",
     "check",
     "duplicate_ids",
     "findings_total",
@@ -1221,7 +1223,8 @@ def test_audit_records_never_move_consecutive_base_gate_failures(
     `max_attempts_per_target` is the budget, never charged twice. Both a failed audit
     dispatch and a failed audit command leave the counter at 0."""
     history = tmp_path / "state" / "cross" / "history.jsonl"
-    monkeypatch.setenv("HERDR_PLUGIN_STATE_DIR", str(tmp_path / "state" / "cross"))
+    # Where `_write_manifest` writes.
+    monkeypatch.setenv("HERDR_PLUGIN_STATE_DIR", str(tmp_path / "state"))
     job = _audit_job(tmp_path, adopt_baseline=False)
 
     # A failed audit dispatch (record failed + gate fix_dispatched).
@@ -1240,20 +1243,15 @@ def test_audit_records_never_move_consecutive_base_gate_failures(
             history,
             client=_FakeAuditClient(),  # type: ignore[arg-type]
             now=NOW,
-            run_id=RUN_ID,
+            occurrence=tick.Occurrence(RUN_ID, {"trigger": "cron"}),
             paths=audit_flow._AuditPaths.for_run(job.name, RUN_ID),
         )
+    assert _last_record(history, job.name).extra["reason"] == "agent_start_failed"
     assert consecutive_base_gate_failures(history, job.name) == 0
 
-    # A failed audit command records its failure without a gate_branch, via the
-    # pre-verdict failure path (_record_audit_failure).
-    audit_flow._record_audit_failure(
-        job,
-        history,
-        client=_FakeAuditClient(),  # type: ignore[arg-type]
-        now=NOW,
-        run_id=RUN_ID,
-        paths=audit_flow._AuditPaths.for_run(job.name, RUN_ID),
-        reason="audit_command_failed",
-    )
+    # A failed audit records its failure without a gate_branch, on the pre-verdict
+    # path.
+    (default_reports_dir() / f"{RUN_ID}-findings.json").write_text("not json")
+    _diff_step(job, history, client=_FakeAuditClient(), now=NOW, run_id=RUN_ID)
+    assert _last_record(history, job.name).extra["gate"] == "failed"
     assert consecutive_base_gate_failures(history, job.name) == 0

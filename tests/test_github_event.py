@@ -1481,7 +1481,8 @@ def test_a_worktree_that_goes_dirty_again_is_reported_again(
     for minute in (3, 4):
         tick(minute)
 
-    assert _refusals(history_path, job) == [EVENT_ID, EVENT_ID]
+    # The attempt's own row and message report the tree, so no refusal row follows it.
+    assert _refusals(history_path, job) == [EVENT_ID]
     assert len([n for n in client.notifications if "blocked" in n[0]]) == 2
 
 
@@ -2076,6 +2077,12 @@ def test_event_poll_outage_notifies_once(
     tick(5)
     assert _failure_notifications(client) == [reason, reason]
 
+    # It lasts: silent for a day, then told again.
+    tick(5 + 12 * 60)
+    assert _failure_notifications(client) == [reason] * 2
+    tick(5 + 24 * 60)
+    assert _failure_notifications(client) == [reason] * 3
+
 
 def test_event_poll_outage_during_a_quota_wait_is_not_silent_the_second_time(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -2369,3 +2376,117 @@ def test_a_walled_event_worker_that_already_pushed_gets_no_second_one(
     assert record.state == "done"
     assert "fallback_model" not in _extra(record)
     assert len(client.prompts) == 1
+
+
+# -- issue 113: how an event run's endings are told -----------------------------------------
+
+
+def _blocked_bodies(client: RecordingHerdrClient) -> list[str]:
+    return [body or "" for title, body, _ in client.notifications if "blocked" in title]
+
+
+@pytest.mark.parametrize("fails", [False, True], ids=["settled", "timed_out"])
+def test_edits_an_event_worker_leaves_are_told_with_their_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fails: bool
+) -> None:
+    repo = _init_repo(tmp_path)
+    _git("branch", EVENT_BRANCH, cwd=repo)
+    client = _DirtyWorktreeClient(repo, fails=fails)
+    _, tick = _gated_ticks(
+        _make_event_job(repo),
+        tmp_path,
+        monkeypatch,
+        _HeadShaGh(["sha-before"]),
+        client,
+    )
+
+    tick(1)
+
+    (tree,) = (repo / ".worktrees").iterdir()
+    (body,) = _blocked_bodies(client)
+    assert str(tree) in body
+    tick(2)  # the refusal that follows is not a second message
+    assert len(_blocked_bodies(client)) == 1
+
+
+def test_a_tree_cleaned_by_hand_and_dirtied_by_the_next_worker_is_told_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _init_repo(tmp_path)
+    _git("branch", EVENT_BRANCH, cwd=repo)
+    client = _DirtyWorktreeClient(repo)
+    _, tick = _gated_ticks(
+        _make_event_job(repo),
+        tmp_path,
+        monkeypatch,
+        _HeadShaGh(["sha-before"]),
+        client,
+    )
+
+    tick(1)
+    (tree,) = (repo / ".worktrees").iterdir()
+    (tree / "leftover.txt").unlink()
+    tick(2)
+
+    assert len(client.prompts) == 2
+    assert len(_blocked_bodies(client)) == 2
+
+
+class _ReportingClient(RecordingHerdrClient):
+    """The worker writes the report its prompt asks for."""
+
+    def agent_prompt_wait_with_watchdog(
+        self,
+        *,
+        target: str,
+        text: str,
+        timeout_ms: int,
+        poll_interval_s: float = 30.0,
+        on_poll: Any = None,
+    ) -> str:
+        found = re.search(r"\S*/auto-event-[\w.-]+\.md", text)
+        assert found is not None
+        Path(found[0]).write_text("report\n")
+        return super().agent_prompt_wait_with_watchdog(
+            target=target, text=text, timeout_ms=timeout_ms
+        )
+
+
+def test_the_final_row_of_a_one_event_run_names_that_events_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _init_repo(tmp_path)
+    _git("branch", EVENT_BRANCH, cwd=repo)
+    job = _make_event_job(repo)
+    history_path, tick = _gated_ticks(
+        job, tmp_path, monkeypatch, _HeadShaGh(["sha-before"]), _ReportingClient()
+    )
+
+    tick(1)
+
+    final = read_job(history_path, job.name)[-1]
+    assert final.extra is not None
+    assert final.extra["trigger"] == "event"
+    (attempt,) = _gate_attempt_records(history_path, job.name)
+    assert final.extra["report"] == _extra(attempt)["report_path"]
+
+
+def test_a_failed_poll_does_not_make_the_same_quota_wall_news_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _init_repo(tmp_path)
+    job = _make_event_job(repo, agent_kind="opencode")
+    gh = ScriptedEventGh([7])
+    client = QuotaWallClient()
+    client.walled = True
+    tick = _event_ticks(job, tmp_path, monkeypatch, gh, client)
+
+    tick(1)
+    gh.fail = {"open_prs"}
+    tick(2)
+    gh.fail = set()
+    tick(70)
+
+    assert len(client.prompts) == 2
+    walls = [b for _, b, _ in client.notifications if "quota" in (b or "")]
+    assert len(walls) == 1

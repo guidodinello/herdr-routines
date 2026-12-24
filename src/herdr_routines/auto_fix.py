@@ -63,12 +63,10 @@ def list_open_prs(
     The branch prefix alone is not provenance: anyone can open a PR from an ``auto/*``
     branch, including a bot account, so the author must be trusted. A PR from a fork is
     excluded outright.
+
+    Raises GitHubError when GitHub cannot be read: that is not "no PRs".
     """
-    try:
-        prs = gh.open_prs(owner=owner, repo=repo)
-    except GitHubError as e:
-        log.warning("could not list the open PRs: %s", e)
-        return []
+    prs = gh.open_prs(owner=owner, repo=repo)
     return [
         pr
         for pr in prs

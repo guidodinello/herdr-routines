@@ -160,8 +160,9 @@ def cycle_calls(kind: Kind, monkeypatch: pytest.MonkeyPatch) -> list[str]:
         occ: tick.Occurrence | None = None,
         *,
         run_id: str | None = None,
-        **_kw: Any,
+        **kw: Any,
     ) -> Any:
+        occ = occ or kw.get("occurrence")
         if occ is not None:
             run_id = occ.run_id
             if kind.cycle_writes_running:

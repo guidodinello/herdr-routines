@@ -263,7 +263,8 @@ def test_launcher_stubs_a_failed_report_when_pipeline_run_writes_none(
     assert report_path.exists(), "an empty report after pipeline-run must be stubbed"
     report_text = report_path.read_text()
     assert "## Outcome: failed" in report_text
-    assert "notification show" in log
+    # The tick reads the stub and sends the run's one message.
+    assert "notification show" not in log
 
 
 def test_launcher_does_not_overwrite_a_real_report(tmp_path: Path) -> None:

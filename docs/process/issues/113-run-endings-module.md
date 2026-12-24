@@ -1,7 +1,7 @@
 ---
 id: "113"
 title: "One module for how a run ends"
-status: in-progress
+status: done
 priority: medium
 area: runner
 ---
@@ -33,6 +33,16 @@ retry decision, whether an attempt was used up, and the summary line.
   Settle it, or say in the log why not.
 - Rows written before this change still read correctly (issue
   [064](064-enforce-history-extra-on-write.md): typed on write, open on read).
+- A PR list GitHub does not answer fails the run instead of reading as no PRs.
+- A gated job's quota wall, and its repository or GitHub out of reach, are told once while they
+  last, then daily, and so is an event poll's outage. A run a person asked for always tells.
+- Edits a fix worker leaves are named whatever it ended as, and told again when a later worker
+  dirties a tree somebody cleaned.
+- A pipeline run sends one message, from the tick.
+- A run that raises is told. For a gated job, and for an error before any run, once while it
+  keeps happening, then daily.
+- Every row is written before its message, and an audit failure sounds like any other failure.
+- A run's final row names its trigger, and its report when it has one.
 
 ## Log
 
@@ -44,3 +54,8 @@ retry decision, whether an attempt was used up, and the summary line.
   `pipeline_state`, so that the watchdog does not resume a finished run. Still open: one module
   that writes the record and decides the notification, the second step. Both attempt budgets stay
   as they were; [121](121-attempts-that-never-started-an-agent.md) holds that question.
+- **2026-12-24**: the second step is done. `endings.py` writes every row that ends a run and sends
+  its message; the flows say how the run ended. They still write their own `running` rows. The
+  retry is scheduled by the tick from the row, and attempts are counted by reading rows against the
+  rules in `reasons.py`. Not covered: a run whose job was renamed or removed from the config while
+  it was in flight is told by nobody.

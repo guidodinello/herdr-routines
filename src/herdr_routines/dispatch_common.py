@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from functools import partial
 from pathlib import Path
-from typing import Final, Literal, Protocol, assert_never
+from typing import Final, Literal, Protocol
 
 from logger import get_logger
 
@@ -23,7 +23,6 @@ from herdr_routines.agent_run import (
     run_agent_with_fallback,
 )
 from herdr_routines.auto_fix import (
-    QUOTA_WALL_MEMORY,
     build_audit_agent_name,
     build_gate_worker_agent_name,
     build_pr_agent_name,
@@ -38,7 +37,6 @@ from herdr_routines.herdr import (
     HerdrCliError,
 )
 from herdr_routines.history import (
-    PERSON_TRIGGERS,
     HistoryExtra,
     HistoryRecord,
     append,
@@ -47,7 +45,6 @@ from herdr_routines.history import (
 from herdr_routines.reasons import Reason, ReasonText
 
 log = get_logger(__name__)
-NotifyKind = Literal["progress", "success", "failure", "finding"]
 
 # After a quota wall a job starts no fix worker for this long (issue 105): its targets all
 # use one model, and a wall spends no attempt, so without a wait every tick of an outage
@@ -67,7 +64,8 @@ class _WorkerFailed:
     reason: Reason
     error: str | None
     pane_id: str | None = None
-    # Set for `worktree_reuse_not_clean` (issue 070): the dirty checkout the refusal names.
+    # The tree its agent ran in, or for `worktree_reuse_not_clean` (issue 070) the dirty
+    # checkout the refusal names.
     worktree_path: str | None = None
     # The model of the second agent, when a quota wall led to one.
     fallback_model: str | None = None
@@ -147,6 +145,7 @@ def _worker_result(
             error=end.error,
             pane_id=end.pane_id,
             fallback_model=end.fallback_model,
+            worktree_path=str(wt_path),
         )
 
     report_written = report_path.exists()
@@ -211,43 +210,6 @@ def quota_wait_until(
             until = record.ts + QUOTA_WAIT
             return until if until > now else None
     return None
-
-
-def quota_already_reported(
-    history_path: Path, job_name: str, *, run_id: str, now: datetime
-) -> bool:
-    """Whether a quota wall hit by run `run_id` is already covered by a notification.
-
-    Walls in consecutive finished runs are one streak: skips, waits and event polls do
-    not break it, any other finished run does. Its first wall notifies, then the first one
-    in each following `QUOTA_WALL_MEMORY`, so a job that keeps matching does not go quiet.
-    A wall in a run a person asked for always notifies, and the quiet time starts again
-    from it."""
-    records = read_job(history_path, job_name)
-    asked = {
-        r.run_id
-        for r in records
-        if r.state == "running" and (r.extra or {}).get("trigger") in PERSON_TRIGGERS
-    }
-    if run_id in asked:
-        return False
-    walled = {
-        r.run_id for r in records if (r.extra or {}).get("reason") == "quota_exhausted"
-    }
-    notified: datetime | None = None
-    for record in records:
-        # A row without a run_id is an event poll, not a run.
-        if record.state not in ("done", "failed") or record.run_id in (None, run_id):
-            continue
-        if record.run_id not in walled:
-            notified = None
-        elif (
-            notified is None
-            or record.run_id in asked
-            or record.ts - notified >= QUOTA_WALL_MEMORY
-        ):
-            notified = record.ts
-    return notified is not None and now - notified < QUOTA_WALL_MEMORY
 
 
 def quota_note(now: datetime) -> str:
@@ -358,24 +320,6 @@ def _cleanup_worktree(repo: Path, wt_path: Path) -> None:
         log.warning("could not remove worktree %s: %s", wt_path, e)
 
 
-# Reasons whose record carries a dirty worktree a human has to deal with.
-DIRTY_WORKTREE_REASONS = frozenset(
-    {"worktree_reuse_not_clean", verify.REASON_LEFT_UNCOMMITTED}
-)
-
-
-def _dirty_worktree_already_reported(
-    history_path: Path, job_name: str, worktree_path: str
-) -> bool:
-    """Whether the latest record naming this worktree already reported it dirty (issue
-    070), so the first detection notifies a human and later ticks stay quiet. A clean
-    run there since makes the next dirty finding a new detection."""
-    for record in reversed(read_job(history_path, job_name)):
-        if record.extra and record.extra.get("worktree_path") == worktree_path:
-            return record.extra.get("reason") in DIRTY_WORKTREE_REASONS
-    return False
-
-
 @dataclass(frozen=True, slots=True)
 class Occurrence:
     """One firing of a job (issues 074, 075): whatever a trigger decided should run now. `extra`
@@ -415,57 +359,6 @@ def _append_running(
             extra=_occurrence_extra(occ),
         ),
     )
-
-
-def _notify(
-    client: HerdrClient, title: str, *, body: str | None = None, sound: str = "none"
-) -> None:
-    """Best-effort: a notification failure (e.g. Herdr server unreachable) must not abort the
-    tick — see run_tick's isolation contract above."""
-    try:
-        client.notification_show(title, body=body, sound=sound)
-    except HerdrCliError as e:
-        log.warning("%s: notification failed: %s", title, e)
-
-
-def _notify_gate(job: Job, kind: NotifyKind) -> bool:
-    """Whether a `job.notify_policy`-governed notification of *kind* should actually be
-    sent (issue 009). *kind* is one of:
-
-    - "failure": the job's own dispatch ended in a terminal failure this tick (setup
-      errors, a gate whose fix agent could not resolve it, a max-attempts cap reached).
-    - "finding": the job completed without a terminal failure but surfaced something
-      worth knowing about even so — a gated job's checks found something and the fix
-      agent resolved it, or a plain routine needed its `fallback_model` retry.
-    - "success": a clean terminal outcome with nothing notable (checks passed on the
-      first try, a plain routine finished with its primary model, a pr-target gate
-      enumerated nothing eligible).
-    - "progress": news only "always" wants. Today that is one case, a routine whose
-      selector found no target (`no_target`). A spent PR is not one: it is a "failure",
-      reported once (issue 105).
-
-    The four policy values form a strict hierarchy, each a subset of the last:
-    "on-failure" (notify only on "failure") subset of "on-finding" (adds "finding")
-    subset of "terminal" (default — adds "success", i.e. every terminal outcome, which
-    is exactly the pre-issue-009 behavior: one notification per run, done or failed,
-    never a mid-run progress ping — see the issue's acceptance criteria: "defaulting to
-    a single terminal-state notification") subset of "always" (adds "progress" too —
-    the full pre-issue-009-job per-tick pinginess some jobs opted into but the issue
-    says an unattended overnight run should no longer get by default).
-
-    Deliberately excludes `on_missed`-triggered notifications: that is its own
-    pre-existing per-job opt-in (`Job.on_missed`) and stays orthogonal here so
-    existing jobs.d/ configs that already set `on_missed: notify` keep exactly their
-    current behavior regardless of `notify_policy`."""
-    if job.notify_policy == "always":
-        return True
-    if job.notify_policy == "terminal":
-        return kind != "progress"
-    if job.notify_policy == "on-finding":
-        return kind in ("failure", "finding")
-    if job.notify_policy == "on-failure":
-        return kind == "failure"
-    assert_never(job.notify_policy)
 
 
 # What follows `rt-<job>` in a worker agent name: auto_fix's `build_worker_agent_name`

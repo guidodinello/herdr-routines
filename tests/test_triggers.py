@@ -441,6 +441,12 @@ def test_event_poll_failure_fails_closed_and_pages_once(
     _tick(job, history, client, FROZEN_NOW + timedelta(minutes=15))
     assert len(client.notifications) == 2
 
+    # It lasts: silent for a day, then told again.
+    _tick(job, history, client, FROZEN_NOW + timedelta(minutes=15, hours=12))
+    assert len(client.notifications) == 2
+    _tick(job, history, client, FROZEN_NOW + timedelta(minutes=15, hours=24))
+    assert len(client.notifications) == 3
+
 
 # -- AC 4 ---------------------------------------------------------------------------
 
@@ -570,8 +576,10 @@ def test_run_records_its_trigger(
     # The cycles past the `running` record are other issues' business: stub them, closing
     # the run the way the real ones do, with a terminal record that has no trigger of its own.
     def closed_cycle(
-        job: Job, history_path: Path, *a: Any, run_id: str, now: datetime, **kw: Any
+        job: Job, history_path: Path, *a: Any, now: datetime, **kw: Any
     ) -> tuple[str, bool]:
+        occurrence: tick.Occurrence | None = kw.get("occurrence")
+        run_id = kw["run_id"] if occurrence is None else occurrence.run_id
         append(
             history_path,
             HistoryRecord(ts=now, job=job.name, state="done", run_id=run_id),

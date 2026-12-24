@@ -4,7 +4,8 @@ The pipeline's report is written by the real `run_pipeline` and read by the real
 the two halves of that contract are checked against each other.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
@@ -12,16 +13,19 @@ from typing import Any
 
 import pytest
 
+from herdr_routines import tick as tick_module
 from herdr_routines.auto_fix import (
     attempt_count_for_event,
     attempt_count_for_pr,
     attempt_count_for_target,
 )
 from herdr_routines.cli import main
-from herdr_routines.config import RoutinesConfig
+from herdr_routines.config import GateCheck, Job, RoutinesConfig
 from herdr_routines.herdr import HerdrCliError
-from herdr_routines.history import TERMINAL_STATES, HistoryRecord, read_job
+from herdr_routines.history import TERMINAL_STATES, HistoryRecord, append, read_job
 from herdr_routines.reasons import retried_by_default
+from herdr_routines.repos import CheckoutBusy
+from herdr_routines.schedule import open_run
 from herdr_routines.tick import run_tick
 from tests.dispatch_modules import patch_dispatch
 from tests.test_digest import write_config
@@ -39,13 +43,14 @@ from tests.test_retry_acceptance import (
     TICK_INTERVAL,
     _event,
     _flaky_ensure_repo,
+    _patch_ensure_repo,
     _pipeline_job,
     _poll_returns,
     _scheduled_retries,
     _states,
     _sync_kind_job,
 )
-from tests.test_tick import FakeClient, FakePipelineClient
+from tests.test_tick import FakeClient, FakePipelineClient, make_job, make_pipeline_job
 
 # Past the deadline, the reconcile grace and the stale margin.
 PAST_THE_DEADLINE = CRON_AT + timedelta(hours=9)
@@ -119,7 +124,10 @@ def test_the_pipelines_own_reason_reaches_history_and_the_message(
 
     (failed,) = (r for r in records if r.state == "failed")
     assert (failed.extra or {}).get("reason") == reason
-    assert [body for _, body, _ in client.notifications] == [reason]
+    report_path = (failed.extra or {}).get("report")
+    assert [body for _, body, _ in client.notifications] == [
+        f"{reason}; see {report_path}"
+    ]
 
 
 def test_a_stage_that_cannot_start_does_not_relaunch_the_pipeline(
@@ -268,3 +276,418 @@ def test_rows_written_by_earlier_versions_still_read_the_same(
     assert attempt_count_for_pr(history_path, "fix", 7) == 1
     assert attempt_count_for_event(history_path, "events", "evt-1") == 1
     assert attempt_count_for_target(history_path, "review", "acme/widgets#7") == 1
+
+
+def _daily_routine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **overrides: Any
+) -> tuple[RoutinesConfig, Path]:
+    """A registered routine job at 05:00 whose agent finishes its work."""
+    monkeypatch.setenv("HERDR_PLUGIN_STATE_DIR", str(tmp_path / "state"))
+    job = replace(
+        _sync_kind_job("routine", tmp_path, monkeypatch),
+        **{"retry_attempts": 0, **overrides},
+    )
+    _patch_ensure_repo(monkeypatch, lambda job: job.repo)
+    config = RoutinesConfig(jobs=(job,))
+    history_path = tmp_path / "state" / "history.jsonl"
+    run_tick(config, history_path, client=FakeClient(), now=REGISTER_AT)  # type: ignore[arg-type]
+    return config, history_path
+
+
+def _boom(*args: Any, **kwargs: Any) -> Any:
+    raise RuntimeError("boom")
+
+
+def test_a_scheduled_run_that_raises_is_closed_and_told(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config, history_path = _daily_routine(tmp_path, monkeypatch)
+    patch_dispatch(monkeypatch, "execute_run", _boom)
+    client = FakeClient()
+
+    outcome = run_tick(config, history_path, client=client, now=CRON_AT)  # type: ignore[arg-type]
+
+    name = config.jobs[0].name
+    records = read_job(history_path, name)
+    assert _states(records) == ["registered", "running", "failed"]
+    assert records[-1].run_id == records[-2].run_id
+    assert outcome.any_job_failed is True
+    assert client.notifications == [
+        (f"herdr-routines: {name} failed", "unexpected_error", "request")
+    ]
+
+
+def test_an_error_before_any_run_is_told_once_a_day(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Such an error repeats for as long as its cause lasts, here every five minutes."""
+    config, history_path = _daily_routine(tmp_path, monkeypatch, cron="*/5 * * * *")
+
+    class _Unanswering(FakeClient):
+        def agent_statuses(self) -> dict[str, str]:
+            raise RuntimeError("boom")
+
+    client = _Unanswering()
+    told = []
+    for after in (timedelta(0), timedelta(minutes=5), timedelta(hours=24)):
+        run_tick(config, history_path, client=client, now=CRON_AT + after)  # type: ignore[arg-type]
+        told.append(len(client.notifications))
+
+    records = read_job(history_path, config.jobs[0].name)
+    assert _states(records) == ["registered", "failed", "failed", "failed"]
+    assert told == [1, 1, 2]
+
+
+def test_a_gated_job_that_raises_on_every_run_is_told_once_a_day(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It runs every few minutes. A run that finishes in between starts over."""
+    monkeypatch.setenv("HERDR_PLUGIN_STATE_DIR", str(tmp_path / "state"))
+    history_path = tmp_path / "state" / "history.jsonl"
+    job = make_job(
+        tmp_path,
+        kind="gated",
+        target="base",
+        cron="*/5 * * * *",
+        checks=(GateCheck(kind="command", command="true"),),
+        max_attempts_per_target=3,
+    )
+    config = RoutinesConfig(jobs=(job,))
+    client = FakeClient()
+
+    def broken(job: Job) -> Path:
+        # Not one of the errors a flow expects from a sync, so it reaches the tick.
+        raise ValueError("boom")
+
+    run_tick(config, history_path, client=client, now=REGISTER_AT)  # type: ignore[arg-type]
+
+    told = []
+    for minutes, sync in (
+        (0, broken),
+        (5, broken),
+        (24 * 60, broken),
+        (24 * 60 + 5, lambda job: job.repo),
+        (24 * 60 + 10, broken),
+    ):
+        patch_dispatch(monkeypatch, "ensure_repo", sync)
+        at = CRON_AT + timedelta(minutes=minutes)
+        run_tick(config, history_path, client=client, now=at)  # type: ignore[arg-type]
+        told.append(sum(b == "unexpected_error" for _, b, _ in client.notifications))
+
+    assert told == [1, 1, 2, 2, 3]
+    raised = [r for r in read_job(history_path, job.name) if r.state == "failed"]
+    assert [(r.extra or {}).get("reason") for r in raised] == [
+        *["unexpected_error"] * 3,
+        # The run that finished: this repo is no git repo.
+        "worktree_creation_failed",
+        "unexpected_error",
+    ]
+
+
+def test_a_routine_that_raises_on_every_run_is_told_every_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config, history_path = _daily_routine(tmp_path, monkeypatch, cron="*/5 * * * *")
+    patch_dispatch(monkeypatch, "execute_run", _boom)
+    client = FakeClient()
+
+    for after in (timedelta(0), timedelta(minutes=5)):
+        run_tick(config, history_path, client=client, now=CRON_AT + after)  # type: ignore[arg-type]
+
+    assert [body for _, body, _ in client.notifications] == ["unexpected_error"] * 2
+
+
+@pytest.mark.parametrize(
+    ("kind", "told"), [("gated", [1, 1, 2]), ("routine", [1, 2, 3])]
+)
+def test_only_a_gated_job_is_told_a_failing_sync_once_a_day(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, told: list[int]
+) -> None:
+    """The base gate follows the rule of the PR gate. A routine runs rarely enough to
+    tell every time."""
+    monkeypatch.setenv("HERDR_PLUGIN_STATE_DIR", str(tmp_path / "state"))
+    history_path = tmp_path / "state" / "history.jsonl"
+    gate: dict[str, Any] = {
+        "kind": "gated",
+        "target": "base",
+        "checks": (GateCheck(kind="command", command="true"),),
+        "max_attempts_per_target": 3,
+    }
+    overrides = gate if kind == "gated" else {}
+    job = make_job(tmp_path, cron="*/5 * * * *", **overrides)
+    config = RoutinesConfig(jobs=(job,))
+    client = FakeClient()
+
+    def no_network(job: Job) -> Path:
+        raise RuntimeError("fatal: unable to access the remote")
+
+    patch_dispatch(monkeypatch, "ensure_repo", no_network)
+    run_tick(config, history_path, client=client, now=REGISTER_AT)  # type: ignore[arg-type]
+
+    counts = []
+    for after in (timedelta(0), timedelta(minutes=5), timedelta(hours=24)):
+        run_tick(config, history_path, client=client, now=CRON_AT + after)  # type: ignore[arg-type]
+        counts.append(len(client.notifications))
+
+    rows = read_job(history_path, job.name)
+    failed = [(r.extra or {}).get("reason") for r in rows if r.state == "failed"]
+    # This repo is no git repo, so the sync is a clone.
+    assert failed == ["clone_failed"] * 3
+    assert counts == told
+
+
+def test_a_nightly_gated_job_whose_run_comes_early_is_told_on_both_nights(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The tick's timer is accurate to 30 seconds, so two nightly runs can be a little
+    less than a day apart."""
+    monkeypatch.setenv("HERDR_PLUGIN_STATE_DIR", str(tmp_path / "state"))
+    history_path = tmp_path / "state" / "history.jsonl"
+    job = make_job(
+        tmp_path,
+        kind="gated",
+        target="base",
+        checks=(GateCheck(kind="command", command="true"),),
+        max_attempts_per_target=3,
+    )
+    config = RoutinesConfig(jobs=(job,))
+    client = FakeClient()
+
+    def no_network(job: Job) -> Path:
+        raise RuntimeError("fatal: unable to access the remote")
+
+    patch_dispatch(monkeypatch, "ensure_repo", no_network)
+    run_tick(config, history_path, client=client, now=REGISTER_AT)  # type: ignore[arg-type]
+
+    counts = []
+    for at in (CRON_AT + timedelta(seconds=20), CRON_AT + timedelta(days=1)):
+        run_tick(config, history_path, client=client, now=at)  # type: ignore[arg-type]
+        counts.append(len(client.notifications))
+
+    assert (
+        len([r for r in read_job(history_path, job.name) if r.state == "failed"]) == 2
+    )
+    assert counts == [1, 2]
+
+
+def test_a_raise_of_a_run_served_again_is_recorded_and_told(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A busy checkout leaves the occurrence owed, so it is dispatched again under the
+    same run_id. The first pass's skip did not end the run."""
+    config, history_path = _daily_routine(tmp_path, monkeypatch)
+    client = FakeClient()
+
+    def busy(*args: Any, **kwargs: Any) -> Any:
+        raise CheckoutBusy("held by another dispatch")
+
+    for after, run in enumerate((busy, _boom, _boom)):
+        patch_dispatch(monkeypatch, "execute_run", run)
+        at = CRON_AT + after * TICK_INTERVAL
+        run_tick(config, history_path, client=client, now=at)  # type: ignore[arg-type]
+
+    name = config.jobs[0].name
+    records = read_job(history_path, name)
+    assert _states(records) == ["registered", "running", "skipped", "running", "failed"]
+    assert len({r.run_id for r in records[1:]}) == 1
+    assert [body for _, body, _ in client.notifications] == ["unexpected_error"]
+
+
+def test_a_routines_started_raise_is_not_what_a_later_silence_counts_from(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every raise of a started run is told, so it starts the next streak over."""
+    config, history_path = _daily_routine(tmp_path, monkeypatch, cron="*/5 * * * *")
+    patch_dispatch(monkeypatch, "execute_run", _boom)
+
+    class _StopsAnswering(FakeClient):
+        answers = True
+
+        def agent_statuses(self) -> dict[str, str]:
+            if not self.answers:
+                raise RuntimeError("boom")
+            return super().agent_statuses()
+
+    client = _StopsAnswering()
+    run_tick(config, history_path, client=client, now=CRON_AT)  # type: ignore[arg-type]
+    client.answers = False
+    run_tick(config, history_path, client=client, now=CRON_AT + TICK_INTERVAL)  # type: ignore[arg-type]
+
+    records = read_job(history_path, config.jobs[0].name)
+    assert _states(records) == ["registered", "running", "failed", "failed"]
+    assert len(client.notifications) == 2
+
+
+def _fail_lock_releases(monkeypatch: pytest.MonkeyPatch) -> None:
+    real = tick_module.job_lock
+
+    @contextmanager
+    def failing_release(path: Path, job_name: str) -> Iterator[bool]:
+        with real(path, job_name) as acquired:
+            yield acquired
+        raise OSError("release failed")
+
+    patch_dispatch(monkeypatch, "job_lock", failing_release)
+
+
+def test_a_lock_that_fails_to_release_after_a_done_run_adds_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config, history_path = _daily_routine(tmp_path, monkeypatch)
+    _fail_lock_releases(monkeypatch)
+    client = FakeClient()
+
+    run_tick(config, history_path, client=client, now=CRON_AT)  # type: ignore[arg-type]
+
+    name = config.jobs[0].name
+    assert _states(read_job(history_path, name)) == ["registered", "running", "done"]
+    assert [title for title, _, _ in client.notifications] == [
+        f"herdr-routines: {name} done"
+    ]
+
+
+def test_a_pipeline_launch_stays_open_when_the_lock_then_fails_to_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its unit is running and may end well, so nothing is said yet."""
+    history_path = tmp_path / "state" / "history.jsonl"
+    job, _ = _pipeline_job(tmp_path, monkeypatch, report="## Outcome: ok\n")
+    config = RoutinesConfig(jobs=(job,))
+    client = FakePipelineClient()
+    run_tick(config, history_path, client=client, now=REGISTER_AT)  # type: ignore[arg-type]
+    _fail_lock_releases(monkeypatch)
+
+    outcome = run_tick(config, history_path, client=client, now=CRON_AT)  # type: ignore[arg-type]
+
+    records = read_job(history_path, job.name)
+    assert _states(records) == ["registered", "running"]
+    assert open_run(records) == records[-1]
+    assert outcome.any_job_failed is True
+    assert client.notifications == []
+
+
+def test_a_message_that_cannot_be_sent_changes_nothing_else(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config, history_path = _daily_routine(tmp_path, monkeypatch)
+
+    class _NoNotifications(FakeClient):
+        def notification_show(self, title, *, body=None, sound="none"):
+            raise RuntimeError("no notification daemon")
+
+    outcome = run_tick(config, history_path, client=_NoNotifications(), now=CRON_AT)  # type: ignore[arg-type]
+
+    records = read_job(history_path, config.jobs[0].name)
+    assert _states(records) == ["registered", "running", "done"]
+    assert outcome.any_job_failed is False
+
+
+def test_a_stale_run_is_told_when_the_tick_closes_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config, history_path = _daily_routine(tmp_path, monkeypatch)
+    name = config.jobs[0].name
+    append(
+        history_path,
+        HistoryRecord(ts=CRON_AT, job=name, state="running", run_id="lost"),
+    )
+    client = FakeClient()
+
+    run_tick(config, history_path, client=client, now=PAST_THE_DEADLINE)  # type: ignore[arg-type]
+
+    last = read_job(history_path, name)[-1]
+    assert (last.state, last.run_id) == ("interrupted_unknown", "lost")
+    assert client.notifications == [
+        (f"herdr-routines: {name} failed", "stale_running_record", "request")
+    ]
+
+
+def test_a_disabled_job_whose_history_cannot_be_read_stops_no_other_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config, history_path = _daily_routine(tmp_path, monkeypatch)
+    nightly = replace(make_pipeline_job(tmp_path), enabled=False)
+    config = replace(config, jobs=(nightly, *config.jobs))
+
+    def unreadable(path: Path, job_name: str) -> list[HistoryRecord]:
+        if job_name == nightly.name:
+            raise ValueError("boom")
+        return read_job(path, job_name)
+
+    patch_dispatch(monkeypatch, "read_job", unreadable)
+
+    outcome = run_tick(config, history_path, client=FakeClient(), now=CRON_AT)  # type: ignore[arg-type]
+
+    assert outcome.summaries == (
+        "nightly-pipeline: failed (unexpected_error)",
+        "retry-routine: done",
+    )
+
+
+def test_a_gated_event_poll_that_raises_every_tick_is_told_once_a_day(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each poll is a dispatch with a run_id of its own, and no `running` row: a run
+    nobody asked for, repeating for as long as its cause lasts."""
+    monkeypatch.setenv("HERDR_PLUGIN_STATE_DIR", str(tmp_path / "state"))
+    history_path = tmp_path / "state" / "history.jsonl"
+    job = make_job(
+        tmp_path,
+        kind="gated",
+        checks=(EVENT_CHECK,),
+        max_workers_per_tick=1,
+        max_attempts_per_target=3,
+    )
+    config = RoutinesConfig(jobs=(job,))
+
+    def broken(job: Job) -> Path:
+        # Not one of the errors a flow expects from a sync, so it reaches the tick.
+        raise ValueError("boom")
+
+    patch_dispatch(monkeypatch, "ensure_repo", broken)
+    client = FakeClient()
+
+    told = []
+    for at in (REGISTER_AT, CRON_AT, CRON_AT + TICK_INTERVAL, CRON_AT + timedelta(1)):
+        run_tick(config, history_path, client=client, now=at)  # type: ignore[arg-type]
+        told.append(len(client.notifications))
+
+    records = read_job(history_path, job.name)
+    assert _states(records) == ["registered", "failed", "failed", "failed"]
+    assert [(r.extra or {}).get("reason") for r in records[1:]] == [
+        "unexpected_error"
+    ] * 3
+    assert told == [0, 1, 1, 2]
+
+
+def test_a_base_gates_final_row_names_what_triggered_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HERDR_PLUGIN_STATE_DIR", str(tmp_path / "state"))
+    history_path = tmp_path / "state" / "history.jsonl"
+    job = make_job(
+        tmp_path,
+        kind="gated",
+        target="base",
+        checks=(GateCheck(kind="command", command="true"),),
+        max_attempts_per_target=3,
+    )
+    config = RoutinesConfig(jobs=(job,))
+    patch_dispatch(monkeypatch, "ensure_repo", lambda job: job.repo)
+    run_tick(
+        config,
+        history_path,
+        client=FakeClient(),  # type: ignore[arg-type]
+        now=REGISTER_AT,
+    )
+
+    # `tmp_path` is no git repository, so the run ends at the gate's worktree.
+    run_tick(
+        config,
+        history_path,
+        client=FakeClient(),  # type: ignore[arg-type]
+        now=CRON_AT,
+    )
+
+    final = read_job(history_path, job.name)[-1]
+    assert (final.state, (final.extra or {}).get("trigger")) == ("failed", "cron")

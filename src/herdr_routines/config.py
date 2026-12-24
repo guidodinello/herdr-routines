@@ -76,9 +76,9 @@ def split_provider_model(model: str) -> tuple[str, str]:
 WorkspaceMode = Literal["worktree", "root"]
 OnMissed = Literal["log", "notify"]
 
-# Per-job notification policy (issue 009). Governs the terminal-state `_notify()` calls
-# in tick.py — not `on_missed`, which is its own pre-existing opt-in and stays orthogonal
-# (see tick.py's `_notify_gate` docstring for the full four-tier semantics). "terminal"
+# Per-job notification policy (issue 009). Governs the messages `endings` sends about a
+# run — not `on_missed`, which is its own pre-existing opt-in and stays orthogonal (see
+# `endings._notify_gate`'s docstring for the full four-tier semantics). "terminal"
 # is the default: it reproduces pre-issue-009 behavior exactly (one notification per
 # run's terminal outcome — done or failed — never a mid-run progress ping), which is
 # what "defaulting to a single terminal-state notification" in the issue's acceptance
@@ -416,8 +416,8 @@ class Job:
     )
     on_missed: OnMissed = field(default="log", metadata=JobKey(shared=True).metadata)
     # Notification policy (issue 009): "always" | "terminal" (default) | "on-finding" |
-    # "on-failure". Governs tick.py's terminal-state `_notify()` calls; `on_missed` is
-    # unaffected — see tick._notify_gate.
+    # "on-failure". Governs the messages `endings` sends about a run; `on_missed` is
+    # unaffected — see endings._notify_gate.
     notify_policy: NotifyPolicy = field(
         default="terminal", metadata=JobKey(shared=True).metadata
     )

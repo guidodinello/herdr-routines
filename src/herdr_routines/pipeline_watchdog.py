@@ -35,9 +35,9 @@ Design notes (see the issue for the full incident writeup):
   against a live `herdr` server: closing a pane running a foreground child kills that
   child's process group, not just the UI), records the resume in the run's state, then
   registers a resume unit. When the run is not resumable it kills any live
-  `pl-<N>-<run_id>` agent, writes a terminal report distinguishing this from a normal
-  stage-7 report, and fires the same notification channel routine job failures already
-  use.
+  `pl-<N>-<run_id>` agent and writes a terminal report distinguishing this from a normal
+  stage-7 report. The sweep announces a resume, and a reaped run only when history has
+  no row for it; otherwise the tick reads the report and tells.
 - At most `MAX_PIPELINE_RESUMES` automatic resumes total (tracked by `resume_count`);
   after that it falls back to kill-and-report. A run that history already closed goes
   straight to kill-and-report, and a resumed one keeps its launch's trigger, attempt and
@@ -663,11 +663,6 @@ def _resume_run(
             lines=lines,
             title="watchdog report",
         )
-        _notify(
-            client,
-            f"herdr-routines: pipeline {run.run_id} resume failed",
-            body=f"resume launch failed (rc {rc}); see {report}",
-        )
         return (
             WatchdogAction(
                 run_id=run.run_id,
@@ -807,26 +802,28 @@ def _reap_stalled_run(
         ),
         None,
     )
-    if killed_agents:
-        _notify(
-            client,
-            f"herdr-routines: pipeline {run.run_id} stalled, worker killed",
-            body=f"stage {stage_killed} agent(s) {', '.join(sorted(killed_agents))} "
-            f"killed past deadline; see {report}",
-        )
-    elif host_rebooted:
-        _notify(
-            client,
-            f"herdr-routines: pipeline {run.run_id} failed, host rebooted mid-run",
-            body=f"host booted after the orchestrator's last state write; "
-            f"failed early instead of waiting the deadline. See {report}",
-        )
-    else:
-        _notify(
-            client,
-            f"herdr-routines: pipeline {run.run_id} stalled, no report",
-            body=f"deadline exceeded, no live worker found; see {report}",
-        )
+    # A run with a row in history ends in the tick, which reads this report and sends
+    # the run's one message. Nobody else will tell about a run history does not have.
+    in_history = any(
+        (r.extra or {}).get("pipeline_run_id") == run.run_id for r in recorded_history
+    )
+    if not in_history:
+        if killed_agents:
+            title = "stalled, worker killed"
+            body = (
+                f"stage {stage_killed} agent(s) {', '.join(sorted(killed_agents))} "
+                f"killed past deadline; see {report}"
+            )
+        elif host_rebooted:
+            title = "failed, host rebooted mid-run"
+            body = (
+                "host booted after the orchestrator's last state write; "
+                f"failed early instead of waiting the deadline. See {report}"
+            )
+        else:
+            title = "stalled, no report"
+            body = f"deadline exceeded, no live worker found; see {report}"
+        _notify(client, f"herdr-routines: pipeline {run.run_id} {title}", body=body)
     return WatchdogAction(
         run_id=run.run_id,
         killed_agents=tuple(sorted(killed_agents)),
@@ -845,10 +842,12 @@ def run_watchdog(
     now: datetime | None = None,
     boot_epoch: float | None = None,
 ) -> list[WatchdogAction]:
-    """One watchdog sweep: find every stalled in-flight run, kill any live worker it
-    left running, write its terminal report, and notify. Never raises — a single run's
-    failure of any kind (`herdr`, a filesystem error writing its report) is logged and
-    the sweep continues with the rest (fail-open, same posture as `ps.py`/`gc.py`)."""
+    """One watchdog sweep: find every stalled in-flight run, then resume it, or kill any
+    live worker it left running and write its terminal report. It announces a resume,
+    and a reaped run only when history has no row for it; otherwise the tick tells.
+    Never raises — a single run's failure of any kind (`herdr`, a filesystem error
+    writing its report) is logged and the sweep continues with the rest (fail-open, same
+    posture as `ps.py`/`gc.py`)."""
     now = now or datetime.now(UTC)
     if boot_epoch is None:
         boot_epoch = system_boot_epoch()

@@ -34,14 +34,13 @@ from herdr_routines.config import (
     JobInvariantError,
 )
 from herdr_routines.dispatch_common import (
-    NotifyKind,
+    Occurrence,
     _add_worktree,
     _cleanup_worktree,
     _fallback_note,
-    _notify,
-    _notify_gate,
     _WorkerFailed,
 )
+from herdr_routines.endings import Notice, Run
 from herdr_routines.findings import (
     Finding,
     FindingDiff,
@@ -64,13 +63,8 @@ from herdr_routines.herdr import (
     HerdrClient,
     HerdrCliError,
 )
-from herdr_routines.history import (
-    HistoryExtra,
-    HistoryRecord,
-    append,
-    default_reports_dir,
-)
-from herdr_routines.reasons import Reason, ReasonText
+from herdr_routines.history import HistoryExtra, default_reports_dir
+from herdr_routines.reasons import NotifyKind, Reason, ReasonText
 from herdr_routines.repos import (
     CheckoutBusy,
     ensure_repo,
@@ -200,51 +194,39 @@ def _agent_failure_reason(end: AgentEnd) -> Reason | ReasonText | None:
     return end.reason
 
 
-def _record_audit_failure(
-    job: Job,
-    history_path: Path,
-    *,
-    client: HerdrClient,
-    now: datetime,
-    run_id: str,
+def _audit_failed(
+    run: Run,
     paths: _AuditPaths,
     reason: Reason | ReasonText,
     extra: HistoryExtra | None = None,
 ) -> tuple[str, bool]:
-    if _notify_gate(job, _AUDIT_GATE_NOTIFY_KIND["failed"]):
-        _notify(client, f"herdr-routines: {job.name} failed", body=reason)
-    failure_extra = HistoryExtra(
+    """End a run that got no verdict from its audit."""
+    facts = HistoryExtra(
         gate="failed",
-        target=job.target or "base",
-        reason=reason,
+        target=run.job.target or "base",
         manifest_path=str(paths.manifest),
         ledger_path=str(paths.ledger),
         report_path=str(paths.report),
         report_written=False,
     )
     if extra:
-        failure_extra.update(extra)
-    append(
-        history_path,
-        HistoryRecord.new(
-            ts=now,
-            job=job.name,
-            state="failed",
-            run_id=run_id,
-            extra=failure_extra,
-        ),
-    )
-    return f"{job.name}: failed ({reason})", True
+        facts.update(extra)
+    return run.end("failed", reason, facts=facts)
 
 
 def _audit_cycle(
-    job: Job, history_path: Path, *, client: HerdrClient, now: datetime, run_id: str
+    job: Job,
+    history_path: Path,
+    *,
+    client: HerdrClient,
+    now: datetime,
+    occurrence: Occurrence,
 ) -> tuple[str, bool]:
     """One cron fire of a kind: audit job: run the audit (phase 1), diff its manifest
     against the ledger (phase 2), then dispatch at most one fix worker (phase 3)."""
-    paths = _AuditPaths.for_run(job.name, run_id)
+    paths = _AuditPaths.for_run(job.name, occurrence.run_id)
     failure, fallback_model = _run_audit(
-        job, history_path, client=client, now=now, run_id=run_id, paths=paths
+        Run(job, history_path, client, now, occurrence), paths=paths
     )
     if failure is not None:
         return failure
@@ -253,20 +235,14 @@ def _audit_cycle(
         history_path,
         client=client,
         now=now,
-        run_id=run_id,
+        occurrence=occurrence,
         paths=paths,
         fallback_model=fallback_model,
     )
 
 
 def _run_audit(
-    job: Job,
-    history_path: Path,
-    *,
-    client: HerdrClient,
-    now: datetime,
-    run_id: str,
-    paths: _AuditPaths,
+    run: Run, *, paths: _AuditPaths
 ) -> tuple[tuple[str, bool] | None, str | None]:
     """Phase 1: run the audit in its own `audit-<run_id>` worktree at `base`, which is
     removed before this returns. Returns `(failure, fallback_model)`: `failure` is the
@@ -276,22 +252,13 @@ def _run_audit(
 
     `audit.command`'s exit code is not the gate: non-zero is the healthy case for an
     audit, so only 127 (the binary is missing) is a failure."""
+    job, client, run_id = run.job, run.client, run.occurrence.run_id
     audit = job.require_audit()
 
     def _fail(
         reason: Reason | ReasonText, extra: HistoryExtra
     ) -> tuple[tuple[str, bool], None]:
-        failure = _record_audit_failure(
-            job,
-            history_path,
-            client=client,
-            now=now,
-            run_id=run_id,
-            paths=paths,
-            reason=reason,
-            extra=extra,
-        )
-        return failure, None
+        return _audit_failed(run, paths, reason, extra), None
 
     try:
         ensure_repo(job)
@@ -506,7 +473,7 @@ def _diff_and_fix(
     *,
     client: HerdrClient,
     now: datetime,
-    run_id: str,
+    occurrence: Occurrence,
     paths: _AuditPaths,
     fallback_model: str | None = None,
 ) -> tuple[str, bool]:
@@ -520,21 +487,17 @@ def _diff_and_fix(
 
     `fallback_model` is the audit agent's."""
     job.require_audit()  # fail before the ledger is written, not in the dispatch
+    run = Run(job, history_path, client, now, occurrence)
+    run_id = occurrence.run_id
 
     def _fail(reason: Reason) -> tuple[str, bool]:
-        return _record_audit_failure(
-            job,
-            history_path,
-            client=client,
-            now=now,
-            run_id=run_id,
-            paths=paths,
-            reason=reason,
-            extra=(
-                None
-                if fallback_model is None
-                else HistoryExtra(fallback_model=fallback_model)
-            ),
+        return _audit_failed(
+            run,
+            paths,
+            reason,
+            None
+            if fallback_model is None
+            else HistoryExtra(fallback_model=fallback_model),
         )
 
     manifest = load_findings_manifest_full(paths.manifest)
@@ -649,14 +612,19 @@ def _diff_and_fix(
 
     on_fallback = [] if fallback_model is None else ["audit agent"]
 
-    def _notify_outcome(body: str) -> None:
+    def _done(body: str) -> tuple[str, bool]:
         kind = _AUDIT_GATE_NOTIFY_KIND[gate]
         if on_fallback:
             # As on every other job, needing the fallback is worth telling.
             who = " and ".join(on_fallback)
             kind, body = "finding", f"{body}; {who} {_fallback_note(job)}"
-        if _notify_gate(job, kind):
-            _notify(client, f"herdr-routines: {job.name} {gate}", body=body)
+        return run.end(
+            "done",
+            report=paths.report,
+            facts=extra,
+            notice=Notice(headline=gate, body=body, kind=kind),
+            summary=f"{job.name}: done ({gate})",
+        )
 
     if fallback_model is not None:
         extra["fallback_model"] = fallback_model
@@ -668,14 +636,7 @@ def _diff_and_fix(
             body = f"{len(suppressed_ids)} suppressed at budget"
         else:
             body = "clean"
-        _notify_outcome(body)
-        append(
-            history_path,
-            HistoryRecord.new(
-                ts=now, job=job.name, state="done", run_id=run_id, extra=extra
-            ),
-        )
-        return f"{job.name}: done ({gate})", False
+        return _done(body)
 
     by_id = {f.id: f for f in manifest.findings}
     worker = _dispatch_audit_fix(
@@ -720,28 +681,13 @@ def _diff_and_fix(
     if reason is not None:
         if reason == "quota_exhausted":
             save_ledger(paths.ledger, give_back_attempts(updated, dispatched_ids))
-        extra.update({"reason": reason, "error": worker.error})
-        if _notify_gate(job, _AUDIT_GATE_NOTIFY_KIND["failed"]):
-            _notify(client, f"herdr-routines: {job.name} failed", body=reason)
-        append(
-            history_path,
-            HistoryRecord.new(
-                ts=now, job=job.name, state="failed", run_id=run_id, extra=extra
-            ),
-        )
-        return f"{job.name}: failed ({reason})", True
+        extra["error"] = worker.error
+        return run.end("failed", reason, report=paths.report, facts=extra)
 
     # The worker settled: its findings are handed off, so an unmerged fix PR is not
     # dispatched again next cycle. A failed dispatch (above) keeps them queued for a retry.
     save_ledger(paths.ledger, mark_handed_off(updated, dispatched_ids))
-    _notify_outcome(f"fix worker ran for {len(dispatched_ids)} findings")
-    append(
-        history_path,
-        HistoryRecord.new(
-            ts=now, job=job.name, state="done", run_id=run_id, extra=extra
-        ),
-    )
-    return f"{job.name}: done ({gate})", False
+    return _done(f"fix worker ran for {len(dispatched_ids)} findings")
 
 
 def _live_audit_agent_exists(client: HerdrClient, job: Job) -> bool:

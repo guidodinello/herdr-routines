@@ -31,11 +31,9 @@ from herdr_routines.config import (
     VerifyGate,
 )
 from herdr_routines.dispatch_common import (
-    _dirty_worktree_already_reported,
+    Occurrence,
     _fallback_note,
     _find_existing_worktree,
-    _notify,
-    _notify_gate,
     _pr_worker_is_live,
     _quota_verdict,
     _run_fix_worker,
@@ -44,12 +42,19 @@ from herdr_routines.dispatch_common import (
     _WorkerResult,
     _WorkerSettled,
     _worktree_reuse_check,
-    quota_already_reported,
     quota_note,
+)
+from herdr_routines.endings import (
+    EndState,
+    Notice,
+    PrRef,
+    Run,
+    already_told_of_edits,
 )
 from herdr_routines.gates import remote_owner_and_repo
 from herdr_routines.github import (
     GhClient,
+    GitHubError,
     PullRequest,
     RealGhClient,
     TrustedAuthors,
@@ -60,9 +65,6 @@ from herdr_routines.herdr import (
 )
 from herdr_routines.history import (
     HistoryExtra,
-    HistoryRecord,
-    HistoryState,
-    append,
     default_reports_dir,
     read_job,
 )
@@ -83,7 +85,7 @@ def _process_pr_target(
     *,
     client: HerdrClient,
     now: datetime,
-    run_id: str,
+    occurrence: Occurrence,
     trusted_review_authors: tuple[str, ...] = DEFAULT_TRUSTED_REVIEW_AUTHORS,
 ) -> tuple[str, bool]:
     """PR-target gate: enumerate eligible PRs, dispatch fix workers per flagged PR.
@@ -91,6 +93,8 @@ def _process_pr_target(
     Only PRs and review threads from trusted authors (``trusted_review_authors`` plus
     the authenticated gh user, `TrustedAuthors.of`) are considered, so no other
     account's text can make a PR eligible or reach a fix worker's prompt."""
+    run = Run(job, history_path, client, now, occurrence)
+    run_id = occurrence.run_id
     gh = RealGhClient()
 
     # Ensure repo checkout before any git remote / worktree operations
@@ -104,77 +108,29 @@ def _process_pr_target(
         reason: Reason = (
             "clone_failed" if not (job.repo / ".git").exists() else "repo_sync_failed"
         )
-        append(
-            history_path,
-            HistoryRecord.new(
-                ts=now,
-                job=job.name,
-                state="failed",
-                run_id=run_id,
-                extra=HistoryExtra(reason=reason, error=str(e)),
-            ),
-        )
-        if _notify_gate(job, "failure"):
-            _notify(
-                client,
-                f"herdr-routines: {job.name} failed",
-                body=reason,
-                sound="request",
-            )
-        return f"{job.name}: failed ({reason})", True
+        return run.end("failed", reason, error=str(e))
 
     try:
         owner, repo_name = remote_owner_and_repo(job.repo)
     except Exception as e:  # noqa: BLE001
-        append(
-            history_path,
-            HistoryRecord.new(
-                ts=now,
-                job=job.name,
-                state="failed",
-                run_id=run_id,
-                extra=HistoryExtra(reason="repo_detection_failed", error=str(e)),
-            ),
-        )
-        if _notify_gate(job, "failure"):
-            _notify(
-                client,
-                f"herdr-routines: {job.name} failed",
-                body="repo_detection_failed",
-                sound="request",
-            )
-        return f"{job.name}: failed (repo_detection_failed)", True
+        return run.end("failed", "repo_detection_failed", error=str(e))
 
     try:
         author = gh.api_user()
     except Exception as e:  # noqa: BLE001
-        append(
-            history_path,
-            HistoryRecord.new(
-                ts=now,
-                job=job.name,
-                state="failed",
-                run_id=run_id,
-                extra=HistoryExtra(reason="gh_auth_missing", error=str(e)),
-            ),
-        )
-        if _notify_gate(job, "failure"):
-            _notify(
-                client,
-                f"herdr-routines: {job.name} failed",
-                body="gh_auth_missing",
-                sound="request",
-            )
-        return f"{job.name}: failed (gh_auth_missing)", True
+        return run.end("failed", "gh_auth_missing", error=str(e))
 
     trusted = TrustedAuthors.of(trusted_review_authors, viewer_login=author)
-    open_prs = list_open_prs(
-        gh,
-        owner=owner,
-        repo=repo_name,
-        branch_prefix="auto/",
-        trusted_authors=trusted,
-    )
+    try:
+        open_prs = list_open_prs(
+            gh,
+            owner=owner,
+            repo=repo_name,
+            branch_prefix="auto/",
+            trusted_authors=trusted,
+        )
+    except GitHubError as e:
+        return run.end("failed", "pr_list_failed", error=str(e))
 
     eligible: list[EligiblePR] = []
     for pr_info in open_prs:
@@ -199,9 +155,6 @@ def _process_pr_target(
         and r.extra.get("reason") == "max_attempts_exceeded"
     }
     unspent: list[tuple[EligiblePR, int]] = []
-    # Rows about PRs that get no worker, each with the (title, body) to send with it. They
-    # are written after the dispatching.
-    no_worker: list[tuple[HistoryRecord, tuple[str, str] | None]] = []
     looked_at: list[EligiblePR] = []
     spent_count = 0
     for elig_pr in eligible:
@@ -213,20 +166,13 @@ def _process_pr_target(
         spent_count += 1
         if elig_pr.pr.number in reported_spent:
             continue
-        row = HistoryRecord.new(
-            ts=now,
-            job=job.name,
-            state="skipped",
-            run_id=run_id,
-            extra=HistoryExtra(
-                reason="max_attempts_exceeded",
-                pr_number=elig_pr.pr.number,
-                attempt=attempt,
-                target="pr",
-            ),
+        run.progress(
+            PrRef(elig_pr.pr.number),
+            "skipped",
+            "max_attempts_exceeded",
+            facts=HistoryExtra(attempt=attempt, target="pr"),
+            notice=Notice(headline=f"PR #{elig_pr.pr.number} skipped"),
         )
-        title = f"herdr-routines: {job.name} PR #{elig_pr.pr.number} skipped"
-        no_worker.append((row, (title, "max_attempts_exceeded")))
 
     # A walled PR goes to the back, so a false match cannot hold back the others.
     walls = last_quota_walls(history_path, job.name, field="pr_number", now=now)
@@ -240,9 +186,6 @@ def _process_pr_target(
     held_back = 0
     # The PR and marker of the quota wall that ended the dispatching.
     wall: str | None = None
-    wall_already_reported = quota_already_reported(
-        history_path, job.name, run_id=run_id, now=now
-    )
     # Skips that are neither the cap, the attempt budget nor the wall (issue 070): a PR
     # whose head could not be read, or whose worktree a human has to clean.
     skipped_other = 0
@@ -269,21 +212,12 @@ def _process_pr_target(
                 job.name,
                 elig_pr.pr.number,
             )
-            row = HistoryRecord.new(
-                ts=now,
-                job=job.name,
-                state="skipped",
-                # The run_id links this row to the run's trigger, so a manual run does
-                # not use up a cron occurrence.
-                run_id=run_id,
-                extra=HistoryExtra(
-                    reason="pr_head_unknown",
-                    pr_number=elig_pr.pr.number,
-                    attempt=attempt,
-                    target="pr",
-                ),
+            run.progress(
+                PrRef(elig_pr.pr.number),
+                "skipped",
+                "pr_head_unknown",
+                facts=HistoryExtra(attempt=attempt, target="pr"),
             )
-            no_worker.append((row, None))
             skipped_other += 1
             continue
 
@@ -333,31 +267,23 @@ def _process_pr_target(
             and worker_outcome.worktree_path is not None
         ):
             wt = worker_outcome.worktree_path
-            first_detection = not _dirty_worktree_already_reported(
-                history_path, job.name, wt
-            )
-            row = HistoryRecord.new(
-                ts=now,
-                job=job.name,
-                state="skipped",
-                run_id=run_id,
-                extra=HistoryExtra(
-                    reason=worker_outcome.reason,
-                    error=worker_outcome.error,
-                    pr_number=elig_pr.pr.number,
+            notice = None
+            if not already_told_of_edits(history_path, job.name, wt):
+                notice = _blocked_notice(elig_pr.pr.number, wt)
+            run.progress(
+                PrRef(elig_pr.pr.number),
+                "skipped",
+                worker_outcome.reason,
+                error=worker_outcome.error,
+                facts=HistoryExtra(
                     headRefName=elig_pr.pr.head_ref,
                     attempt=attempt,
                     target="pr",
                     worktree_path=wt,
                 ),
+                edits_left_in=wt,
+                notice=notice,
             )
-            notice = None
-            if first_detection:
-                notice = (
-                    f"herdr-routines: {job.name} PR #{elig_pr.pr.number} blocked",
-                    f"uncommitted changes in {wt}; rescue or discard by hand",
-                )
-            no_worker.append((row, notice))
             dirty_worktrees.append((elig_pr.pr.number, wt, worker_outcome.reason))
             skipped_other += 1
             continue
@@ -382,14 +308,6 @@ def _process_pr_target(
                 if failed_gate is not None:
                     outcome_state = "failed"
                     outcome_reason = failed_gate.reason
-                    if outcome_reason == verify.REASON_LEFT_UNCOMMITTED:
-                        dirty_worktrees.append(
-                            (
-                                elig_pr.pr.number,
-                                worker_outcome.worktree_path or "",
-                                outcome_reason,
-                            )
-                        )
             if (marker := _quota_verdict(worker_outcome, verify_results)) is not None:
                 outcome_state = "failed"
                 outcome_reason, outcome_error = "quota_exhausted", marker
@@ -397,8 +315,19 @@ def _process_pr_target(
             outcome_reason = worker_outcome.reason
             outcome_error = worker_outcome.error
 
+        # A worker starts on a clean tree, so what it leaves is news whatever it ended
+        # as. A killed one ran no gate to say so.
+        left = None
+        tree = worker_outcome.worktree_path
+        if (
+            outcome_state == "failed"
+            and tree is not None
+            and verify.has_uncommitted_changes(Path(tree))
+        ):
+            left = tree
+            dirty_worktrees.append((elig_pr.pr.number, tree, str(outcome_reason)))
+
         extra_record = HistoryExtra(
-            pr_number=elig_pr.pr.number,
             headRefName=elig_pr.pr.head_ref,
             attempt=attempt,
             eligible_reason=elig_pr.reason,
@@ -421,7 +350,7 @@ def _process_pr_target(
                 {"gate": r.gate, "passed": r.passed, "reason": r.reason}
                 for r in verify_results
             ]
-        if isinstance(worker_outcome, _WorkerSettled) and worker_outcome.worktree_path:
+        if worker_outcome.worktree_path:
             extra_record["worktree_path"] = worker_outcome.worktree_path
         if outcome_state == "failed":
             log.warning(
@@ -432,15 +361,14 @@ def _process_pr_target(
                 outcome_error,
             )
 
-        append(
-            history_path,
-            HistoryRecord.new(
-                ts=now,
-                job=job.name,
-                state=outcome_state,
-                run_id=run_id,
-                extra=extra_record,
-            ),
+        run.progress(
+            PrRef(elig_pr.pr.number),
+            outcome_state,
+            facts=extra_record,
+            edits_left_in=left,
+            # With the row: the row says the tree was told about, and the run may die
+            # before it ends.
+            notice=None if left is None else _blocked_notice(elig_pr.pr.number, left),
         )
 
         if outcome_state == "failed":
@@ -449,13 +377,10 @@ def _process_pr_target(
             wall = f"PR #{elig_pr.pr.number}: {outcome_error}"
         dispatched_count += 1
 
-    for row, notice in no_worker:
-        append(history_path, row)
-        if notice is not None and _notify_gate(job, "failure"):
-            _notify(client, notice[0], body=notice[1], sound="request")
     skipped_count = spent_count + skipped_other + skipped_over_cap + held_back
-    state: HistoryState = "failed" if failed_count else "done"
+    state: EndState = "failed" if failed_count else "done"
 
+    report: Path | None = None
     try:
         reports_dir = default_reports_dir()
         reports_dir.mkdir(parents=True, exist_ok=True)
@@ -485,6 +410,7 @@ def _process_pr_target(
                 for number, wt_path, why in dirty_worktrees
             ]
         report_path.write_text("\n".join(report_lines) + "\n")
+        report = report_path
     except Exception as e:  # noqa: BLE001
         log.warning("%s: could not write aggregate report: %s", job.name, e)
 
@@ -495,59 +421,45 @@ def _process_pr_target(
         f"failed={failed_count})"
     )
 
-    append(
-        history_path,
-        HistoryRecord.new(
-            ts=now,
-            job=job.name,
-            state=state,
-            run_id=run_id,
-            extra=HistoryExtra(
-                gate="failed" if failed_count else "passed",
-                target="pr",
-                enumerated=len(open_prs),
-                eligible=len(eligible),
-                dispatched=dispatched_count,
-                skipped=skipped_count,
-                failed=failed_count,
-            ),
+    if failed_count:
+        body = f"{dispatched_count} dispatched, {skipped_count} skipped"
+        if wall is not None:
+            body += f"; {wall}; {quota_note(now)}"
+        # A wall is the run's only quota failure, since it ends the dispatching.
+        walled_only = wall is not None and failed_count == 1
+        notice = Notice(body=body, cause="quota_exhausted" if walled_only else None)
+    else:
+        # dispatched_count > 0 means the gate found eligible PRs and dispatched fix
+        # workers for them — worth a "finding"-tier notification even though the job
+        # itself didn't fail; a clean run with nothing eligible is "success"-tier
+        # (on-failure's default silence is exactly the "nothing to report" case issue
+        # 009 wants suppressed).
+        notice = Notice(
+            kind="finding" if dispatched_count > 0 else None,
+            body=_fallback_note(job) if used_fallback else None,
+        )
+    return run.end(
+        state,
+        report=report,
+        facts=HistoryExtra(
+            gate="failed" if failed_count else "passed",
+            target="pr",
+            enumerated=len(open_prs),
+            eligible=len(eligible),
+            dispatched=dispatched_count,
+            skipped=skipped_count,
+            failed=failed_count,
         ),
+        notice=notice,
+        summary=summary,
     )
 
-    if failed_count:
-        # A wall is the run's only quota failure, since it ends the dispatching.
-        repeated_wall = wall and wall_already_reported and failed_count == 1
-        if not repeated_wall and _notify_gate(job, "failure"):
-            body = f"{dispatched_count} dispatched, {skipped_count} skipped"
-            left = [
-                wt_path
-                for _, wt_path, why in dirty_worktrees
-                if why == verify.REASON_LEFT_UNCOMMITTED
-            ]
-            if left:
-                body += f"; uncommitted changes kept at {', '.join(left)}"
-            if wall is not None:
-                body += f"; {wall}; {quota_note(now)}"
-            _notify(
-                client,
-                f"herdr-routines: {job.name} failed",
-                body=body,
-                sound="request",
-            )
-        return summary, True
 
-    # dispatched_count > 0 means the gate found eligible PRs and dispatched fix workers
-    # for them — worth a "finding"-tier notification even though the job itself didn't
-    # fail; a clean run with nothing eligible is "success"-tier (on-failure's default
-    # silence is exactly the "nothing to report" case issue 009 wants suppressed).
-    if _notify_gate(job, "finding" if dispatched_count > 0 else "success"):
-        _notify(
-            client,
-            f"herdr-routines: {job.name} done",
-            body=_fallback_note(job) if used_fallback else None,
-            sound="done",
-        )
-    return summary, False
+def _blocked_notice(number: int, tree: str) -> Notice:
+    return Notice(
+        headline=f"PR #{number} blocked",
+        body=f"uncommitted changes in {tree}; rescue or discard by hand",
+    )
 
 
 def _dispatch_fix_worker(
@@ -596,6 +508,10 @@ def _dispatch_fix_worker(
     # Create report dir
     try:
         report_path.parent.mkdir(parents=True, exist_ok=True)
+        # A run served again has the same run_id: a report here is an earlier pass's.
+        # Set aside, not deleted: only `prune` removes reports, this file included.
+        if report_path.exists():
+            report_path.replace(report_path.with_suffix(".earlier.md"))
     except OSError as e:
         return _WorkerFailed(reason="report_dir_creation_failed", error=str(e))
 

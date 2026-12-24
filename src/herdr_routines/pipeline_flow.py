@@ -17,11 +17,10 @@ from herdr_routines.config import (
     Job,
 )
 from herdr_routines.dispatch_common import (
+    Occurrence,
     _live_agent_exists,
-    _notify,
-    _notify_gate,
-    _with_trigger,
 )
+from herdr_routines.endings import EndState, Run
 from herdr_routines.herdr import (
     HerdrClient,
     HerdrCliError,
@@ -29,7 +28,6 @@ from herdr_routines.herdr import (
 from herdr_routines.history import (
     HistoryExtra,
     HistoryRecord,
-    HistoryState,
     append,
     default_reports_dir,
 )
@@ -65,7 +63,7 @@ log = get_logger(__name__)
 
 # Matches the launcher script's `-p RuntimeMaxSec=...` margin (scripts/pipeline-launch.sh
 # and design.md's TimeoutStartSec precedent): the systemd unit outlives the orchestrator's
-# own `deadline_ms` so it can write a partial report + notify before any kill.
+# own `deadline_ms` so it can write a partial report before any kill.
 PIPELINE_UNIT_MARGIN_MS = 600_000
 
 # How long after a boot tick leaves a run the reboot killed to the watchdog, even past its
@@ -120,7 +118,7 @@ def _waiting_for_watchdog_after_reboot(bare_run_id: str, *, now: datetime) -> bo
 
 def _classify_pipeline_outcome(
     report_text: str,
-) -> tuple[HistoryState, Reason | ReasonText | None]:
+) -> tuple[EndState, Reason | ReasonText | None]:
     """(history_state, reason) from a terminal report's first `## Outcome:` line.
 
     `partial (deadline exceeded)` is tolerated content-wise (the orchestrator is
@@ -130,11 +128,11 @@ def _classify_pipeline_outcome(
     `skipped (…)` is its own terminal state, not a flavour of failure: `pipeline-prepare`
     writes `## Outcome: skipped (no_feature)` when the backlog is empty and the launcher
     starts no agent at all (issue 054 phase A, which closes issue 052). A healthy night
-    with nothing to build must not read as a red history line — and the reconcile path
-    below returns before the failure notification for it. The parenthesised text is
-    returned as the reason so a *different* skip (`skipped (deadline_not_reached)`)
-    records what actually happened rather than being filed under `no_feature`; the
-    `skipped` early return in the caller is what keeps a reason from becoming a retry."""
+    with nothing to build must not read as a red history line, and a skip sends no
+    message (`endings`). The parenthesised text is returned as the reason so a
+    *different* skip (`skipped (deadline_not_reached)`) records what actually happened
+    rather than being filed under `no_feature`; only a `failed` row is retried, so that
+    reason never becomes a retry."""
     outcome = pipeline_state.report_outcome(report_text)
     if outcome is None:
         return "interrupted_unknown", "outcome_marker_missing"
@@ -243,6 +241,7 @@ def _launch_pipeline_run(
     `running_extra` goes into the `running` record's `extra` (scheduled_for/
     late_seconds)."""
     report_path = pipeline_report_path(bare_run_id)
+    run = Run(job, history_path, client, now, Occurrence(run_id, running_extra))
     unit_name = f"{PIPELINE_UNIT_PREFIX}{bare_run_id}"
     # Recorded in the `running` record below: the watchdog reads it from history.
     deadline_epoch = pipeline_deadline_epoch(job, now)
@@ -253,27 +252,7 @@ def _launch_pipeline_run(
         # Contention, not a failed launch (issue 079): the dispatch records it as a skip.
         raise
     except RuntimeError as e:
-        append(
-            history_path,
-            HistoryRecord.new(
-                ts=now,
-                job=job.name,
-                state="failed",
-                run_id=run_id,
-                extra=_with_trigger(
-                    running_extra,
-                    HistoryExtra(reason="repo_sync_failed", error=str(e)),
-                ),
-            ),
-        )
-        if _notify_gate(job, "failure"):
-            _notify(
-                client,
-                f"herdr-routines: {job.name} failed",
-                body="repo_sync_failed",
-                sound="request",
-            )
-        return f"{job.name}: failed (repo_sync_failed)", True
+        return run.end("failed", "repo_sync_failed", error=str(e), facts=running_extra)
 
     argv = _build_pipeline_launch_argv(
         job,
@@ -287,29 +266,9 @@ def _launch_pipeline_run(
     # or tick died in between (issue 026 AC #2).
     rc, _out, err = launch_pipeline(argv)
     if rc != 0:
-        append(
-            history_path,
-            HistoryRecord.new(
-                ts=now,
-                job=job.name,
-                state="failed",
-                run_id=run_id,
-                extra=_with_trigger(
-                    running_extra,
-                    HistoryExtra(
-                        reason="launch_failed", rc=rc, error=err.strip()[:2000]
-                    ),
-                ),
-            ),
-        )
-        if _notify_gate(job, "failure"):
-            _notify(
-                client,
-                f"herdr-routines: {job.name} failed",
-                body="launch_failed",
-                sound="request",
-            )
-        return f"{job.name}: failed (launch_failed)", True
+        facts = running_extra.copy()
+        facts["rc"] = rc
+        return run.end("failed", "launch_failed", error=err.strip()[:2000], facts=facts)
 
     append(
         history_path,

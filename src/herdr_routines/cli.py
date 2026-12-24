@@ -31,7 +31,7 @@ from herdr_routines.config import (
 )
 from herdr_routines.config_file import ConfigError, load_config
 from herdr_routines.digest import digest_now
-from herdr_routines.dispatch_common import Occurrence, _notify
+from herdr_routines.dispatch_common import Occurrence
 from herdr_routines.gates import (
     GATE_STAGE_CHOICES,
     PR_GATE_STAGES,
@@ -944,12 +944,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
         log.error("%s: run refused: %s; try again later", job.name, reason)
         if args.trigger == TRIGGER_REQUEST:
             # Detached from Telegram, so nobody reads the log: say so where they look.
-            _notify(
-                HerdrClient(),
-                f"herdr-routines: {job.name} request refused",
-                body=f"{reason}; send /job again later",
-                sound="request",
-            )
+            title = f"herdr-routines: {job.name} request refused"
+            try:
+                HerdrClient().notification_show(
+                    title, body=f"{reason}; send /job again later", sound="request"
+                )
+            except HerdrCliError as e:
+                log.warning("%s: notification failed: %s", title, e)
         return 1
     summary, failed = outcome.summary, outcome.failed
     (log.error if failed else log.info)(summary)

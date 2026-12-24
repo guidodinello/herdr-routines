@@ -1,6 +1,7 @@
 """Post-run verify gates (issue 071), driven through the real entry points: `execute_run`,
 the tick's routine path and `herdr-routines run`, not only the gate functions."""
 
+import subprocess
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -27,7 +28,12 @@ from herdr_routines.runner import (
     execute_run,
 )
 from herdr_routines.tick import run_tick
-from herdr_routines.verify import VERIFY_GATES, parse_declared_target
+from herdr_routines.verify import (
+    VERIFY_GATES,
+    has_uncommitted_changes,
+    parse_declared_target,
+    worktree_status,
+)
 from tests.dispatch_modules import patch_dispatch
 from tests.fake_github import FakeGitHub, comment, pr
 from tests.gh_wire import GhWire, read_wire
@@ -537,3 +543,25 @@ def test_commented_or_linked_gate_probe_failure(tmp_path: Path) -> None:
         VerifyContext(gh=_CommentedOrLinkedGh(payload={}), **fields)
     )
     assert verdict.passed is False
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        subprocess.TimeoutExpired(cmd="git status", timeout=15),
+        FileNotFoundError("git"),
+    ],
+    ids=["timeout", "no_git"],
+)
+def test_a_tree_git_cannot_read_is_neither_clean_nor_known_to_be_dirty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: Exception
+) -> None:
+    def run(*args: Any, **kwargs: Any) -> Any:
+        raise failure
+
+    monkeypatch.setattr(subprocess, "run", run)
+
+    assert has_uncommitted_changes(tmp_path) is False
+    clean, detail = worktree_status(tmp_path)
+    assert not clean
+    assert "git status failed" in detail

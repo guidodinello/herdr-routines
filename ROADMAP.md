@@ -335,8 +335,7 @@ considered met). One-liner index; full detail in the issue file.
 - **One way to prepare a fix worker's worktree** — PR and event workers each have a copy of the
   steps. →
   [`119`](docs/process/issues/119-one-way-to-prepare-a-fix-workers-worktree.md)
-- **One rule for the state directory and for an agent's name** — the state directory is written out
-  in eight modules, and the herdr client matches a pipeline agent's name on its own. →
+- **One rule for the state directory** — it is written out in seven modules. →
   [`120`](docs/process/issues/120-one-rule-for-state-dir-and-agent-name.md)
 - **Fix attempts that never started an agent** — they use up a PR's or an event's budget, and not
   counting them would repeat a permanent failure without end. →
@@ -347,6 +346,14 @@ considered met). One-liner index; full detail in the issue file.
 - **Keys and flags nobody reads on a pipeline** — `prompt_file` is required and the tick passes
   five launcher flags from the time an agent ran the pipeline. →
   [`123`](docs/process/issues/123-unread-prompt-file-and-launcher-flags.md)
+- **A retried pipeline run** — it picks another issue than the run it replaces. →
+  [`124`](docs/process/issues/124-pipeline-retry-picks-another-issue.md)
+- **An event run started by a poll** — nothing is written until its worker ends, so a killed one is
+  told by nobody and starts again. →
+  [`125`](docs/process/issues/125-polled-event-run-leaves-no-trace.md)
+- **The pipeline's own check and CI's hooks** — the check skips them, so a line a hook rewrites
+  fails CI once the PR is open. →
+  [`126`](docs/process/issues/126-pipeline-check-skips-ci-hooks.md)
 
 ## Later
 

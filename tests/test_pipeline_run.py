@@ -888,7 +888,7 @@ def test_pipeline_run_aborts_on_gate_failure(prepared: PipelineFixture) -> None:
     assert "## Outcome: failed" in report_text
     assert "gate 5" in report_text
     assert "auto/pipeline-some-other-run" in report_text
-    assert client.notifications  # the human is told, not just the report
+    assert client.notifications == []  # the tick tells, from this report
 
 
 def test_pipeline_does_not_push_or_open_a_pr_when_the_issue_cannot_be_flipped(
@@ -2911,7 +2911,7 @@ def test_a_pr_still_red_after_stage_7_fails_the_run(
     assert "## Outcome: failed" in report
     assert "CI check(s) failed: Tests (Python)" in report
     assert "all stages green" not in report
-    assert client.notifications == [f"pipeline {RUN_ID}: gate ci failed"]
+    assert client.notifications == []  # the tick tells, from this report
 
 
 def test_an_unconfirmed_final_ci_check_is_reported_and_does_not_fail_the_run(

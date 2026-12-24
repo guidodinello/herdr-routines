@@ -13,13 +13,13 @@ What a caller must know:
 - Which records use up a cron occurrence: any terminal record of a cron run, or one with no
   trigger, uses up every occurrence up to its time; `agent_name_live` and `missed` do. Skips
   whose reason leaves the occurrence owed (`reasons.rule`) do not, nor does any off-schedule
-  run.
+  run, nor a row about one PR, target or event.
 - "Ends its run" is a separate rule: a `checkout_busy` skip with a `run_id` ends the run and
   leaves the occurrence owed.
 - A pending retry (`retry.py`) goes before the cron answer. While an event run's retry waits
   out its backoff, a due cron occurrence waits too, and with a short `catch_up_minutes` it can
-  end as `missed`. Kept on purpose: running the cron first would lose the retry, since any
-  terminal record resolves it.
+  end as `missed`. Kept on purpose: running the cron first would lose the retry, since the
+  ending of that run resolves it, though a row about one PR, target or event does not.
 - Errors: `run_limit_ms` and what builds on it raise for a pipeline job with no `deadline_ms`
   or an audit job with no `audit`. `load_config` never builds one.
 """
@@ -201,7 +201,8 @@ def _last_scheduled_run(records: Sequence[HistoryRecord]) -> HistoryRecord | Non
     before it" keeps `run --run-id <scheduled run_id>` from un-counting that run's original
     scheduled terminal record.
 
-    Records whose reason leaves the occurrence owed are ignored (issue 079). A
+    Rows about one PR, target or event are ignored, as in `open_run`. So are records whose
+    reason leaves the occurrence owed (issue 079). A
     `collapsed_earlier_occurrences` record reports occurrences skipped *before* the one now
     being dispatched; a `dispatch_in_flight` or `checkout_busy` skip reports that a
     dispatcher lost a lock, and a `quota_wait` skip that the model cannot be asked yet.
@@ -216,6 +217,9 @@ def _last_scheduled_run(records: Sequence[HistoryRecord]) -> HistoryRecord | Non
             else:
                 off_schedule_run_ids.discard(record.run_id)
         elif record.state in TERMINAL_STATES:
+            # A row about one PR is written before the run ends, which can end owed.
+            if is_progress(record):
+                continue
             if rule((record.extra or {}).get("reason")).owed == "occurrence":
                 continue
             off_schedule = _is_off_schedule(record) or (
@@ -281,7 +285,7 @@ def decide(
     )
 
 
-def _is_progress(record: HistoryRecord) -> bool:
+def is_progress(record: HistoryRecord) -> bool:
     """Whether a record reports on one PR, target or event, and so does not end its run.
     An ending that carries an `event_id` (`no_target`, `selector_failed`) copies the
     occurrence, so it has a `trigger` too."""
@@ -299,7 +303,7 @@ def open_run(records: Sequence[HistoryRecord]) -> HistoryRecord | None:
     if latest is None:
         return None
     ended = latest.run_id is not None and any(
-        r.run_id == latest.run_id and r.state in TERMINAL_STATES and not _is_progress(r)
+        r.run_id == latest.run_id and r.state in TERMINAL_STATES and not is_progress(r)
         for r in records
     )
     return None if ended else latest

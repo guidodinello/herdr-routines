@@ -22,7 +22,7 @@ from herdr_routines.history import (
 )
 from herdr_routines.reasons import rule
 from herdr_routines.runner import make_run_id
-from herdr_routines.schedule import Due, ScheduleResult
+from herdr_routines.schedule import Due, ScheduleResult, is_progress
 
 TICK_INTERVAL_SECONDS = 300
 RETRY_PENDING_REASON: Final = "retry_pending"
@@ -45,7 +45,7 @@ class PendingRetry:
     event: HistoryExtra
 
 
-def _event_of(extra: Mapping[str, object]) -> HistoryExtra:
+def event_of(extra: Mapping[str, object]) -> HistoryExtra:
     """The event a run is about, read back from one of its rows."""
     event = HistoryExtra()
     event_id = extra.get("event_id")
@@ -66,8 +66,8 @@ def pending_retry(records: list[HistoryRecord]) -> PendingRetry | None:
     """The latest `retry_pending` marker that no later terminal run has resolved.
 
     A `running` record, or a contention skip such as `checkout_busy`, leaves the marker
-    pending: the retry is still owed. A real terminal record, or a `retry_dropped` skip,
-    resolves it.
+    pending: the retry is still owed. So does a row about one PR, target or event. A real
+    terminal record, or a `retry_dropped` skip, resolves it.
     """
     pending: PendingRetry | None = None
     for record in records:
@@ -90,10 +90,11 @@ def pending_retry(records: list[HistoryRecord]) -> PendingRetry | None:
                 reason=eligible if isinstance(eligible, str) else "",
                 failed_at=record.ts,
                 due_at=datetime.fromisoformat(due),
-                event=_event_of(extra),
+                event=event_of(extra),
             )
             continue
-        if pending is None:
+        # A row about one PR is written before the run ends, which can end still owing.
+        if pending is None or is_progress(record):
             continue
         if (
             record.state == "skipped"
@@ -121,7 +122,7 @@ def dispatched_occurrence(records: list[HistoryRecord], run_id: str) -> Occurren
     attempt = extra.get("attempt")
     if isinstance(attempt, int):
         occurrence_extra["attempt"] = attempt
-    occurrence_extra.update(_event_of(extra))
+    occurrence_extra.update(event_of(extra))
     return Occurrence(run_id, occurrence_extra)
 
 
@@ -137,7 +138,8 @@ def retry_decision(
     The tick asks about a pending retry before it acts on `due`, so a due cron occurrence
     waits while an event run's retry waits out its backoff, and with a short
     `catch_up_minutes` it can end as `missed`. Running the cron first would lose the retry,
-    since any terminal record resolves it."""
+    since the ending of that run resolves it, though a row about one PR, target or event
+    does not."""
     if isinstance(due, Due) and pending.trigger != TRIGGER_EVENT:
         return "drop"
     if now >= pending.due_at:
@@ -159,7 +161,7 @@ def schedule_record(
         retry_eligible_reason=str((failed.extra or {}).get("reason")),
         retry_due_at=retry_due_at(failed.ts, attempt - 1).isoformat(),
     )
-    extra.update(_event_of(occurrence.extra))
+    extra.update(event_of(occurrence.extra))
     return HistoryRecord.new(ts=failed.ts, job=job.name, state="scheduled", extra=extra)
 
 

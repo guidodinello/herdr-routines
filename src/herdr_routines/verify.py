@@ -171,13 +171,16 @@ _GIT_STATUS_TIMEOUT_S = 15
 
 def _dirty_paths(wt_path: Path) -> str:
     """`git status --porcelain=v1` output; raises RuntimeError when git cannot answer."""
-    status = subprocess.run(
-        ["git", "-C", str(wt_path), "status", "--porcelain=v1"],
-        capture_output=True,
-        text=True,
-        timeout=_GIT_STATUS_TIMEOUT_S,
-        check=False,
-    )
+    try:
+        status = subprocess.run(
+            ["git", "-C", str(wt_path), "status", "--porcelain=v1"],
+            capture_output=True,
+            text=True,
+            timeout=_GIT_STATUS_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        raise RuntimeError(f"git status failed: {e}") from e
     if status.returncode != 0:
         raise RuntimeError(f"git status failed: {status.stderr.strip()}")
     return status.stdout
@@ -196,6 +199,15 @@ def worktree_status(wt_path: Path) -> tuple[bool, str]:
     return True, ""
 
 
+def has_uncommitted_changes(wt_path: Path) -> bool:
+    """Whether `wt_path` is known to hold uncommitted changes: False when it is clean and
+    when git cannot say, unlike `worktree_status`."""
+    try:
+        return bool(_dirty_paths(wt_path).strip())
+    except RuntimeError:
+        return False
+
+
 def worktree_clean(ctx: VerifyContext) -> GateVerdict:
     """Passes when the fix worker left no uncommitted changes in its worktree (issue
     070). A dirty tree is the worker's own leftovers and would wedge every later
@@ -204,7 +216,7 @@ def worktree_clean(ctx: VerifyContext) -> GateVerdict:
         return _fail("worktree_unknown")
     try:
         dirty = _dirty_paths(ctx.worktree_path)
-    except (RuntimeError, OSError, subprocess.SubprocessError) as e:
+    except RuntimeError as e:
         log.warning("%s: worktree_clean probe failed: %s", ctx.job.name, e)
         return _fail(REASON_WORKER_UNVERIFIED)
     return _fail(REASON_LEFT_UNCOMMITTED) if dirty.strip() else GateVerdict(passed=True)
