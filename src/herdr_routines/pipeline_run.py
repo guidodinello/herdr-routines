@@ -163,8 +163,8 @@ class _Abort(Exception):
     """A stage's own failure, carrying the report lines it wants written.
 
     An exception rather than a return value because every failure path has to unwind the
-    same way — close the pane, notify, write the report — and `run_pipeline` should have
-    exactly one place that does that rather than one per stage.
+    same way — close the pane, write the report — and `run_pipeline` should have exactly
+    one place that does that rather than one per stage.
     """
 
     def __init__(

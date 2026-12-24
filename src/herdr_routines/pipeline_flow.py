@@ -63,7 +63,7 @@ log = get_logger(__name__)
 
 # Matches the launcher script's `-p RuntimeMaxSec=...` margin (scripts/pipeline-launch.sh
 # and design.md's TimeoutStartSec precedent): the systemd unit outlives the orchestrator's
-# own `deadline_ms` so it can write a partial report + notify before any kill.
+# own `deadline_ms` so it can write a partial report before any kill.
 PIPELINE_UNIT_MARGIN_MS = 600_000
 
 # How long after a boot tick leaves a run the reboot killed to the watchdog, even past its
@@ -128,11 +128,11 @@ def _classify_pipeline_outcome(
     `skipped (…)` is its own terminal state, not a flavour of failure: `pipeline-prepare`
     writes `## Outcome: skipped (no_feature)` when the backlog is empty and the launcher
     starts no agent at all (issue 054 phase A, which closes issue 052). A healthy night
-    with nothing to build must not read as a red history line — and the reconcile path
-    below returns before the failure notification for it. The parenthesised text is
-    returned as the reason so a *different* skip (`skipped (deadline_not_reached)`)
-    records what actually happened rather than being filed under `no_feature`; the
-    `skipped` early return in the caller is what keeps a reason from becoming a retry."""
+    with nothing to build must not read as a red history line, and a skip sends no
+    message (`endings`). The parenthesised text is returned as the reason so a
+    *different* skip (`skipped (deadline_not_reached)`) records what actually happened
+    rather than being filed under `no_feature`; only a `failed` row is retried, so that
+    reason never becomes a retry."""
     outcome = pipeline_state.report_outcome(report_text)
     if outcome is None:
         return "interrupted_unknown", "outcome_marker_missing"

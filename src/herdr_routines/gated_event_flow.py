@@ -253,9 +253,9 @@ def _process_event_target(
     seen = set(last_seen or [])
     new_events = [e for e in events if e.event_id not in seen]
     # The watermark is the polled events that need nothing more: already seen, or
-    # handled this tick (worker done, or budget exhausted). An over-cap event or one
-    # whose worker failed stays out of it, so the next tick retries it until the
-    # per-event budget taps out.
+    # handled this tick (worker done, or a branch name that is not valid). An over-cap
+    # event or one whose worker failed stays out of it, so the next tick retries it until
+    # the per-event budget taps out. An exhausted event stays out of it too.
     handled: set[str] = set()
 
     def _watermark() -> list[str]:

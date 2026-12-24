@@ -35,9 +35,9 @@ Design notes (see the issue for the full incident writeup):
   against a live `herdr` server: closing a pane running a foreground child kills that
   child's process group, not just the UI), records the resume in the run's state, then
   registers a resume unit. When the run is not resumable it kills any live
-  `pl-<N>-<run_id>` agent, writes a terminal report distinguishing this from a normal
-  stage-7 report, and fires the same notification channel routine job failures already
-  use.
+  `pl-<N>-<run_id>` agent and writes a terminal report distinguishing this from a normal
+  stage-7 report. The sweep announces a resume, and a reaped run only when history has
+  no row for it; otherwise the tick reads the report and tells.
 - At most `MAX_PIPELINE_RESUMES` automatic resumes total (tracked by `resume_count`);
   after that it falls back to kill-and-report. A run that history already closed goes
   straight to kill-and-report, and a resumed one keeps its launch's trigger, attempt and
@@ -842,10 +842,12 @@ def run_watchdog(
     now: datetime | None = None,
     boot_epoch: float | None = None,
 ) -> list[WatchdogAction]:
-    """One watchdog sweep: find every stalled in-flight run, kill any live worker it
-    left running, write its terminal report, and notify. Never raises — a single run's
-    failure of any kind (`herdr`, a filesystem error writing its report) is logged and
-    the sweep continues with the rest (fail-open, same posture as `ps.py`/`gc.py`)."""
+    """One watchdog sweep: find every stalled in-flight run, then resume it, or kill any
+    live worker it left running and write its terminal report. It announces a resume,
+    and a reaped run only when history has no row for it; otherwise the tick tells.
+    Never raises — a single run's failure of any kind (`herdr`, a filesystem error
+    writing its report) is logged and the sweep continues with the rest (fail-open, same
+    posture as `ps.py`/`gc.py`)."""
     now = now or datetime.now(UTC)
     if boot_epoch is None:
         boot_epoch = system_boot_epoch()

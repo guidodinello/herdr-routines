@@ -191,7 +191,6 @@ def _process_pr_target(
     skipped_other = 0
     # (PR number, worktree path, reason) of every dirty worktree left for a human.
     dirty_worktrees: list[tuple[int, str, str]] = []
-    # The trees this run's own workers left dirty, which the closing message names.
     # The cap counts workers started, not PRs looked at.
     for position, (elig_pr, attempt) in enumerate(unspent):
         if wall is not None:
