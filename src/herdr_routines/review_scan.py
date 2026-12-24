@@ -222,7 +222,7 @@ def cap_candidates(
 
     Candidates arrive oldest-first, with those that hit a remembered quota wall moved
     back, so the cap starves the newest, never the backlog. A walled one comes back once
-    its wall is a day old and another target has finished without one since
+    its wall is a day old and a target has finished without one since
     (`auto_fix.last_quota_walls`), so it cannot hold the others back on every run."""
     kept = list(candidates[:max_workers])
     over = [replace(c, skip_reason="over_cap") for c in candidates[max_workers:]]

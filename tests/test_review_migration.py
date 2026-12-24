@@ -38,12 +38,12 @@ from herdr_routines.history import (
     STALE_MARGIN,
     HistoryRecord,
     append,
-    last_scheduled_terminal_run,
     read_job,
 )
 from herdr_routines.runner import default_reports_dir, substitute_prompt
 from tests.dispatch_modules import patch_dispatch
 from tests.test_review_scan import ReviewGh, ReviewHerdrClient, _setup_repo
+from tests.test_schedule import counted_from
 
 JOBS_DIR = Path(__file__).resolve().parent.parent / "deploy" / "jobs.d"
 JOB = "review-my-prs"
@@ -669,7 +669,7 @@ def test_per_target_running_records_carry_the_occurrences_trigger(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Each target's `running` record says what started the run, like the occurrence's own:
-    otherwise `last_scheduled_terminal_run` would take a manual run's terminal for a
+    otherwise `schedule.decide` would take a manual run's terminal for a
     scheduled one and swallow the next cron occurrence."""
     world = _world(tmp_path, monkeypatch, prs=_widgets_prs(1))
     job = dataclasses.replace(_load_world_job(world), request=True)
@@ -699,7 +699,7 @@ def test_per_target_running_records_carry_the_occurrences_trigger(
         ("acme/widgets#6", "request"),
     ]
     # Neither off-schedule run counts as the job's last scheduled one.
-    last = last_scheduled_terminal_run(world.history, "pr-sweeper")
+    last = counted_from(job, world.history)
     assert last is not None and last.run_id == targets[0][0]
 
 

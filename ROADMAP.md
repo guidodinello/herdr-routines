@@ -329,6 +329,12 @@ considered met). One-liner index; full detail in the issue file.
 - **A target that keeps showing a quota marker** — it gets a new worker about once an hour without
   end, because a wall costs no attempt. →
   [`117`](docs/process/issues/117-repeated-quota-walls-on-one-target.md)
+- **A routine's fallback and the time budget** — it gets a second full `timeout_ms`, and `validate`
+  counts one. →
+  [`118`](docs/process/issues/118-routine-fallback-outside-time-budget.md)
+- **One way to prepare a fix worker's worktree** — PR and event workers each have a copy of the
+  steps. →
+  [`119`](docs/process/issues/119-one-way-to-prepare-a-fix-workers-worktree.md)
 
 ## Later
 

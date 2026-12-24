@@ -325,7 +325,7 @@ def _pipeline_job(repo: Path, name: str = "feature-pipeline") -> Job:
 
 def _open_pipeline_run_history(history_path: Path, job_name: str, run_id: str) -> None:
     """A `running` record for a kind: pipeline job with no terminal record for that
-    run_id — the exact state `tick._open_pipeline_run` reports as open."""
+    run_id — the exact state `schedule.open_run` reports as open."""
     append(
         history_path,
         HistoryRecord(
@@ -1373,7 +1373,7 @@ def test_deploy_changes_is_empty_when_nothing_under_deploy_moved(
 
 
 def test_pipeline_run_open_ignores_a_settled_run(sandbox: Sandbox) -> None:
-    """`_open_pipeline_run` asks "is there a run in flight" without folding in a
+    """`schedule.open_run` asks "is there a run in flight" without folding in a
     staleness clock; a run whose terminal record has landed is closed."""
     config = RoutinesConfig(jobs=(_pipeline_job(sandbox.checkout),))
     append(

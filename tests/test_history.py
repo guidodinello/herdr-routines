@@ -16,10 +16,6 @@ from herdr_routines.history import (
     HistoryExtra,
     HistoryRecord,
     append,
-    find_stale_running,
-    first_seen_at,
-    has_ever_been_seen,
-    is_currently_running,
     last_terminal_run,
     maybe_rotate,
     read_all,
@@ -290,89 +286,6 @@ def test_last_terminal_run_none_when_only_registered(tmp_history_path: Path) -> 
     assert last_terminal_run(tmp_history_path, "a") is None
 
 
-def test_has_ever_been_seen(tmp_history_path: Path) -> None:
-    assert has_ever_been_seen(tmp_history_path, "a") is False
-    append(tmp_history_path, HistoryRecord(ts=T0, job="a", state="registered"))
-    assert has_ever_been_seen(tmp_history_path, "a") is True
-
-
-def test_find_stale_running_none_when_within_timeout(tmp_history_path: Path) -> None:
-    append(
-        tmp_history_path, HistoryRecord(ts=T0, job="a", state="running", run_id="a-1")
-    )
-    now = T0 + timedelta(minutes=10)
-    assert (
-        find_stale_running(tmp_history_path, "a", timeout_ms=1_800_000, now=now) is None
-    )
-
-
-def test_find_stale_running_detects_orphaned_run(tmp_history_path: Path) -> None:
-    append(
-        tmp_history_path, HistoryRecord(ts=T0, job="a", state="running", run_id="a-1")
-    )
-    # timeout_ms=60_000 (1 min) + 5 min margin = 6 min deadline; 10 min later is past it.
-    now = T0 + timedelta(minutes=10)
-    stale = find_stale_running(tmp_history_path, "a", timeout_ms=60_000, now=now)
-    assert stale is not None
-    assert stale.run_id == "a-1"
-
-
-def test_find_stale_running_none_once_terminal_record_exists(
-    tmp_history_path: Path,
-) -> None:
-    append(
-        tmp_history_path, HistoryRecord(ts=T0, job="a", state="running", run_id="a-1")
-    )
-    append(
-        tmp_history_path,
-        HistoryRecord(
-            ts=T0 + timedelta(minutes=1), job="a", state="done", run_id="a-1"
-        ),
-    )
-    now = T0 + timedelta(hours=5)
-    assert find_stale_running(tmp_history_path, "a", timeout_ms=1000, now=now) is None
-
-
-def test_is_currently_running_true_for_active_run(tmp_history_path: Path) -> None:
-    append(
-        tmp_history_path, HistoryRecord(ts=T0, job="a", state="running", run_id="a-1")
-    )
-    now = T0 + timedelta(minutes=5)
-    assert (
-        is_currently_running(tmp_history_path, "a", timeout_ms=1_800_000, now=now)
-        is True
-    )
-
-
-def test_is_currently_running_false_once_stale(tmp_history_path: Path) -> None:
-    append(
-        tmp_history_path, HistoryRecord(ts=T0, job="a", state="running", run_id="a-1")
-    )
-    now = T0 + timedelta(minutes=10)
-    assert (
-        is_currently_running(tmp_history_path, "a", timeout_ms=60_000, now=now) is False
-    )
-
-
-def test_is_currently_running_false_after_terminal_record(
-    tmp_history_path: Path,
-) -> None:
-    append(
-        tmp_history_path, HistoryRecord(ts=T0, job="a", state="running", run_id="a-1")
-    )
-    append(
-        tmp_history_path,
-        HistoryRecord(
-            ts=T0 + timedelta(seconds=30), job="a", state="done", run_id="a-1"
-        ),
-    )
-    now = T0 + timedelta(minutes=1)
-    assert (
-        is_currently_running(tmp_history_path, "a", timeout_ms=1_800_000, now=now)
-        is False
-    )
-
-
 def test_to_json_line_uses_utc_z_suffix() -> None:
     rec = HistoryRecord(ts=T0, job="a", state="done", run_id="a-1")
     line = rec.to_json_line()
@@ -493,7 +406,7 @@ def test_three_rolls_in_one_month_read_in_write_order(tmp_history_path: Path) ->
     """Acceptance 2: the naming trap `history-YYYYMM.jsonl` sets — two size-triggered rolls
     in one month collide, and the obvious disambiguator sorts *before* the plain name
     ('-' 0x2D < '.' 0x2E), so a lexicographic read returns that month backwards and
-    corrupts `first_seen_at`. Three rolls on three days of one month is the case that
+    gives a job the wrong first record. Three rolls on three days of one month is the case that
     proves the timestamped name sorts in write order instead."""
     stamps = [
         datetime(2026, 9, 3, 2, 0, 0, tzinfo=UTC),
@@ -521,8 +434,7 @@ def test_three_rolls_in_one_month_read_in_write_order(tmp_history_path: Path) ->
 def test_history_queries_span_rolled_files(tmp_path: Path) -> None:
     """Acceptance 3: every read-back query answers identically whether a record sits in
     the live file or in a roll. `read_all` is the only seam that knows rolls exist, so all
-    of `read_job`/`last_terminal_run`/`has_ever_been_seen`/`first_seen_at`/
-    `find_stale_running`/`is_currently_running` inherit that for free — this is the
+    of `read_job`/`last_terminal_run` inherit that for free — this is the
     regression that would catch a future caller reading the live file directly."""
 
     def build(path: Path, *, roll_first_three: bool) -> Path:
@@ -548,18 +460,14 @@ def test_history_queries_span_rolled_files(tmp_path: Path) -> None:
     across_roll = build(tmp_path / "rolled" / "history.jsonl", roll_first_three=True)
 
     assert len(rolled_history_paths(across_roll)) == 1
-    now = T0 + timedelta(hours=1)
+    assert read_job(across_roll, "a") == read_job(all_live, "a")
     for path in (all_live, across_roll):
         last = last_terminal_run(path, "a")
         assert last is not None
         assert last.run_id == "a-1"
-        assert first_seen_at(path, "a") == T0
-        assert has_ever_been_seen(path, "a") is True
-        assert has_ever_been_seen(path, "never-seen") is False
-        stale = find_stale_running(path, "a", timeout_ms=1_000, now=now)
-        assert stale is not None
-        assert stale.run_id == "a-2"
-        assert is_currently_running(path, "a", timeout_ms=1_000, now=now) is False
+        records = read_job(path, "a")
+        assert [r.run_id for r in records] == [None, "a-1", "a-1", "a-2"]
+        assert read_job(path, "never-seen") == []
 
 
 def test_maybe_rotate_preserves_all_records(tmp_history_path: Path) -> None:

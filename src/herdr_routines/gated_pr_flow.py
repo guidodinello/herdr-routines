@@ -202,8 +202,7 @@ def _process_pr_target(
     }
     unspent: list[tuple[EligiblePR, int]] = []
     # Rows about PRs that get no worker, each with the (title, body) to send with it. They
-    # are written after the dispatching: a terminal row carrying the run_id would close the
-    # run while its first worker still runs.
+    # are written after the dispatching.
     no_worker: list[tuple[HistoryRecord, tuple[str, str] | None]] = []
     looked_at: list[EligiblePR] = []
     spent_count = 0

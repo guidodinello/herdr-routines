@@ -4,6 +4,7 @@ enumeration) and must surface disabled jobs marked DISABLED rather than omitting
 concrete `herdr-pr-review` disable case from the spec."""
 
 import json
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -11,7 +12,8 @@ import pytest
 
 from herdr_routines.config import load_config
 from herdr_routines.history import HistoryRecord, append
-from herdr_routines.scheduled import build_scheduled_rows, next_fire_at
+from herdr_routines.schedule import next_fire
+from herdr_routines.scheduled import build_scheduled_rows
 
 
 def make_state_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
@@ -77,11 +79,13 @@ def test_status_scheduled_table_shows_next_fire(
     assert "DISABLED" not in out
 
 
-def test_next_fire_at_matches_schedule_enumeration() -> None:
-    """next_fire_at reuses schedule.occurrences_since: same timezone handling as tick's
+def test_next_fire_matches_schedule_enumeration(tmp_path: Path) -> None:
+    """next_fire has the same timezone handling as tick's
     decide() — '0 3 * * *' in America/Montevideo (UTC-3) is 06:00 UTC, never 03:00."""
     now = datetime(2026, 8, 25, 7, 0, 0, tzinfo=UTC)
-    nxt = next_fire_at("0 3 * * *", "America/Montevideo", now=now)
+    config = load_config(write_config(tmp_path, include_disabled=False))
+    job = replace(config.jobs[0], timezone="America/Montevideo")
+    nxt = next_fire(job, now=now)
     assert nxt is not None
     offset = (
         nxt.utcoffset()

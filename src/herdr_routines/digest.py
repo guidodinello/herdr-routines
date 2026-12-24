@@ -28,15 +28,11 @@ from zoneinfo import ZoneInfo
 from herdr_routines.config import RoutinesConfig
 from herdr_routines.history import (
     HistoryRecord,
-    first_seen_at,
-    is_currently_running,
-    last_scheduled_terminal_run,
     last_terminal_run,
     read_job,
 )
 from herdr_routines.host_drift import DriftFinding, format_findings
-from herdr_routines.schedule import occurrences_since
-from herdr_routines.scheduled import effective_cron, run_limit_ms
+from herdr_routines.schedule import Decision, Due, decide, is_stale, open_run
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,15 +130,10 @@ def missed_runs(
     One alert per job, in config order, naming the single most recent expected occurrence
     (not one per occurrence). Disabled jobs are skipped: they are issue 046's territory and
     never alert here, regardless of `--include-disabled` (which only affects the per-job
-    rows). Jobs the tick runs on no cron (`scheduled.effective_cron`) have no schedule to
-    miss, and a job with a run in flight, within `scheduled.run_limit_ms`, is the opposite
-    of missed.
-
-    The window starts at the last *scheduled* terminal run, so a manual/event/request run
-    can neither satisfy nor shift it (issues 074/075); for a seen-but-never-run job it
-    starts at `first_seen_at`. A job no tick has ever seen is benign "never run" and is
-    skipped, and a never-run job only alerts once a full occurrence beyond grace has passed
-    since it was first seen.
+    rows). A job with an open run that is not stale (`schedule.open_run`, `is_stale`) is the
+    opposite of missed. The rest is `schedule.decide`'s answer: a job the tick runs on no
+    cron has no schedule to miss, a job no tick has ever seen is benign "never run", and a
+    manual/event/request run can neither satisfy nor shift the window (issues 074/075).
 
     Grace is the job's existing `catch_up_minutes` — the same knob the tick uses to call an
     occurrence too late to run. No new config field. `catch_up_minutes: 0` therefore alerts
@@ -150,36 +141,25 @@ def missed_runs(
     """
     missed: list[MissedRow] = []
     for job in config.jobs:
-        cron = effective_cron(job)
-        if not job.enabled or cron is None:
+        if not job.enabled:
             continue
-        if is_currently_running(
-            history_path, job.name, timeout_ms=run_limit_ms(job), now=now
-        ):
-            continue
-
-        record = last_scheduled_terminal_run(history_path, job.name)
-        since = (
-            record.ts if record is not None else first_seen_at(history_path, job.name)
-        )
-        if since is None:
+        records = read_job(history_path, job.name)
+        run = open_run(records)
+        if run is not None and not is_stale(job, run, now=now):
             continue
 
-        occurrences = occurrences_since(cron, job.timezone, since, now)
-        if not occurrences:
-            continue
-        expected = occurrences[-1]
-        late = now - expected
-        if late <= timedelta(minutes=job.catch_up_minutes):
+        due = decide(job, records, now=now)
+        if not isinstance(due, Due) or due.decision != Decision.MISSED:
             continue
 
+        record = due.counted_from
         missed.append(
             MissedRow(
                 name=job.name,
-                expected=expected,
+                expected=due.occurrence,
                 last_state=record.state if record is not None else None,
                 last_ts=record.ts if record is not None else None,
-                late=late,
+                late=now - due.occurrence,
             )
         )
     return missed

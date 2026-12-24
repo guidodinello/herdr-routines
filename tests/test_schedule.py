@@ -1,12 +1,68 @@
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
 from zoneinfo import ZoneInfo
 
-from herdr_routines.history import HistoryRecord
-from herdr_routines.schedule import Decision, Due, NotDue, decide
+import pytest
+
+from herdr_routines.config import AuditSpec, GateCheck, Job
+from herdr_routines.history import STALE_MARGIN, HistoryRecord, HistoryState, read_job
+from herdr_routines.schedule import (
+    Decision,
+    Due,
+    NotDue,
+    NotScheduled,
+    decide,
+    is_stale,
+    open_run,
+    run_limit_ms,
+    tick_budget_ms,
+)
 
 
-def _decide(**kwargs):
-    return decide(**kwargs)
+def counted_from(job: Job, history: Path) -> HistoryRecord | None:
+    """The record the schedule counts from, asked two days on, when a run is surely owed."""
+    records = read_job(history, job.name)
+    due = decide(job, records, now=records[-1].ts + timedelta(days=2))
+    assert isinstance(due, Due)
+    return due.counted_from
+
+
+def _job(**overrides: Any) -> Job:
+    job = Job(
+        name="a",
+        enabled=True,
+        cron="0 3 * * *",
+        repo=Path("/repo"),
+        workspace="worktree",
+        base="main",
+        agent_kind="claude",
+        model=None,
+        prompt="",
+        timeout_ms=60_000,
+        start_timeout_ms=30_000,
+        catch_up_minutes=120,
+        timezone="UTC",
+        on_missed="log",
+    )
+    return replace(job, **overrides)
+
+
+def _decide(
+    *,
+    cron: str,
+    timezone: str,
+    catch_up_minutes: int,
+    now: datetime,
+    last_terminal: HistoryRecord | None,
+    job_registered_at: datetime,
+):
+    records = [HistoryRecord(ts=job_registered_at, job="a", state="registered")]
+    if last_terminal is not None:
+        records.append(last_terminal)
+    job = _job(cron=cron, timezone=timezone, catch_up_minutes=catch_up_minutes)
+    return decide(job, records, now=now)
 
 
 def test_never_run_before_does_not_backfill() -> None:
@@ -216,3 +272,155 @@ def test_run_and_missed_are_due_results_carrying_occurrence_and_lateness() -> No
     assert missed.decision == Decision.MISSED
     assert missed.occurrence == datetime(2026, 8, 22, 3, 0, 0, tzinfo=UTC)
     assert missed.late_seconds == 6 * 3600.0
+
+
+# -- which records the schedule counts from -------------------------------------------
+
+_LAST_NIGHT = datetime(2026, 8, 21, 3, 0, 5, tzinfo=UTC)
+_DUE_NOW = datetime(2026, 8, 22, 3, 1, tzinfo=UTC)
+
+
+def _record(
+    ts: datetime,
+    state: HistoryState,
+    run_id: str | None = None,
+    **extra: Any,
+) -> HistoryRecord:
+    return HistoryRecord(
+        ts=ts, job="a", state=state, run_id=run_id, extra=extra or None
+    )
+
+
+def test_a_job_the_tick_runs_on_no_cron_is_not_scheduled() -> None:
+    gate = GateCheck(kind="github_event", query="prs:labels")
+    for job in (
+        _job(cron=None, request=True),
+        _job(kind="gated", target="pr", checks=(gate,)),
+    ):
+        assert decide(job, [], now=_DUE_NOW) == NotScheduled()
+
+
+def test_a_job_with_no_record_owes_nothing() -> None:
+    assert decide(_job(), [], now=_DUE_NOW) == NotDue()
+
+
+@pytest.mark.parametrize(
+    ("state", "reason", "uses_up"),
+    [
+        ("done", None, True),
+        ("failed", "agent_start_failed", True),
+        ("missed", "outside_catch_up_window", True),
+        ("skipped", "agent_name_live", True),
+        ("skipped", "dispatch_in_flight", False),
+        ("skipped", "checkout_busy", False),
+        ("skipped", "quota_wait", False),
+        ("skipped", "retry_dropped", False),
+        ("missed", "collapsed_earlier_occurrences", False),
+    ],
+)
+def test_which_records_use_up_an_occurrence(
+    state: HistoryState, reason: str | None, uses_up: bool
+) -> None:
+    last = _record(_LAST_NIGHT, "done")
+    extra = {} if reason is None else {"reason": reason}
+    after = _record(datetime(2026, 8, 22, 3, 0, 30, tzinfo=UTC), state, **extra)
+
+    result = decide(_job(), [last, after], now=_DUE_NOW)
+
+    if uses_up:
+        assert result == NotDue()
+    else:
+        assert isinstance(result, Due)
+        assert result.counted_from == last
+
+
+def test_an_off_schedule_run_uses_up_no_occurrence() -> None:
+    last = _record(_LAST_NIGHT, "done")
+    at = datetime(2026, 8, 22, 3, 0, 30, tzinfo=UTC)
+    records = [
+        last,
+        _record(at, "running", "a-manual", trigger="manual"),
+        _record(at, "done", "a-manual"),
+    ]
+
+    result = decide(_job(), records, now=_DUE_NOW)
+
+    assert isinstance(result, Due)
+    assert result.counted_from == last
+
+
+# -- open and stale runs ---------------------------------------------------------------
+
+_STARTED = datetime(2026, 8, 22, 6, 0, tzinfo=UTC)
+
+
+def test_a_running_record_is_an_open_run_until_its_ending() -> None:
+    running = _record(_STARTED, "running", "a-1")
+    assert open_run([]) is None
+    assert open_run([running]) == running
+    assert open_run([running, _record(_STARTED, "done", "a-1")]) is None
+
+
+def test_a_run_is_stale_past_its_limit_and_the_margin() -> None:
+    job = _job(timeout_ms=60_000)
+    run = _record(_STARTED, "running", "a-1")
+    limit = timedelta(minutes=1) + STALE_MARGIN
+
+    assert not is_stale(job, run, now=_STARTED + limit)
+    assert is_stale(job, run, now=_STARTED + limit + timedelta(seconds=1))
+
+
+# -- run limit and tick budget ---------------------------------------------------------
+
+_CHECK = GateCheck(kind="command", command="true", timeout_ms=10_000)
+
+
+@pytest.mark.parametrize(
+    ("job", "limit_ms", "budget_ms"),
+    [
+        # deadline + reconcile grace; detached, so it holds the tick for nothing.
+        (_job(kind="pipeline", deadline_ms=1_000_000), 4_600_000, 0),
+        # audit + fix worker; a command audit starts one agent, a skill two.
+        (
+            _job(kind="audit", audit=AuditSpec(command="true", timeout_ms=40_000)),
+            100_000,
+            30_000 + 60_000 + 100_000,
+        ),
+        (
+            _job(kind="audit", audit=AuditSpec(skill="s", timeout_ms=40_000)),
+            100_000,
+            60_000 + 60_000 + 100_000,
+        ),
+        (
+            _job(kind="gated", target="base", checks=(_CHECK,)),
+            60_000,
+            30_000 + 60_000 + 10_000 + 60_000,
+        ),
+        # Three workers in one run, each of which may re-run the checks.
+        (
+            _job(kind="gated", target="pr", checks=(_CHECK,), max_workers_per_tick=3),
+            180_000,
+            30_000 + 60_000 + 4 * 10_000 + 180_000,
+        ),
+        (_job(), 60_000, 30_000 + 60_000),
+        (
+            _job(pick="my_open_prs", max_targets_per_run=2),
+            120_000,
+            60_000 + 2 * 30_000 + 120_000,
+        ),
+    ],
+    ids=[
+        "pipeline",
+        "audit-command",
+        "audit-skill",
+        "gated-base",
+        "gated-pr",
+        "routine",
+        "multi-target",
+    ],
+)
+def test_run_limit_and_tick_budget_per_kind(
+    job: Job, limit_ms: int, budget_ms: int
+) -> None:
+    assert run_limit_ms(job) == limit_ms
+    assert tick_budget_ms(job) == budget_ms

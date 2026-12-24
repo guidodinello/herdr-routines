@@ -22,10 +22,10 @@ from herdr_routines.herdr import PromptWatchdogKilled
 from herdr_routines.history import (
     HistoryExtra,
     HistoryRecord,
-    is_currently_running,
     read_job,
 )
 from herdr_routines.runner import make_run_id
+from herdr_routines.schedule import is_stale, open_run
 from herdr_routines.tick import run_tick
 from tests.dispatch_modules import patch_dispatch
 
@@ -1052,13 +1052,10 @@ def test_the_run_stays_open_while_a_worker_runs_after_a_pr_that_got_none(
         told_while_working.extend(
             t for t, _, _ in world.client.notifications if "PR #201" in t
         )
+        run = open_run(world.records())
+        now = world.t0 + timedelta(minutes=world.minutes)
         open_while_working.append(
-            is_currently_running(
-                world.history_path,
-                world.job.name,
-                timeout_ms=world.job.timeout_ms,
-                now=world.t0 + timedelta(minutes=world.minutes),
-            )
+            run is not None and not is_stale(world.job, run, now=now)
         )
 
     world.client.on_prompt = look

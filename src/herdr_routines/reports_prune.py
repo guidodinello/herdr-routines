@@ -124,9 +124,9 @@ def prune_rolled_history(
     The live `history.jsonl` is never a candidate.
 
     Opt-in and off by default, and that is a safety decision, not an oversight: deleting
-    the *earliest* roll can make `first_seen_at` return None for a long-lived job, which
-    re-registers it and shifts the `job_registered_at` fed into `schedule.decide`. If this
-    is ever wired into a timer, exclude the most recent roll unconditionally first.
+    the *earliest* roll can remove a long-lived job's first record, which re-registers it
+    and moves the base `schedule.decide` counts from. If this is ever wired into a timer,
+    exclude the most recent roll unconditionally first.
     """
     return _sweep(
         rolled_history_paths(history_path),

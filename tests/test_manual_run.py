@@ -27,10 +27,10 @@ from herdr_routines.history import (
     HistoryRecord,
     HistoryState,
     append,
-    last_scheduled_terminal_run,
     read_job,
 )
 from herdr_routines.runner import RunOutcome
+from herdr_routines.schedule import open_run
 from tests.dispatch_modules import patch_dispatch
 from tests.test_github_event import (
     EVENT_LABEL,
@@ -40,6 +40,7 @@ from tests.test_github_event import (
     _init_repo,
     _make_event_job,
 )
+from tests.test_schedule import counted_from
 
 # 10:20 on a day when the hourly cron last fired at 10:00.
 FROZEN_NOW = datetime(2026, 10, 20, 10, 20, tzinfo=UTC)
@@ -243,7 +244,7 @@ def test_manual_run_does_not_consume_scheduled_occurrence(
     assert scheduled_run.extra["scheduled_for"] == OCCURRENCE.isoformat()
 
 
-def test_last_scheduled_terminal_run_ignores_manual_runs(tmp_path: Path) -> None:
+def test_the_schedule_counts_from_no_manual_run(tmp_path: Path) -> None:
     path = tmp_path / "history.jsonl"
     base = datetime(2026, 10, 20, 9, tzinfo=UTC)
 
@@ -267,12 +268,12 @@ def test_last_scheduled_terminal_run_ignores_manual_runs(tmp_path: Path) -> None
     rec(11, "done", "a-man", gate="passed")
     rec(12, "interrupted_unknown", "a-man", reason="stale_running_record")
     rec(13, "failed", "a-tagged", trigger="manual")
-    last = last_scheduled_terminal_run(path, "a")
+    last = counted_from(_job(tmp_path), path)
     assert last is not None and last.run_id == "a-sched"
 
     # Resuming a *scheduled* run id manually must not un-count its original terminal.
     rec(20, "running", "a-sched", trigger="manual")
-    last = last_scheduled_terminal_run(path, "a")
+    last = counted_from(_job(tmp_path), path)
     assert last is not None and last.run_id == "a-sched"
     assert last.ts == base + timedelta(minutes=1)
 
@@ -634,3 +635,86 @@ def test_asked_for_run_starts_a_worker_during_a_quota_wait(
     assert _run_cli(monkeypatch, job, "--run-id", "m") == 0
 
     assert _workers(client) == [7]
+
+
+def test_job_run_stays_open_while_a_worker_runs_after_an_event_out_of_attempts(
+    tmp_path: Path,
+    history: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    job, client = _event_gated_run(tmp_path, monkeypatch, labelled=[7, 9])
+    job = replace(job, max_attempts_per_target=1)
+    append(
+        history,
+        HistoryRecord(
+            ts=FROZEN_NOW - timedelta(minutes=5),
+            job=job.name,
+            state="failed",
+            run_id="earlier",
+            extra={
+                "reason": "worker_pushed_nothing",
+                "event_id": f"evt-pr-7-{EVENT_LABEL}",
+            },
+        ),
+    )
+    status_while_working: list[str] = []
+
+    def work(**kwargs: Any) -> str:
+        capsys.readouterr()
+        cli.main(["status"])
+        status_while_working.append(capsys.readouterr().out.strip())
+        return "idle"
+
+    monkeypatch.setattr(client, "agent_prompt_wait_with_watchdog", work)
+
+    assert _run_cli(monkeypatch, job, "--run-id", "m", "--trigger", "request") == 0
+
+    assert _workers(client) == [9]
+    assert [line.rsplit("; ", 1)[1] for line in status_while_working] == ["running"]
+
+
+def test_a_pipeline_run_that_raises_after_its_running_row_stays_with_the_watchdog(
+    tmp_path: Path,
+    history: Path,
+    client: _Client,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Its detached unit may still be live."""
+    job = _kinds(tmp_path)["pipeline"]
+    patch_dispatch(monkeypatch, "launch_pipeline", lambda argv, **kw: (0, "", ""))
+
+    def fail(*_: object) -> None:
+        raise OSError("disk full")
+
+    patch_dispatch(monkeypatch, "_maybe_schedule_retry", fail)
+
+    assert _run_cli(monkeypatch, job) == 1
+
+    assert [r.state for r in read_job(history, job.name)] == ["running"]
+
+
+def test_a_fallback_run_that_raises_is_the_one_closed(
+    tmp_path: Path,
+    history: Path,
+    client: _Client,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The fallback has a `run_id` of its own, and its `running` row is the open one."""
+    job = _job(tmp_path, fallback_model="fallback-model")
+
+    def fake_execute_run(job: Job, client: Any, *, run_id: str, **_: Any) -> RunOutcome:
+        if job.model == "primary-model":
+            return RunOutcome(state="failed", run_id=run_id, reason="quota_exhausted")
+        raise OSError("disk full")
+
+    patch_dispatch(monkeypatch, "execute_run", fake_execute_run)
+
+    assert _run_cli(monkeypatch, job, "--run-id", "m") == 1
+
+    records = read_job(history, job.name)
+    fallback = next(
+        r for r in records if r.extra and r.extra.get("reason") == "fallback_retry"
+    )
+    assert (records[-1].state, records[-1].run_id) == ("failed", fallback.run_id)
+    assert open_run(records) is None

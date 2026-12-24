@@ -64,7 +64,7 @@ uv run herdr-routines prune history --dry-run   # rolled history files older tha
 ```
 
 See [`docs/plan-v1.md`](docs/plan-v1.md#retention) for the policy, the thresholds, and the
-`first_seen_at` caveat on pruning history.
+first-record caveat on pruning history.
 
 See [`deploy/README.md`](deploy/README.md) for the systemd units and deployment smoke checklist.
 
