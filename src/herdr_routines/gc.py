@@ -171,19 +171,17 @@ def list_auto_branches(repo: Path) -> list[str] | None:
 
 
 def check_open_pr(repo: Path, branch: str) -> bool:
-    """True when ``branch`` has an open PR upstream.
+    """True when ``branch`` has an open PR upstream, or when that cannot be read.
 
-    Any ``gh`` failure (not installed, not authenticated, no configured remote) warns
-    and reports False rather than raising. That is the "assume collectable" direction,
-    which is safe here because this only feeds the dry-run *listing* — issue 039 keeps
-    the delete half unconditionally excluding every ``auto/pipeline-*`` branch, so a
-    wrong False here can misreport an inventory row, never cause a deletion.
+    ``gc --delete`` asks too, so a ``gh`` that cannot answer (not installed, not
+    authenticated, no configured remote, an unreadable reply) warns and counts as an
+    open PR: a branch that cannot be judged is kept.
     """
     try:
         return has_open_pr(repo, branch)
     except GitHubError as e:
         _warn(str(e))
-        return False
+        return True
 
 
 def _default_pipeline_worktrees_root() -> Path:
