@@ -1924,9 +1924,8 @@ def test_pipeline_run_preserves_preflight_state_keys(prepared: PipelineFixture) 
     has to write back phase A's whole record — not just the fields it manages.
 
     `artifact_paths.report` is the one that bites: phase A records the run's terminal
-    report path, `ps._resolve_report_path` trusts it first, and
-    `pipeline_watchdog._candidate_report_paths` reads it to tell a finished run from a
-    stalled one. Dropping it would leave the watchdog guessing at two fallback filenames
+    report path, and `pipeline_watchdog._candidate_report_paths` reads it to tell a
+    finished run from a stalled one. Dropping it would leave the watchdog guessing at two fallback filenames
     while the run is in flight, and the fields this loop does manage would look perfect
     the whole time."""
     client = _client(polls_per_stage=2)

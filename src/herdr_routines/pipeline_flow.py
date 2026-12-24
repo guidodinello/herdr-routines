@@ -81,6 +81,10 @@ PIPELINE_UNIT_MARGIN_MS = 600_000
 # (the documented "Known limitation": issue 026 doesn't promise a bound tighter than this).
 PIPELINE_RECONCILE_GRACE_MS = 60 * 60 * 1000  # 1h
 
+# How long after a boot tick leaves a run the reboot killed to the watchdog, even past its
+# stale deadline: four watchdog sweeps, time for it to resume or report the run.
+WATCHDOG_AFTER_BOOT_GRACE_S = 60 * 60
+
 _OUTCOME_RE = re.compile(r"^##\s*Outcome:\s*(?P<status>.+?)\s*$", re.MULTILINE)
 # The reason a `skipped` outcome names itself, e.g. `skipped (no_feature)`. A marker
 # with no parenthesised reason yields None rather than a guessed one.
@@ -118,15 +122,18 @@ def _pipeline_stage_independence_issue(bare_run_id: str) -> str | None:
     return validate_stage_sessions(raw) if isinstance(raw, dict) else None
 
 
-def _pipeline_host_rebooted_mid_run(bare_run_id: str) -> bool:
-    """True when the host booted after the orchestrator's last state.json write — proof
-    the orchestrator (and its `systemd-run` launcher unit) is dead, so tick can fail the
-    run now rather than waiting out `deadline_ms + grace`. False whenever it can't tell
-    (no state.json, no /proc/stat)."""
+def _waiting_for_watchdog_after_reboot(bare_run_id: str, *, now: datetime) -> bool:
+    """True while a reboot killed this run and the watchdog, which alone decides what
+    happens to it (resume or report), has not had its chance yet. False whenever it can't
+    tell (no state.json, no /proc/stat)."""
+    boot_epoch = system_boot_epoch()
     state_path = pipeline_state_json_path(default_worktrees_root(), bare_run_id)
-    if state_path is None:
+    if boot_epoch is None or state_path is None:
         return False
-    return host_rebooted_after_state_write(state_path, boot_epoch=system_boot_epoch())
+    return (
+        now.timestamp() < boot_epoch + WATCHDOG_AFTER_BOOT_GRACE_S
+        and host_rebooted_after_state_write(state_path, boot_epoch=boot_epoch)
+    )
 
 
 def _classify_pipeline_outcome(report_text: str) -> tuple[HistoryState, str | None]:
@@ -356,6 +363,8 @@ def _launch_pipeline_run(
                 report=str(report_path),
                 unit=unit_name,
                 deadline_epoch=deadline_epoch,
+                # For a resume: the watchdog never loads the job config (issue 068).
+                failure_markers=list(effective_failure_markers(job.failure_markers)),
             ),
         ),
     )

@@ -780,6 +780,7 @@ def test_prune_reports_requires_yes(
     # Inside tmp_path, so the rendered table shows whole paths — it truncates cells at 48
     # characters, which pytest's long tmp dirs would otherwise eat.
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))  # prune reads ~/.herdr/worktrees
     reports = Path("reports")
     reports.mkdir()
     old = _plant_report(reports, "a-20260101T000000Z.md", age_days=200)
@@ -834,6 +835,7 @@ def test_prune_reports_takes_its_window_from_config(
     rather than refusing to run: a destructive command should not be unusable because an
     unrelated file is broken."""
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))  # prune reads ~/.herdr/worktrees
     reports = Path("reports")
     reports.mkdir()
     # 40 days old: past the configured 30-day window, inside the 90-day fallback. One file

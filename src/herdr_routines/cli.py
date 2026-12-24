@@ -1522,7 +1522,7 @@ def _render_prune_result(result: PruneResult, *, would_be: bool, what: str) -> N
     remove_label = "would remove" if would_be else "removed"
     rows = [[remove_label, str(p)] for p in result.removed]
     rows += [["keep (fresh)", str(p)] for p in result.kept_fresh]
-    rows += [["protected (in-flight pipeline run)", str(p)] for p in result.protected]
+    rows += [["protected (pipeline run)", str(p)] for p in result.protected]
     if rows:
         print(render_table(["ACTION", "PATH"], rows))
     else:

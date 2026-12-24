@@ -1,7 +1,7 @@
 ---
 id: "107"
 title: "After a reboot the tick closes a pipeline run that the watchdog then resumes"
-status: in-progress
+status: done
 priority: high
 area: pipeline
 ---
@@ -45,3 +45,9 @@ Two more faults in the same code:
 ## Log
 
 - **2026-12-24**: filed from the architecture review of `b774ebb`.
+- **2026-12-24**: done. After a reboot the watchdog alone decides; the tick records the report and
+  holds `no_report` for an hour after boot (`WATCHDOG_AFTER_BOOT_GRACE_S`). A closed run is never
+  resumed. The launch records `failure_markers` in the `running` record, and a resume carries them
+  with the trigger and attempt. `ps` uses the watchdog's finder and reads the stage from the agent
+  name; a run with no working agent still has no row. `prune reports` keeps a run's reports while
+  its worktree holds a `state.json`.

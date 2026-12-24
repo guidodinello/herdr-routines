@@ -190,6 +190,7 @@ class HistoryExtra(TypedDict, total=False):
     deadline_epoch: int
     resume_count: int
     resumed_from: str | None
+    failure_markers: list[str]
     # audit findings
     findings_total: int
     new: int

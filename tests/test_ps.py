@@ -11,9 +11,15 @@ import pytest
 
 from herdr_routines import cli
 from herdr_routines.herdr import HerdrCliError
-from herdr_routines.ps import build_ps_rows, scan_pipeline_runs
+from herdr_routines.runner import default_reports_dir
 
 RUN_ID = "20260825T070012Z"
+
+
+@pytest.fixture(autouse=True)
+def _hermetic_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`ps` reads run state from `~/.herdr/worktrees`; never the developer's own."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
 
 
 class FakeRunner:
@@ -56,27 +62,32 @@ def setup_state_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def write_pipeline_state(
-    reports_dir: Path,
     *,
     run_id: str = RUN_ID,
-    current_stage: int = 4,
+    current_stage: int = 3,
     with_report: bool = False,
 ) -> Path:
-    run_dir = reports_dir / f"pipeline-{run_id}"
-    run_dir.mkdir(parents=True, exist_ok=True)
-    state_path = run_dir / "state.json"
+    """What `pipeline-prepare` writes, where it writes it: the run's shared worktree."""
+    worktree = (
+        Path.home() / ".herdr" / "worktrees" / "herdr-routines"
+    ) / f"auto-pipeline-{run_id}"
+    worktree.mkdir(parents=True, exist_ok=True)
+    state_path = worktree / "state.json"
     state_path.write_text(
         json.dumps(
             {
                 "run_id": run_id,
                 "current_stage": current_stage,
+                "deadline_epoch": 1_756_130_412,
                 "branch": f"auto/pipeline-{run_id}",
                 "shared_workspace": "w1G",
             }
         )
     )
     if with_report:
-        (reports_dir / f"pipeline-{run_id}.md").write_text("# report\n")
+        reports = default_reports_dir()
+        reports.mkdir(parents=True, exist_ok=True)
+        (reports / f"pipeline-{run_id}.md").write_text("# report\n")
     return state_path
 
 
@@ -135,8 +146,8 @@ def test_status_running_table_shows_pipeline_stage(
     """A working pl-<N>-<run_id> agent must be enriched to 'pipeline run … stage N/7'
     using the matching in-progress state.json under the reports dir — and settled agents
     (idle/done) must not be listed as running at all."""
-    state_dir = setup_state_dir(tmp_path, monkeypatch)
-    write_pipeline_state(state_dir / "reports", current_stage=4)
+    setup_state_dir(tmp_path, monkeypatch)
+    write_pipeline_state(current_stage=3)  # the last stage that passed its gate
     install_fake_client(
         monkeypatch,
         FakeStatusClient({f"pl-4-{RUN_ID}": "working", "rt-a": "idle"}),
@@ -151,34 +162,31 @@ def test_status_running_table_shows_pipeline_stage(
     assert "rt-a" not in out
 
 
-def test_scan_and_enrich_round_trip(tmp_path: Path) -> None:
-    reports_dir = tmp_path / "reports"
-    state_path = write_pipeline_state(reports_dir, current_stage=4)
-
-    runs = scan_pipeline_runs([reports_dir])
-    assert set(runs) == {RUN_ID}
-    assert runs[RUN_ID].current_stage == 4
-    assert runs[RUN_ID].state_path == state_path
-
-    rows = build_ps_rows({f"pl-4-{RUN_ID}": "working"}, runs)
-    assert len(rows) == 1
-    assert rows[0].detail == f"pipeline run {RUN_ID[:10]}… stage 4/{7}"
-
+@pytest.mark.parametrize(
+    ("with_report", "detail"),
+    [(False, f"pipeline run {RUN_ID[:10]}… stage 4/7"), (True, "")],
+    ids=["in_progress", "finished"],
+)
+def test_ps_enriches_only_a_run_in_progress(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    with_report: bool,
+    detail: str,
+) -> None:
+    setup_state_dir(tmp_path, monkeypatch)
+    write_pipeline_state(with_report=with_report)
+    junk = write_pipeline_state(run_id="20260101T000000Z")
+    junk.write_text("{not json")  # skipped, not raised
     # Herdr lowercases agent names; matching must survive that (observed live).
-    lowered_rows = build_ps_rows({f"pl-4-{RUN_ID.lower()}": "working"}, runs)
-    assert lowered_rows[0].detail == rows[0].detail
+    agent = f"pl-4-{RUN_ID.lower()}"
+    install_fake_client(monkeypatch, FakeStatusClient({agent: "working"}))
 
-    # With the final report written, the run is complete and no longer enriches.
-    (reports_dir / f"pipeline-{RUN_ID}.md").write_text("# done\n")
-    runs_done = scan_pipeline_runs([reports_dir])
-    rows_done = build_ps_rows({f"pl-4-{RUN_ID}": "working"}, runs_done)
-    assert rows_done[0].detail == ""
+    assert cli.main(["ps", "--json"]) == 0
 
-    # Unparseable state.json is skipped, not raised.
-    junk = reports_dir / "other" / "state.json"
-    junk.parent.mkdir(parents=True)
-    junk.write_text("{not json")
-    assert scan_pipeline_runs([reports_dir]).keys() == {RUN_ID}
+    assert json.loads(capsys.readouterr().out) == [
+        {"agent": agent, "status": "working", "detail": detail}
+    ]
 
 
 # --- criterion 5 (ps half; full both-commands version below) --------------------------------
@@ -192,8 +200,7 @@ def test_status_commands_are_read_only(
     """Neither `ps` nor `scheduled` may write jobs.yaml, history.jsonl, or any state.json
     (spec criterion 5). Snapshot content digests + mtimes around both commands."""
     state_dir = setup_state_dir(tmp_path, monkeypatch)
-    reports_dir = state_dir / "reports"
-    state_file = write_pipeline_state(reports_dir, current_stage=2)
+    state_file = write_pipeline_state(current_stage=2)
     history_file = state_dir / "history.jsonl"
     history_file.write_text(
         '{"ts": "2026-08-24T03:00:05Z", "job": "nightly", "state": "done"}\n'
@@ -259,8 +266,8 @@ def test_detail_column_kept_when_a_row_has_one(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """A mixed table keeps DETAIL: the un-enrichable routine agent just leaves it blank."""
-    state_dir = setup_state_dir(tmp_path, monkeypatch)
-    write_pipeline_state(state_dir / "reports", current_stage=4)
+    setup_state_dir(tmp_path, monkeypatch)
+    write_pipeline_state()
     install_fake_client(
         monkeypatch,
         FakeStatusClient({f"pl-4-{RUN_ID}": "working", "rt-nightly": "working"}),

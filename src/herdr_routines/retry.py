@@ -16,6 +16,7 @@ from herdr_routines.history import (
     NOT_A_RUN_REASONS,
     TERMINAL_STATES,
     TRIGGER_CRON,
+    TRIGGER_EVENT,
     HistoryExtra,
     HistoryRecord,
 )
@@ -25,9 +26,9 @@ from herdr_routines.schedule import next_occurrence_after
 TICK_INTERVAL_SECONDS = 300
 RETRY_PENDING_REASON = "retry_pending"
 RETRY_DROPPED_REASON = "retry_dropped"
-# Contention says "the occurrence is still owed", so it must not consume a pending retry.
-# `agent_name_live` is deliberately not in NOT_A_RUN_REASONS: it is a skip written before
-# the schedule decision, not a record that feeds `schedule.decide`.
+# Contention says "the retry is still owed", so it must not consume a pending retry.
+# `agent_name_live` is not in NOT_A_RUN_REASONS: unlike the skips that are, it does consume
+# the cron occurrence (`history.last_scheduled_terminal_run` counts it).
 CONTENTION_REASONS = NOT_A_RUN_REASONS | {"agent_name_live"}
 
 RetryDecision = Literal["drop", "due", "wait"]
@@ -93,14 +94,45 @@ def pending_retry(records: list[HistoryRecord]) -> PendingRetry | None:
     return pending
 
 
+def dispatched_occurrence(records: list[HistoryRecord], run_id: str) -> Occurrence:
+    """Rebuild, from its history, the occurrence a later tick is reconciling.
+
+    The launch is the *first* `running` record of the run: a watchdog resume appends a
+    later one under the same `run_id`, which copies `trigger` and `attempt` only from
+    issue 107 on. A record with no `trigger` predates issue 075 and was started by
+    cron."""
+    launch = next(r for r in records if r.state == "running" and r.run_id == run_id)
+    extra = launch.extra or {}
+    trigger = extra.get("trigger")
+    occurrence_extra = HistoryExtra(
+        trigger=trigger if isinstance(trigger, str) else TRIGGER_CRON
+    )
+    attempt = extra.get("attempt")
+    if isinstance(attempt, int):
+        occurrence_extra["attempt"] = attempt
+    return Occurrence(run_id, occurrence_extra)
+
+
 def retry_decision(
-    pending: PendingRetry, *, cron: str | None, timezone: str, now: datetime
+    pending: PendingRetry,
+    *,
+    cron: str | None,
+    timezone: str,
+    since: datetime,
+    now: datetime,
 ) -> RetryDecision:
-    """Whether a pending retry is due now, superseded by the next cron fire, or waiting."""
-    if cron is not None:
-        next_fire = next_occurrence_after(cron, timezone, pending.failed_at)
-        if next_fire <= pending.due_at and next_fire <= now:
-            return "drop"
+    """Whether a pending retry is due now, superseded by a cron occurrence, or waiting.
+
+    It is superseded only while an occurrence after `since`, the job's last scheduled
+    terminal record, is still owed: the base `schedule.decide` counts from. The retry of an
+    event run is never superseded: it takes no cron occurrence's place, and the event is
+    not polled again."""
+    if (
+        cron is not None
+        and pending.trigger != TRIGGER_EVENT
+        and next_occurrence_after(cron, timezone, since) <= now
+    ):
+        return "drop"
     if now >= pending.due_at:
         return "due"
     return "wait"
