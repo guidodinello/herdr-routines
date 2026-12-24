@@ -294,19 +294,24 @@ def is_progress(record: HistoryRecord) -> bool:
 
 
 def open_run(records: Sequence[HistoryRecord]) -> HistoryRecord | None:
-    """The latest `running` record whose run has not written its own ending, however old.
+    """The latest `running` record whose run has not written its own ending since, however
+    old. An ending before it is an earlier pass's: a run that a busy checkout ended is served
+    again under the same run_id.
 
     A row about one PR, target or event reports progress and does not end the run: it has a
     `pr_number`, or an `event_id` and no `trigger`. A polled event run of a gated job writes
     no `running` record, so it is never open here; one started by `run` or `/job` is."""
-    latest = next((r for r in reversed(records) if r.state == "running"), None)
-    if latest is None:
-        return None
-    ended = latest.run_id is not None and any(
-        r.run_id == latest.run_id and r.state in TERMINAL_STATES and not is_progress(r)
-        for r in records
-    )
-    return None if ended else latest
+    ended: set[str] = set()
+    for record in reversed(records):
+        if record.state == "running":
+            return None if record.run_id in ended else record
+        if (
+            record.run_id
+            and record.state in TERMINAL_STATES
+            and not is_progress(record)
+        ):
+            ended.add(record.run_id)
+    return None
 
 
 def is_stale(job: Job, run: HistoryRecord, *, now: datetime) -> bool:

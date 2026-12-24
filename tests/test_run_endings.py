@@ -8,6 +8,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +23,13 @@ from herdr_routines.auto_fix import (
 from herdr_routines.cli import main
 from herdr_routines.config import GateCheck, Job, RoutinesConfig
 from herdr_routines.herdr import HerdrCliError
-from herdr_routines.history import TERMINAL_STATES, HistoryRecord, append, read_job
+from herdr_routines.history import (
+    TERMINAL_STATES,
+    HistoryExtra,
+    HistoryRecord,
+    append,
+    read_job,
+)
 from herdr_routines.reasons import retried_by_default
 from herdr_routines.repos import CheckoutBusy
 from herdr_routines.schedule import open_run
@@ -600,6 +607,26 @@ def test_a_stale_run_is_told_when_the_tick_closes_it(
     assert client.notifications == [
         (f"herdr-routines: {name} failed", "stale_running_record", "request")
     ]
+
+
+def test_a_run_served_again_and_then_killed_is_closed_and_told(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A busy checkout ended its first pass; the second one has the same run_id."""
+    config, history_path = _daily_routine(tmp_path, monkeypatch)
+    name = config.jobs[0].name
+    row = partial(HistoryRecord, job=name, run_id="lost")
+    busy = HistoryExtra(reason="checkout_busy", trigger="cron")
+    append(history_path, row(ts=CRON_AT, state="running"))
+    append(history_path, row(ts=CRON_AT, state="skipped", extra=busy))
+    append(history_path, row(ts=CRON_AT + TICK_INTERVAL, state="running"))
+    client = FakeClient()
+
+    run_tick(config, history_path, client=client, now=PAST_THE_DEADLINE)  # type: ignore[arg-type]
+
+    last = read_job(history_path, name)[-1]
+    assert (last.state, last.run_id) == ("interrupted_unknown", "lost")
+    assert [body for _, body, _ in client.notifications] == ["stale_running_record"]
 
 
 def test_a_disabled_job_whose_history_cannot_be_read_stops_no_other_job(

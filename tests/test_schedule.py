@@ -413,6 +413,17 @@ def test_a_running_record_is_an_open_run_until_its_ending() -> None:
     assert open_run([running, _record(_STARTED, "done", "a-1")]) is None
 
 
+def test_a_run_served_again_after_a_busy_checkout_is_open_until_it_ends_again() -> None:
+    """The occurrence is still owed, so its second pass has the same run_id."""
+    first = _record(_STARTED, "running", "a-1")
+    busy = _record(_STARTED, "skipped", "a-1", reason="checkout_busy", trigger="cron")
+    again = _record(_STARTED + timedelta(minutes=5), "running", "a-1")
+
+    assert open_run([first, busy]) is None
+    assert open_run([first, busy, again]) == again
+    assert open_run([first, busy, again, _record(again.ts, "done", "a-1")]) is None
+
+
 def test_a_run_is_stale_past_its_limit_and_the_margin() -> None:
     job = _job(timeout_ms=60_000)
     run = _record(_STARTED, "running", "a-1")
