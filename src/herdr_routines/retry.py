@@ -98,8 +98,9 @@ def dispatched_occurrence(records: list[HistoryRecord], run_id: str) -> Occurren
     """Rebuild, from its history, the occurrence a later tick is reconciling.
 
     The launch is the *first* `running` record of the run: a watchdog resume appends a
-    later one under the same `run_id` without `trigger` or `attempt`. A record with no
-    `trigger` predates issue 075 and was started by cron."""
+    later one under the same `run_id`, which copies `trigger` and `attempt` only from
+    issue 107 on. A record with no `trigger` predates issue 075 and was started by
+    cron."""
     launch = next(r for r in records if r.state == "running" and r.run_id == run_id)
     extra = launch.extra or {}
     trigger = extra.get("trigger")

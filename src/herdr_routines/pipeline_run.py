@@ -305,8 +305,8 @@ class _State:
         `write_state_json` replaces the file wholesale — a payload built only from the
         fields listed here would erase everything else on the first `commit`. Two
         concrete casualties of that, both load-bearing elsewhere: `artifact_paths.report`
-        (phase A records it; `ps._resolve_report_path` trusts it first and the watchdog's
-        `_candidate_report_paths` uses it to tell a finished run from a stalled one) and
+        (phase A records it; the watchdog's `_candidate_report_paths` uses it to tell a
+        finished run from a stalled one) and
         any key a future pre-flight adds. Preserving the document rather than widening
         this dataclass means neither can be lost by forgetting to add a field here."""
         doc = dict(self.raw)

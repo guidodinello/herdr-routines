@@ -919,7 +919,7 @@ class HerdrClient:
         (issue 031) to find the worker an orchestrator that died silently left running.
         Scoped to names starting with "pl-" so an unrelated `rt-<job>` routine agent can
         never be swept up, and matched by `run_id` substring case-insensitively (herdr
-        lowercases agent names on registration — see ps.py's `build_ps_rows`). Empty dict
+        lowercases agent names on registration — see `dispatch_common._is_job_agent`). Empty dict
         when nothing matches; raises HerdrCliError on an unexpected response shape like
         its settled_agent_* siblings."""
         return {

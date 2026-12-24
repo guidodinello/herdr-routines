@@ -2107,9 +2107,9 @@ class _RebootedHost:
             now=at,
         )
 
-    def finish_ok(self) -> None:
+    def finish(self, outcome: str = "ok") -> None:
         self.reports.mkdir(parents=True, exist_ok=True)
-        self._report_path().write_text("## Outcome: ok\n")
+        self._report_path().write_text(f"## Outcome: {outcome}\n")
 
     def records(self) -> list[tuple[str, str | None, object]]:
         return [
@@ -2145,7 +2145,7 @@ def test_reboot_gives_the_same_history_whichever_timer_fires_first(
     assert host.manual_run(later).refusal == "already_running"
     assert len(host.launches) == launched
 
-    host.finish_ok()
+    host.finish()
     assert host.tick(host.now + timedelta(minutes=15)) == ("nightly-pipeline: done",)
 
     assert host.records() == [
@@ -2206,12 +2206,46 @@ def test_reboot_resumes_a_manual_run_with_its_markers_and_trigger(
     )
     host.unit_is_active(True)
 
-    host.finish_ok()
+    host.finish()
     done_at = host.now + timedelta(minutes=15)
     assert host.tick(done_at) == ("nightly-pipeline: done",)
     # The resumed run is still a manual one, so it did not use up a cron occurrence.
     (summary,) = host.tick(done_at + timedelta(seconds=1))
     assert summary.startswith("nightly-pipeline: dispatched")
+
+
+@pytest.mark.parametrize(
+    ("manual", "retry_attempts_scheduled"),
+    [(True, []), (False, [1])],
+    ids=["manual", "cron"],
+)
+def test_reboot_resumed_run_that_fails_retries_only_if_cron_started_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    manual: bool,
+    retry_attempts_scheduled: list[int],
+) -> None:
+    host = _RebootedHost(
+        tmp_path,
+        monkeypatch,
+        manual=manual,
+        retry_attempts=1,
+        retry_on=("repo_sync_failed",),
+    )
+
+    assert host.tick(host.now) == (f"nightly-pipeline: in flight ({host.run_id})",)
+    assert host.watchdog(host.now + timedelta(seconds=1)) == [True]
+    host.unit_is_active(True)
+    host.finish("failed (repo_sync_failed)")
+    assert host.tick(host.now + timedelta(minutes=15)) == (
+        "nightly-pipeline: failed (repo_sync_failed)",
+    )
+
+    records = read_job(host.history, host.job.name)
+    assert [r.run_id for r in records if r.state == "failed"] == [host.run_id]
+    assert [
+        (r.extra or {}).get("attempt") for r in records if r.state == "scheduled"
+    ] == retry_attempts_scheduled
 
 
 def test_pipeline_skipped_while_agent_live(
