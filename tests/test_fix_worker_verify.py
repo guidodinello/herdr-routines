@@ -1331,6 +1331,25 @@ def test_a_wall_recorded_by_a_run_that_was_killed_is_still_told(
     assert len(world.wall_notifications()) == 1
 
 
+def test_a_report_left_by_an_earlier_pass_is_not_this_workers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An occurrence served again has the same run_id, and so the same report path."""
+    world = World(tmp_path, monkeypatch, gh=FakeGh(), client=FakeWorkerClient())
+    occurrence = (world.t0 + timedelta(minutes=1)).replace(second=0)
+    run_id = make_run_id(world.job.name, occurrence)
+    leftover = tmp_reports(world.history_path) / f"auto-fix-{run_id}-pr{PR_NUMBER}.md"
+    leftover.parent.mkdir(parents=True, exist_ok=True)
+    leftover.write_text("from the first pass\n")
+
+    world.tick()
+
+    record = world.last_pr_record()
+    assert record.run_id == run_id
+    assert _extra_of(record)["report_written"] is False
+    assert leftover.with_suffix(".earlier.md").read_text() == "from the first pass\n"
+
+
 def test_a_repeated_quota_wall_that_left_edits_still_names_the_tree(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
