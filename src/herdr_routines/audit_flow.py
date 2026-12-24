@@ -14,7 +14,12 @@ from typing import Final, Literal
 
 from logger import get_logger
 
-from herdr_routines.agent_run import AgentEnd, AgentTask, NewTab, run_agent
+from herdr_routines.agent_run import (
+    AgentEnd,
+    AgentTask,
+    NewTab,
+    run_agent_with_fallback,
+)
 from herdr_routines.auto_fix import (
     build_audit_agent_name,
     build_audit_fix_prompt,
@@ -31,6 +36,7 @@ from herdr_routines.dispatch_common import (
     NotifyKind,
     _add_worktree,
     _cleanup_worktree,
+    _fallback_note,
     _notify,
     _notify_gate,
     _WorkerFailed,
@@ -233,13 +239,19 @@ def _audit_cycle(
     """One cron fire of a kind: audit job: run the audit (phase 1), diff its manifest
     against the ledger (phase 2), then dispatch at most one fix worker (phase 3)."""
     paths = _AuditPaths.for_run(job.name, run_id)
-    failure = _run_audit(
+    ran = _run_audit(
         job, history_path, client=client, now=now, run_id=run_id, paths=paths
     )
-    if failure is not None:
-        return failure
+    if isinstance(ran, tuple):
+        return ran
     return _diff_and_fix(
-        job, history_path, client=client, now=now, run_id=run_id, paths=paths
+        job,
+        history_path,
+        client=client,
+        now=now,
+        run_id=run_id,
+        paths=paths,
+        fallback_model=ran,
     )
 
 
@@ -251,10 +263,11 @@ def _run_audit(
     now: datetime,
     run_id: str,
     paths: _AuditPaths,
-) -> tuple[str, bool] | None:
+) -> tuple[str, bool] | str | None:
     """Phase 1: run the audit in its own `audit-<run_id>` worktree at `base`, which is
-    removed before this returns. Returns a failure result, or None when the audit ran —
-    whether it produced a valid manifest is phase 2's question.
+    removed before this returns. Returns a failure result, or, when the audit ran, the
+    `fallback_model` it took a second agent on (None without one) — whether it produced a
+    valid manifest is phase 2's question.
 
     `audit.command`'s exit code is not the gate: non-zero is the healthy case for an
     audit, so only 127 (the binary is missing) is a failure."""
@@ -370,7 +383,7 @@ def _run_audit(
                 )
             except OSError as e:
                 log.warning("%s: could not save audit instructions: %s", job.name, e)
-        end = run_agent(
+        end = run_agent_with_fallback(
             client,
             AgentTask(
                 job=job,
@@ -385,17 +398,17 @@ def _run_audit(
         )
         failure_reason = _agent_failure_reason(end)
         if failure_reason is not None:
-            return _fail(
-                failure_reason,
-                HistoryExtra(
-                    phase="audit",
-                    agent_name=agent_name,
-                    error=end.error,
-                    pane_id=end.pane_id,
-                    final_agent_status=end.status,
-                ),
+            extra = HistoryExtra(
+                phase="audit",
+                agent_name=agent_name,
+                error=end.error,
+                pane_id=end.pane_id,
+                final_agent_status=end.status,
             )
-        return None
+            if end.fallback_model is not None:
+                extra["fallback_model"] = end.fallback_model
+            return _fail(failure_reason, extra)
+        return end.fallback_model
     finally:
         _cleanup_worktree(job.repo, wt_path)
 
@@ -447,7 +460,7 @@ def _dispatch_audit_fix(
             findings_path=paths.manifest,
         )
         agent_name = build_gate_worker_agent_name(job.name, run_id)
-        return run_agent(
+        return run_agent_with_fallback(
             client,
             AgentTask(
                 job=job,
@@ -471,6 +484,7 @@ def _diff_and_fix(
     now: datetime,
     run_id: str,
     paths: _AuditPaths,
+    fallback_model: str | None = None,
 ) -> tuple[str, bool]:
     """Phases 2 and 3: parse the manifest, diff it against the ledger, write the ledger
     and the aggregate report, then dispatch one fix worker for the capped set.
@@ -601,6 +615,17 @@ def _diff_and_fix(
         suppressed_ids=list(suppressed_ids[:_AUDIT_SUPPRESSED_ID_CAP]),
     )
 
+    def _notify_outcome(body: str) -> None:
+        kind = _AUDIT_GATE_NOTIFY_KIND[gate]
+        if "fallback_model" in extra:
+            # As on every other job, needing the fallback is worth telling.
+            kind, body = "finding", f"{body}; {_fallback_note(job)}"
+        if _notify_gate(job, kind):
+            _notify(client, f"herdr-routines: {job.name} {gate}", body=body)
+
+    if fallback_model is not None:
+        extra["fallback_model"] = fallback_model
+
     if not dispatched_ids:
         if gate == "baseline":
             body = f"baseline adopted ({adopted} findings)"
@@ -608,8 +633,7 @@ def _diff_and_fix(
             body = f"{len(suppressed_ids)} suppressed at budget"
         else:
             body = "clean"
-        if _notify_gate(job, _AUDIT_GATE_NOTIFY_KIND[gate]):
-            _notify(client, f"herdr-routines: {job.name} {gate}", body=body)
+        _notify_outcome(body)
         append(
             history_path,
             HistoryRecord.new(
@@ -648,6 +672,8 @@ def _diff_and_fix(
         extra.update(
             {"final_agent_status": worker.status, "session_id": worker.session_id}
         )
+        if worker.fallback_model is not None:
+            extra["fallback_model"] = worker.fallback_model
     else:
         reason = worker.reason
 
@@ -666,12 +692,7 @@ def _diff_and_fix(
     # The worker settled: its findings are handed off, so an unmerged fix PR is not
     # dispatched again next cycle. A failed dispatch (above) keeps them queued for a retry.
     save_ledger(paths.ledger, mark_handed_off(updated, dispatched_ids))
-    if _notify_gate(job, _AUDIT_GATE_NOTIFY_KIND[gate]):
-        _notify(
-            client,
-            f"herdr-routines: {job.name} {gate}",
-            body=f"fix worker ran for {len(dispatched_ids)} findings",
-        )
+    _notify_outcome(f"fix worker ran for {len(dispatched_ids)} findings")
     append(
         history_path,
         HistoryRecord.new(

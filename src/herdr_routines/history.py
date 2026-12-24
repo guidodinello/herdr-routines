@@ -162,6 +162,8 @@ class HistoryExtra(TypedDict, total=False):
     agent: str | None
     agent_name: str
     fix_worker_agent: str
+    # Set when a second agent ran on `fallback_model` after a quota wall.
+    fallback_model: str
     pane_id: str | None
     branch: str | None
     gate_branch: str

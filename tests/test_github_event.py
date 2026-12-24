@@ -51,7 +51,7 @@ from herdr_routines.github import (
     PullRequestDetail,
     ReviewSearch,
 )
-from herdr_routines.herdr import HerdrCliError
+from herdr_routines.herdr import HerdrCliError, PromptWatchdogKilled
 from herdr_routines.history import HistoryRecord, append, read_job
 from herdr_routines.tick import run_tick
 from tests.dispatch_modules import patch_dispatch
@@ -2255,3 +2255,117 @@ def test_quiet_poll_records_a_cleared_event_once(
     gh.prs = _labelled(7)
     tick(20)
     assert _dispatched_numbers(client) == [7, 7]
+
+
+# -- issue 109: the fallback model after a quota wall ----------------------------------
+
+
+class _EndingsClient(QuotaWallClient):
+    """Each prompt ends as the next of `endings`, then "ok": "wall" settles with the quota
+    screen showing, "killed" is stopped by the watchdog."""
+
+    def __init__(self, *endings: str) -> None:
+        super().__init__()
+        self.endings = list(endings)
+
+    def agent_prompt_wait_with_watchdog(
+        self,
+        *,
+        target: str,
+        text: str,
+        timeout_ms: int,
+        poll_interval_s: float = 30.0,
+        on_poll: Any = None,
+    ) -> str:
+        ending = self.endings.pop(0) if self.endings else "ok"
+        self.walled = ending == "wall"
+        self.prompts.append(text)
+        if ending == "killed":
+            wall = "Free usage exceeded"
+            raise PromptWatchdogKilled("killed", marker=wall, screen_text=wall)
+        return "idle"
+
+
+def _two_model_event(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    client: _EndingsClient,
+    shas: list[str],
+) -> tuple[Job, Path, Any]:
+    repo = _init_repo(tmp_path)
+    _git("branch", EVENT_BRANCH, cwd=repo)
+    job = _make_event_job(
+        repo,
+        agent_kind="opencode",
+        model="vendor/first",
+        fallback_model="vendor/second",
+        notify_policy="always",
+    )
+    history_path, tick = _gated_ticks(
+        job, tmp_path, monkeypatch, _HeadShaGh(shas), client
+    )
+    return job, history_path, tick
+
+
+@pytest.mark.parametrize(
+    ("endings", "shas"),
+    [
+        # Dispatch, the gates before the fallback, then the gates that decide the row.
+        (("wall",), ["sha-before", "sha-before", "sha-after"]),
+        (("killed",), ["sha-before", "sha-after"]),
+        (("killed", "wall"), ["sha-before", "sha-after"]),
+    ],
+    ids=["settled_on_wall", "killed", "fallback_pushed_with_a_marker"],
+)
+def test_a_walled_event_worker_is_followed_by_one_on_the_fallback_model(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    endings: tuple[str, ...],
+    shas: list[str],
+) -> None:
+    client = _EndingsClient(*endings)
+    job, history_path, tick = _two_model_event(tmp_path, monkeypatch, client, shas)
+
+    tick(1)
+
+    [record] = _gate_attempt_records(history_path, job.name)
+    assert record.state == "done"
+    assert _extra(record)["fallback_model"] == "vendor/second"
+    assert len(client.prompts) == 2
+    assert [body for _, body, _ in client.notifications] == [
+        "via fallback_model=vendor/second"
+    ]
+    assert "quota_wait" not in tick(2).summaries[0]
+
+
+def test_two_walled_event_workers_give_one_row_and_start_the_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = _EndingsClient("wall", "wall")
+    job, history_path, tick = _two_model_event(
+        tmp_path, monkeypatch, client, ["sha-before"]
+    )
+
+    tick(1)
+
+    [record] = _gate_attempt_records(history_path, job.name)
+    assert _extra(record)["reason"] == "quota_exhausted"
+    assert _extra(record)["fallback_model"] == "vendor/second"
+    assert "quota_wait" in tick(2).summaries[0]
+    assert len(client.prompts) == 2
+
+
+def test_a_walled_event_worker_that_already_pushed_gets_no_second_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = _EndingsClient("wall")
+    job, history_path, tick = _two_model_event(
+        tmp_path, monkeypatch, client, ["sha-before", "sha-after"]
+    )
+
+    tick(1)
+
+    [record] = _gate_attempt_records(history_path, job.name)
+    assert record.state == "done"
+    assert "fallback_model" not in _extra(record)
+    assert len(client.prompts) == 1

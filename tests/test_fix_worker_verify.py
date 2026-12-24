@@ -165,6 +165,7 @@ class FakeWorkerClient:
         self.cwd: str | None = None
         self.prompts = 0
         self.started: list[str] = []
+        self.models: list[str | None] = []
         self.notifications: list[tuple[str, str | None, str]] = []
         self._registered: dict[str, str] = {}
         self._panes: dict[str, str] = {}
@@ -178,6 +179,7 @@ class FakeWorkerClient:
         self, *, name, kind, pane_id, start_timeout_ms, model=None, session_id=None
     ):
         self.started.append(name)
+        self.models.append(model)
         self._panes[pane_id] = name
         self._registered[name] = "working"
 
@@ -1047,3 +1049,141 @@ def test_the_run_stays_open_while_a_worker_runs_after_a_pr_that_got_none(
     # Its message waits for its row, so a run that dies here tells nobody twice.
     assert told_while_working == []
     assert [_extra_of(r)["pr_number"] for r in world.rows(why)] == [201]
+
+
+# -- issue 109: the fallback model after a quota wall ----------------------------------
+
+
+def _two_model_world(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **job_overrides: Any
+) -> World:
+    return _opencode_world(
+        tmp_path,
+        monkeypatch,
+        model="vendor/first",
+        fallback_model="vendor/second",
+        notify_policy="always",
+        **job_overrides,
+    )
+
+
+def _on_prompt_number(world: World, **acts: Callable[[str], None]) -> None:
+    """`p2=act` runs `act(cwd)` while the run's second prompt is out."""
+
+    def on_prompt(cwd: str) -> None:
+        if (act := acts.get(f"p{world.client.prompts}")) is not None:
+            act(cwd)
+
+    world.client.on_prompt = on_prompt
+
+
+def _push(world: World) -> Callable[[str], None]:
+    def push(cwd: str) -> None:
+        world.gh.head = SHA_AFTER
+
+    return push
+
+
+@pytest.mark.parametrize(
+    "ending", ["quota_during_wait", "quota_blocked", "quota_settled"]
+)
+def test_a_walled_fix_worker_is_followed_by_one_on_the_fallback_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str
+) -> None:
+    world = _two_model_world(tmp_path, monkeypatch)
+    world.client.endings = [ending]
+    _on_prompt_number(world, p2=_push(world))
+
+    world.tick()
+
+    (record,) = world.pr_records()
+    assert record.state == "done"
+    assert _extra_of(record)["fallback_model"] == "vendor/second"
+    assert "reason" not in _extra_of(record)
+    assert world.client.models == ["vendor/first", "vendor/second"]
+    assert [n[1] for n in world.client.notifications] == [
+        "via fallback_model=vendor/second"
+    ]
+    world.tick()
+    assert world.rows("quota_wait") == []
+
+
+def test_a_second_wall_gives_one_row_and_starts_the_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _two_model_world(tmp_path, monkeypatch)
+    world.client.ending = "quota_settled"
+
+    world.tick()
+
+    (record,) = world.pr_records()
+    assert _extra_of(record)["reason"] == "quota_exhausted"
+    assert _extra_of(record)["fallback_model"] == "vendor/second"
+    world.tick()
+    assert world.client.prompts == 2
+    assert len(world.rows("quota_wait")) == 1
+
+
+def test_a_killed_worker_whose_fallback_pushed_is_done_despite_its_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _two_model_world(tmp_path, monkeypatch)
+    world.client.endings = ["quota_during_wait", "quota_settled"]
+    _on_prompt_number(world, p2=_push(world))
+
+    world.tick()
+
+    (record,) = world.pr_records()
+    assert record.state == "done"
+    assert _extra_of(record)["fallback_model"] == "vendor/second"
+
+
+def test_a_walled_worker_that_already_pushed_gets_no_second_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _two_model_world(tmp_path, monkeypatch)
+    world.client.ending = "quota_settled"
+    _on_prompt_number(world, p1=_push(world))
+
+    world.tick()
+
+    (record,) = world.pr_records()
+    assert record.state == "done"
+    assert "fallback_model" not in _extra_of(record)
+    assert world.client.prompts == 1
+
+
+def test_the_fallback_runs_in_the_worktree_the_first_worker_left_dirty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _two_model_world(tmp_path, monkeypatch)
+    world.client.endings = ["quota_during_wait"]
+
+    def finish(cwd: str) -> None:
+        (Path(cwd) / "leftover.txt").unlink()
+        world.gh.head = SHA_AFTER
+
+    _on_prompt_number(world, p1=_dirty, p2=finish)
+
+    world.tick()
+
+    (record,) = world.pr_records()
+    assert record.state == "done"
+    assert world.client.prompts == 2
+
+
+def test_a_fallback_that_ends_badly_records_its_own_reason_and_no_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _two_model_world(tmp_path, monkeypatch)
+    world.client.endings = ["quota_during_wait", "blocked"]
+    monkeypatch.setitem(_ENDINGS, "blocked", ("blocked", None))
+
+    world.tick()
+
+    (record,) = world.pr_records()
+    assert _extra_of(record)["reason"] == "blocked"
+    assert _extra_of(record)["fallback_model"] == "vendor/second"
+    assert attempt_count_for_pr(world.history_path, world.job.name, PR_NUMBER) == 1
+    world.tick()
+    assert world.rows("quota_wait") == []

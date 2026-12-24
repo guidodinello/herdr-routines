@@ -10,7 +10,7 @@ from pathlib import Path
 
 from logger import get_logger
 
-from herdr_routines.agent_run import AgentTask, NewTab, run_agent
+from herdr_routines.agent_run import AgentTask, NewTab, run_agent_with_fallback
 from herdr_routines.auto_fix import (
     build_base_fix_prompt,
     build_gate_worker_agent_name,
@@ -24,6 +24,7 @@ from herdr_routines.dispatch_common import (
     _WORKER_FAILED_REASONS,
     _add_worktree,
     _cleanup_worktree,
+    _fallback_note,
     _notify,
     _notify_gate,
     quota_already_reported,
@@ -180,7 +181,11 @@ def _process_base_target(
         return f"{job.name}: skipped (max_attempts_exceeded)", False
 
     def fail(
-        reason: str, *, error: str | None, pane_id: str | None = None
+        reason: str,
+        *,
+        error: str | None,
+        pane_id: str | None = None,
+        fallback_model: str | None = None,
     ) -> tuple[str, bool]:
         """Record and report a fix run that ended before its agent settled."""
         extra = HistoryExtra(
@@ -192,6 +197,8 @@ def _process_base_target(
         )
         if pane_id is not None:
             extra["pane_id"] = pane_id
+        if fallback_model is not None:
+            extra["fallback_model"] = fallback_model
         append(
             history_path,
             HistoryRecord.new(
@@ -239,7 +246,7 @@ def _process_base_target(
     except Exception as e:  # noqa: BLE001
         return fail("worktree_creation_failed", error=str(e))
 
-    end = run_agent(
+    end = run_agent_with_fallback(
         client,
         AgentTask(
             job=job,
@@ -255,7 +262,10 @@ def _process_base_target(
     # A quota wall that stopped the agent still writes the full row below.
     if end.kind in ("no_pane", "start_failed", "not_ready", "prompt_error"):
         return fail(
-            _WORKER_FAILED_REASONS[end.kind], error=end.error, pane_id=end.pane_id
+            _WORKER_FAILED_REASONS[end.kind],
+            error=end.error,
+            pane_id=end.pane_id,
+            fallback_model=end.fallback_model,
         )
 
     report_written = report_path.exists()
@@ -281,6 +291,8 @@ def _process_base_target(
     )
     if end.error is not None:
         row["error"] = end.error
+    if end.fallback_model is not None:
+        row["fallback_model"] = end.fallback_model
     append(
         history_path,
         HistoryRecord.new(ts=now, job=job.name, state=state, run_id=run_id, extra=row),
@@ -306,5 +318,10 @@ def _process_base_target(
     # otherwise this function already returned at the "gate passed" branch) and the fix
     # agent then resolved it: a "finding", not a plain "success".
     if _notify_gate(job, "finding"):
-        _notify(client, f"herdr-routines: {job.name} done", sound="done")
+        _notify(
+            client,
+            f"herdr-routines: {job.name} done",
+            body=_fallback_note(job) if end.fallback_model else None,
+            sound="done",
+        )
     return f"{job.name}: done", False

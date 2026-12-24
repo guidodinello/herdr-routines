@@ -11,7 +11,7 @@ reusing the fakes of `test_review_scan` and `test_audit_dispatch`.
 
 import json
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -1354,16 +1354,20 @@ _WALL = "Free usage exceeded"
 class _Walled(_FakeHerdr):
     """The agent `walled` runs into the quota wall: the watchdog kills its prompt
     (`status` None), or it ends `status` with the wall on its screen. The audit agent
-    otherwise writes its manifest."""
+    otherwise writes its manifest. Only its first `times` prompts hit the wall."""
 
-    def __init__(self, walled: str, status: str | None) -> None:
+    def __init__(self, walled: str, status: str | None, *, times: int = 99) -> None:
         super().__init__(self._settle)
         self._walled = walled
         self._status = status
+        self._times = times
+        self._on_wall = False
 
     def _settle(self, agent: Any) -> str:
-        if agent.name != self._walled:
+        self._on_wall = agent.name == self._walled and self._times > 0
+        if not self._on_wall:
             return _auditor([_finding(1)])(agent)
+        self._times -= 1
         if self._status is None:
             raise PromptWatchdogKilled(
                 "failure marker matched", marker=_WALL, screen_text=_WALL
@@ -1371,7 +1375,7 @@ class _Walled(_FakeHerdr):
         return self._status
 
     def agent_read_visible(self, target: str, *, lines: int = 200) -> str:
-        return _WALL if target == self._walled else ""
+        return _WALL if self._on_wall else ""
 
 
 def _tick_audit(job: Job, history: Path, client: _FakeHerdr) -> None:
@@ -1441,3 +1445,46 @@ def test_audit_that_wrote_its_manifest_passes_with_the_wall_on_its_screen(
 
     record, extra = _last_audit(history)
     assert (record.state, extra["gate"]) == ("done", "passed")
+
+
+def _two_model_audit(repo: Path, history: Path) -> Job:
+    return replace(
+        _due_audit_job(repo, history),
+        agent_kind="opencode",
+        model="vendor/first",
+        fallback_model="vendor/second",
+    )
+
+
+@pytest.mark.parametrize(
+    "status",
+    [pytest.param(None, id="killed"), pytest.param("idle", id="settled")],
+)
+@pytest.mark.parametrize("walled", [AUDIT_AGENT, FIX_AGENT], ids=["audit", "fix"])
+def test_a_walled_audit_agent_is_followed_by_one_on_the_fallback_model(
+    audit_repo: Path, history: Path, walled: str, status: str | None
+) -> None:
+    job = _two_model_audit(audit_repo, history)
+    client = _Walled(walled, status, times=1)
+
+    _tick_audit(job, history, client)
+
+    record, extra = _last_audit(history)
+    assert (record.state, extra["gate"]) == ("done", "fix_dispatched")
+    assert extra["fallback_model"] == "vendor/second"
+    assert [a.name for a in client.agents].count(walled) == 2
+
+
+@pytest.mark.parametrize("walled", [AUDIT_AGENT, FIX_AGENT], ids=["audit", "fix"])
+def test_two_walled_audit_agents_give_one_quota_row(
+    audit_repo: Path, history: Path, walled: str
+) -> None:
+    job = _two_model_audit(audit_repo, history)
+    client = _Walled(walled, None)
+
+    _tick_audit(job, history, client)
+
+    record, extra = _last_audit(history)
+    assert (record.state, extra["reason"]) == ("failed", "quota_exhausted")
+    assert extra["fallback_model"] == "vendor/second"
+    assert [a.name for a in client.agents].count(walled) == 2
