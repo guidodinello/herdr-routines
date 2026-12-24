@@ -167,14 +167,17 @@ def _process_event_target(
     poll failure fails closed as a gate error (never a silent green).
 
     The tick polls every few minutes, so its poll writes no row and sends nothing when it
-    has nothing to say. A run somebody asked for (`on_demand`: `run` or `/job`) always
-    does both: it has a `running` row to close and a person waiting for the answer.
+    has nothing to say, and an event it cannot start a worker for is reported once. A run
+    somebody asked for (`on_demand`: `run` or `/job`) always does both: it has a `running`
+    row to close and a person waiting for the answer.
 
     ``trusted_review_authors`` scopes an `issues:opened` poll without `match.author`
     to issues from trusted authors (`poll_github_event`)."""
     gh = RealGhClient()
     event_target = _event_target(check)
     previous_poll_failed = _previous_poll_failed(history_path, job.name)
+    # The tick reports an outage once, not on every poll.
+    outage_reported = previous_poll_failed and not on_demand
 
     try:
         ensure_repo(job)
@@ -198,7 +201,7 @@ def _process_event_target(
                 ),
             ),
         )
-        if not previous_poll_failed and _notify_gate(job, "failure"):
+        if not outage_reported and _notify_gate(job, "failure"):
             _notify(
                 client,
                 f"herdr-routines: {job.name} failed",
@@ -225,7 +228,7 @@ def _process_event_target(
                 ),
             ),
         )
-        if not previous_poll_failed and _notify_gate(job, "failure"):
+        if not outage_reported and _notify_gate(job, "failure"):
             _notify(
                 client,
                 f"herdr-routines: {job.name} failed",
@@ -261,7 +264,7 @@ def _process_event_target(
                 ),
             ),
         )
-        if not previous_poll_failed and _notify_gate(job, "failure"):
+        if not outage_reported and _notify_gate(job, "failure"):
             _notify(
                 client,
                 f"herdr-routines: {job.name} failed",
@@ -371,7 +374,7 @@ def _process_event_target(
             # no further because every later tick lands here. Report the exhaustion
             # once; repeating the same record and notification every tick would only
             # bury the first one.
-            if event.event_id not in exhausted_reported:
+            if on_demand or event.event_id not in exhausted_reported:
                 append(
                     history_path,
                     HistoryRecord.new(
@@ -522,34 +525,34 @@ def _process_event_target(
             and worker_outcome.worktree_path is not None
         ):
             wt = worker_outcome.worktree_path
-            first_detection = not _dirty_worktree_already_reported(
+            if on_demand or not _dirty_worktree_already_reported(
                 history_path, job.name, wt
-            )
-            append(
-                history_path,
-                HistoryRecord.new(
-                    ts=now,
-                    job=job.name,
-                    state="skipped",
-                    run_id=run_id,
-                    extra=HistoryExtra(
-                        reason=worker_outcome.reason,
-                        error=worker_outcome.error,
-                        event_id=event.event_id,
-                        event_number=event.number,
-                        attempt=attempt,
-                        target=event_target,
-                        worktree_path=wt,
+            ):
+                append(
+                    history_path,
+                    HistoryRecord.new(
+                        ts=now,
+                        job=job.name,
+                        state="skipped",
+                        run_id=run_id,
+                        extra=HistoryExtra(
+                            reason=worker_outcome.reason,
+                            error=worker_outcome.error,
+                            event_id=event.event_id,
+                            event_number=event.number,
+                            attempt=attempt,
+                            target=event_target,
+                            worktree_path=wt,
+                        ),
                     ),
-                ),
-            )
-            if first_detection and _notify_gate(job, "failure"):
-                _notify(
-                    client,
-                    f"herdr-routines: {job.name} event {event.event_id} blocked",
-                    body=f"uncommitted changes in {wt}; rescue or discard by hand",
-                    sound="request",
                 )
+                if _notify_gate(job, "failure"):
+                    _notify(
+                        client,
+                        f"herdr-routines: {job.name} event {event.event_id} blocked",
+                        body=f"uncommitted changes in {wt}; rescue or discard by hand",
+                        sound="request",
+                    )
             skipped_count += 1
             continue
 
@@ -661,26 +664,27 @@ def _process_event_target(
         dispatched_count += 1
 
     state: HistoryState = "failed" if failed_count else "done"
-    append(
-        history_path,
-        HistoryRecord.new(
-            ts=now,
-            job=job.name,
-            state=state,
-            run_id=run_id,
-            extra=HistoryExtra(
-                gate="failed" if failed_count else "passed",
-                target=event_target,
-                query=check.query,
-                polled=len(events),
-                new=len(new_events),
-                dispatched=dispatched_count,
-                skipped=skipped_count,
-                skipped_over_cap=skipped_over_cap,
-                last_seen_event_ids=_watermark(),
+    if dispatched_count or failed_count or _must_be_recorded():
+        append(
+            history_path,
+            HistoryRecord.new(
+                ts=now,
+                job=job.name,
+                state=state,
+                run_id=run_id,
+                extra=HistoryExtra(
+                    gate="failed" if failed_count else "passed",
+                    target=event_target,
+                    query=check.query,
+                    polled=len(events),
+                    new=len(new_events),
+                    dispatched=dispatched_count,
+                    skipped=skipped_count,
+                    skipped_over_cap=skipped_over_cap,
+                    last_seen_event_ids=_watermark(),
+                ),
             ),
-        ),
-    )
+        )
 
     summary = (
         f"{job.name}: {state} "
@@ -702,7 +706,9 @@ def _process_event_target(
             )
         return summary, True
 
-    if _notify_gate(job, "finding" if dispatched_count > 0 else "success"):
+    if (dispatched_count or on_demand) and _notify_gate(
+        job, "finding" if dispatched_count else "success"
+    ):
         _notify(client, f"herdr-routines: {job.name} done", sound="done")
     return summary, False
 

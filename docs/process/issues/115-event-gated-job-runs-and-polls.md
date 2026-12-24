@@ -21,9 +21,11 @@ A gated job whose check is a `github_event` query is polled on every tick since 
 
 - `run` and `/job` poll the job's events and start a worker for a new one, up to
   `max_workers_per_tick`.
-- A poll by the tick with nothing new writes no row and sends nothing, except when the watermark
-  changed or the previous poll failed.
-- A run that somebody asked for always closes its `running` row and says how it ended.
+- A poll by the tick that starts no worker writes no row and sends nothing, except when the watermark
+  changed or the previous poll failed. An event that cannot get a worker (attempts spent, uncommitted
+  changes in its worktree) is reported once.
+- A run that somebody asked for always closes its `running` row and says how it ended, also during an
+  outage or for an event that the tick already reported.
 
 ## Log
 

@@ -731,7 +731,7 @@ def _poll_event_trigger(
     A gated job whose `github_event` check was moved here (issue 077) keeps 014's whole
     poll path instead: per-event attempt budget, baseline adoption, head-ref validation
     and its `gate=passed/failed` record shapes. It is the same `_process_event_target`
-    014 ran on the cron, now reached from the single trigger entry point."""
+    014 ran on the cron; `_gated_cycle` calls it too, for a run somebody asked for."""
     event_trigger, event_is_gate = _event_trigger_for(job)
     if event_is_gate:
         if event_trigger is None:

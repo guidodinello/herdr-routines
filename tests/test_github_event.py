@@ -1556,8 +1556,8 @@ def test_event_worktree_reuse_not_clean_does_not_consume_attempt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The event path shares the reuse refusal with the pr path: no agent ran, so it is a
-    `skipped` that spends no attempt (the budget here is 3, the refusals 4), leaves the
-    event unseen for the next poll, and tells a human once."""
+    `skipped` that spends no attempt (the budget here is 3, the polls 4) and leaves the
+    event unseen for the next poll. It is recorded and told to a human once."""
     from herdr_routines.auto_fix import attempt_count_for_event
 
     repo = _init_repo(tmp_path)
@@ -1580,16 +1580,13 @@ def test_event_worktree_reuse_not_clean_does_not_consume_attempt(
     for i in range(1, 5):
         run_tick(config, history_path, client=client, now=t0 + timedelta(minutes=i))  # type: ignore[arg-type]
 
-    refusals = [
-        r
-        for r in read_job(history_path, job.name)
-        if r.extra and r.extra.get("event_id") == EVENT_ID
-    ]
-    assert [(r.state, r.extra and r.extra["reason"]) for r in refusals] == [
-        ("skipped", "worktree_reuse_not_clean")
-    ] * 4
-    assert refusals[0].extra is not None
-    assert refusals[0].extra["worktree_path"] == str(retained)
+    [registered, refusal] = read_job(history_path, job.name)
+    assert registered.state == "registered"
+    assert refusal.state == "skipped"
+    assert refusal.extra is not None
+    assert refusal.extra["reason"] == "worktree_reuse_not_clean"
+    assert refusal.extra["event_id"] == EVENT_ID
+    assert refusal.extra["worktree_path"] == str(retained)
     assert client.prompts == []
     assert attempt_count_for_event(history_path, job.name, EVENT_ID) == 0
     blocked = [n for n in client.notifications if "blocked" in n[0]]
@@ -2018,24 +2015,13 @@ def test_event_worker_dirty_worktree_reported(
     assert len(dirty) == 1
     assert str(wt_path) in f"{dirty[0][0]} {dirty[0][1]}"
 
-    # The next tick does not re-notify about the same tree: the retained worktree
-    # is refused as dirty before any agent runs, and already known.
+    # The next tick says nothing more about the same tree: the retained worktree is
+    # refused as dirty before any agent runs, and already known.
+    recorded, sent = read_job(history_path, job.name), list(client.notifications)
     tick(2)
-    assert len(_gate_attempt_records(history_path, job.name)) == 1
-    [refusal] = [
-        r
-        for r in read_job(history_path, job.name)
-        if r.extra and r.extra.get("reason") == "worktree_reuse_not_clean"
-    ]
-    assert refusal.state == "skipped"
-    assert refusal.extra is not None
-    assert refusal.extra.get("worktree_path") == str(wt_path)
-    dirty = [
-        n
-        for n in client.notifications
-        if "uncommitted changes" in f"{n[0]} {n[1]}".lower()
-    ]
-    assert len(dirty) == 1
+    assert read_job(history_path, job.name) == recorded
+    assert client.notifications == sent
+    assert len(client.tab_creates) == 1
 
 
 def test_verify_event_worker_rejects_unmapped_query(tmp_path: Path) -> None:
@@ -2351,6 +2337,27 @@ def test_quiet_poll_of_a_gated_job_writes_and_says_nothing(
     history = read_job(tmp_path / "state" / "history.jsonl", job.name)
     assert [r.state for r in history] == ["registered"]
     assert client.notifications == []
+
+
+def test_an_event_out_of_attempts_is_reported_once_and_then_quiet(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It stays out of the watermark, so every later poll still sees it as new."""
+    repo = _init_repo(tmp_path)
+    job = _make_event_job(repo, max_attempts_per_target=1, notify_policy="terminal")
+    client = StatusHerdrClient(["failed"])
+    tick = _event_ticks(job, tmp_path, monkeypatch, ScriptedEventGh([7]), client)
+    history = tmp_path / "state" / "history.jsonl"
+    tick(5)
+    fired, sent = len(read_job(history, job.name)), len(client.notifications)
+
+    for minute in (10, 15, 20):
+        tick(minute)
+
+    [spent] = read_job(history, job.name)[fired:]
+    assert _extra(spent)["reason"] == "max_attempts_exceeded"
+    [(title, _, _)] = client.notifications[sent:]
+    assert title == f"herdr-routines: {job.name} skipped"
 
 
 def test_quiet_poll_records_a_cleared_event_once(

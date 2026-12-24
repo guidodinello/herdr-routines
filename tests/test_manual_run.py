@@ -25,6 +25,7 @@ from herdr_routines.config import (
 from herdr_routines.herdr import HerdrCliError
 from herdr_routines.history import (
     HistoryRecord,
+    HistoryState,
     append,
     last_scheduled_terminal_run,
     read_job,
@@ -559,6 +560,59 @@ def test_asked_for_run_with_no_new_event_still_answers(
     ]
     assert [title for title, _, _ in client.notifications] == [
         f"herdr-routines: {job.name} done"
+    ]
+
+
+def test_asked_for_run_answers_during_an_outage_the_tick_already_reported(
+    tmp_path: Path, history: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job, client = _event_gated_run(tmp_path, monkeypatch, labelled=[7])
+    gh = _LabelledAndUnhealthyGh([7])
+    gh.raise_on = {"pr_list"}
+    patch_dispatch(monkeypatch, "RealGhClient", lambda: gh)
+    append(
+        history,
+        HistoryRecord(
+            ts=FROZEN_NOW - timedelta(minutes=5),
+            job=job.name,
+            state="failed",
+            run_id="earlier",
+            extra={"gate": "failed", "reason": "github_event_poll_failed"},
+        ),
+    )
+
+    assert _run_cli(monkeypatch, job, "--run-id", "m", "--trigger", "request") == 1
+
+    assert [body for _, body, _ in client.notifications] == ["github_event_poll_failed"]
+
+
+def test_asked_for_run_says_again_that_an_event_is_out_of_attempts(
+    tmp_path: Path, history: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job, client = _event_gated_run(tmp_path, monkeypatch, labelled=[7])
+    job = replace(job, max_attempts_per_target=1)
+    event_id = f"evt-pr-7-{EVENT_LABEL}"
+    outcomes: list[tuple[HistoryState, str]] = [
+        ("failed", "worker_pushed_nothing"),
+        ("skipped", "max_attempts_exceeded"),
+    ]
+    for state, reason in outcomes:
+        append(
+            history,
+            HistoryRecord(
+                ts=FROZEN_NOW - timedelta(minutes=5),
+                job=job.name,
+                state=state,
+                run_id="earlier",
+                extra={"reason": reason, "event_id": event_id},
+            ),
+        )
+
+    assert _run_cli(monkeypatch, job, "--run-id", "m") == 0
+
+    assert _workers(client) == []
+    assert f"max_attempts_exceeded for {event_id}" in [
+        body for _, body, _ in client.notifications
     ]
 
 
