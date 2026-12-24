@@ -474,7 +474,7 @@ def test_auto_fix_logs_history_and_report(tmp_history_path: Path) -> None:
 def test_auto_fix_config_validation(tmp_config_path: Path) -> None:
     """Criterion 8: Config validation rejects invalid check settings and
     applies valid defaults."""
-    from herdr_routines.config import ConfigError, load_config
+    from herdr_routines.config_file import ConfigError, load_config
 
     # Valid config with pr_health checks
     text = """
@@ -965,7 +965,7 @@ def test_auto_fix_gate_config_validation(tmp_config_path: Path) -> None:
     target outside pr|base rejected, explicit target mismatch rejected,
     pr_health+command rejected, per-check timeout_ms positive,
     base non-empty string, checks: [] = plain job."""
-    from herdr_routines.config import ConfigError, load_config
+    from herdr_routines.config_file import ConfigError, load_config
 
     def _write(path: Path, text: str) -> Path:
         path.write_text(text)

@@ -10,7 +10,7 @@ import pytest
 import yaml
 
 from herdr_routines.auto_fix import build_audit_prompt, list_open_prs
-from herdr_routines.config import ConfigError, load_config
+from herdr_routines.config_file import ConfigError, load_config
 from herdr_routines.github import (
     PullRequest,
     ReviewPR,

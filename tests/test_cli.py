@@ -541,7 +541,7 @@ def test_cli_validate_scheduled_ps_history_directory_layout(
     """Acceptance 4: validate/status/scheduled/ps/history all work against directory
     layout via new directory loader (--config dir, no jobs.yaml hard-code left in src/)."""
     from herdr_routines import cli
-    from herdr_routines.config import load_config
+    from herdr_routines.config_file import load_config
 
     repo = tmp_path / "repo"
     repo.mkdir(parents=True)
@@ -610,7 +610,7 @@ def test_repo_url_validate_skips_existence(
         "name: repo-job\ncron: '0 3 * * *'\nrepository: https://github.com/org/repo.git\n"
     )
     # Run validate via _cmd_validate's logic directly
-    from herdr_routines.config import load_config
+    from herdr_routines.config_file import load_config
 
     config = load_config(jobs_dir)
     job = config.job("repo-job")

@@ -16,12 +16,11 @@ import yaml
 
 from herdr_routines import audit_flow, dispatch_common, tick
 from herdr_routines.auto_fix import consecutive_base_gate_failures
-from herdr_routines.config import (
+from herdr_routines.config import AuditSpec, Job
+from herdr_routines.config_file import (
     _DEFAULTS_ALLOWED_KEYS,
     VALID_JOB_KINDS,
-    AuditSpec,
     ConfigError,
-    Job,
     load_config,
     load_config_dir,
 )

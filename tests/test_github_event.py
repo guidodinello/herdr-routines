@@ -40,7 +40,8 @@ from herdr_routines.auto_fix import (
     event_worktree_slug,
     poll_github_event,
 )
-from herdr_routines.config import ConfigError, GateCheck, Job, RoutinesConfig
+from herdr_routines.config import GateCheck, Job, RoutinesConfig
+from herdr_routines.config_file import ConfigError
 from herdr_routines.dispatch_common import _WorkerFailed, _WorkerResult, _WorkerSettled
 from herdr_routines.gated_event_flow import _verify_event_worker
 from herdr_routines.github import (
@@ -656,7 +657,7 @@ def test_github_event_config_validation(
 
     monkeypatch.setattr(socket, "socket", _blocked)
 
-    from herdr_routines.config import load_config
+    from herdr_routines.config_file import load_config
 
     def _load(text: str) -> RoutinesConfig:
         tmp_config_path.write_text(text)
@@ -728,7 +729,7 @@ def test_github_event_history_example_and_timeout_docs(
     `deploy/jobs.example.yaml` sample validates, and the cli systemd-timeout
     worst case covers poll time plus workers."""
     from herdr_routines import cli
-    from herdr_routines.config import ConfigError, load_config
+    from herdr_routines.config_file import ConfigError, load_config
     from herdr_routines.history import HistoryRecord
 
     # --- history.jsonl round-trips the new extra keys -------------------------
@@ -923,7 +924,7 @@ def test_build_event_fix_prompt_matches_worktree_checkout() -> None:
 def test_github_event_empty_match_validates(tmp_config_path: Path) -> None:
     """An empty `match: {}` is a valid mapping — `ci:failed` jobs may want every
     failing PR without label/branch/author filters."""
-    from herdr_routines.config import load_config
+    from herdr_routines.config_file import load_config
 
     tmp_config_path.write_text(_event_job_yaml(match="{}"))
     cfg = load_config(tmp_config_path)

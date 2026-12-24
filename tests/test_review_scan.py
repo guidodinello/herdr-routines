@@ -26,12 +26,12 @@ from herdr_routines.auto_fix import (
     build_review_agent_name,
     build_review_agent_prefix,
 )
-from herdr_routines.config import (
+from herdr_routines.config import Job
+from herdr_routines.config_file import (
     _DEFAULTS_ALLOWED_KEYS,
     ACCEPTED_KIND_VALUES,
     VALID_JOB_KINDS,
     ConfigError,
-    Job,
     load_config,
     load_config_dir,
 )

@@ -23,8 +23,8 @@ from herdr_routines.config import (
     Job,
     RoutinesConfig,
     TelegramSpawn,
-    load_config,
 )
+from herdr_routines.config_file import load_config
 from herdr_routines.github import AuthoredText
 from herdr_routines.herdr import HerdrCliError
 from herdr_routines.history import (

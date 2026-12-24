@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from herdr_routines.config import ConfigError, load_config
+from herdr_routines.config_file import ConfigError, load_config
 
 UNHASHABLE = pytest.mark.parametrize("value", [[], {}], ids=["list", "mapping"])
 

@@ -9,11 +9,11 @@ from typing import Any
 import pytest
 
 from herdr_routines import cli
-from herdr_routines.config import (
+from herdr_routines.config import RoutinesConfig
+from herdr_routines.config_file import (
     FIX_WORKER_VERIFY_GATES,
     VALID_VERIFY_GATES,
     ConfigError,
-    RoutinesConfig,
 )
 from herdr_routines.github import (
     Comment,
@@ -500,7 +500,7 @@ def test_commented_or_linked_gate_probe_failure(tmp_path: Path) -> None:
     """Issue 078: `commented_or_linked` is registered (`VERIFY_GATES` +
     `VALID_VERIFY_GATES`) but non-listable — no job can name it under `verify:` —
     and a gh probe failure is a failed gate, never a pass and never a crash."""
-    from herdr_routines.config import load_config
+    from herdr_routines.config_file import load_config
 
     assert "commented_or_linked" in VERIFY_GATES
     assert "commented_or_linked" in VALID_VERIFY_GATES

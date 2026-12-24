@@ -15,14 +15,8 @@ from typing import Any
 import pytest
 
 from herdr_routines import tick
-from herdr_routines.config import (
-    AuditSpec,
-    ConfigError,
-    GateCheck,
-    Job,
-    RoutinesConfig,
-    load_config,
-)
+from herdr_routines.config import AuditSpec, GateCheck, Job, RoutinesConfig
+from herdr_routines.config_file import ConfigError, load_config
 from herdr_routines.dispatch_common import Occurrence
 from herdr_routines.history import (
     TRIGGER_CRON,

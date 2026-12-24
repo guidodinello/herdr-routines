@@ -15,12 +15,10 @@ import pytest
 import yaml
 
 from herdr_routines import cli, verify
-from herdr_routines.config import (
-    MULTI_TARGET_SELECTORS,
+from herdr_routines.config import MULTI_TARGET_SELECTORS, Job, RoutinesConfig
+from herdr_routines.config_file import (
     VALID_TARGET_SELECTORS,
     ConfigError,
-    Job,
-    RoutinesConfig,
     load_config,
     load_config_dir,
 )

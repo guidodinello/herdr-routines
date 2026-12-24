@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from herdr_routines.config import load_config
+from herdr_routines.config_file import load_config
 from herdr_routines.history import HistoryRecord, append
 from herdr_routines.schedule import next_fire
 from herdr_routines.scheduled import build_scheduled_rows

@@ -16,7 +16,7 @@ import pytest
 import yaml
 
 from herdr_routines import cli
-from herdr_routines.config import ConfigError, _build_job
+from herdr_routines.config_file import ConfigError, _build_job
 from herdr_routines.issue_refinement import (
     ISSUE_REFINEMENT_CRON,
     MAX_ITERATIONS,

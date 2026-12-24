@@ -9,12 +9,10 @@ import pytest
 from herdr_routines.config import (
     DEFAULT_TRUSTED_REVIEW_AUTHORS,
     PIPELINE_CATCH_UP_MINUTES,
-    ConfigError,
     Job,
     JobInvariantError,
-    load_config,
-    load_config_dir,
 )
+from herdr_routines.config_file import ConfigError, load_config, load_config_dir
 
 VALID_MINIMAL = """
 version: 1

@@ -11,11 +11,11 @@ from typing import Literal, get_origin, get_type_hints
 
 import pytest
 
-from herdr_routines.config import (
+from herdr_routines.config import Job
+from herdr_routines.config_file import (
     _DEFAULTS_ALLOWED_KEYS,
     VALID_JOB_KINDS,
     ConfigError,
-    Job,
     load_config,
     load_config_dir,
 )
