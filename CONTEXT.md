@@ -25,7 +25,8 @@ reaches an unattended agent's prompt, or that of the author a job's `match.autho
 _Avoid_: user input, content
 
 **Check**:
-One result GitHub reports for a commit, either a GitHub Actions check run or a commit status.
+One result GitHub reports for a commit, either a check run (from GitHub Actions or another
+app) or a commit status.
 _Avoid_: CI job, status
 
 **Check outcome**:

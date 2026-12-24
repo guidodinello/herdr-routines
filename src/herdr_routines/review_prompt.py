@@ -27,7 +27,7 @@ def build_review_prompt(
     report_path: str,
 ) -> str:
     """The engine-injected prompt for a review worker (the sibling of
-    ``build_fix_prompt``; a job-level ``prompt`` overrides it). Read-only by
+    ``auto_fix.build_fix_prompt``; a job-level ``prompt`` overrides it). Read-only by
     construction: the agent reviews the PR and disappears with its worktree."""
     marker = review_marker(job_name, target_key)
     return textwrap.dedent(f"""\

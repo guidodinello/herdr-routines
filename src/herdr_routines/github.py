@@ -3,10 +3,12 @@
 `GhClient` answers in typed facts. The `gh` commands, GraphQL text, field names, the two
 check shapes and the login shapes stay inside this module. A read that has no answer raises
 `GitHubError`: "could not read" never looks like "nothing there". Text somebody wrote on
-GitHub is an `AuthoredText`, so reaching it means saying whose text is accepted.
+GitHub is an `AuthoredText`, so reaching it means saying whose text is accepted. The one
+exception is `OwnPR`, whose listing already holds the author to this account.
 
-`GhClient` reads are named by owner and repository. The reads at the end of the module are
-for callers that have a checkout instead, where `gh` picks the repository from it.
+`GhClient` reads of one repository are named by owner and repository (`api_user` and
+`search_prs` are about the account). The reads at the end of the module are for callers
+that have a checkout instead, where `gh` picks the repository from it.
 
 A leaf module (it imports no sibling), so any module can depend on it.
 """

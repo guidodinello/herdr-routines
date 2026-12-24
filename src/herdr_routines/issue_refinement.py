@@ -71,7 +71,7 @@ _PR_MARKER_RE = re.compile(
 ISSUES_DIR_RELPATH = "docs/process/issues"
 _ISSUE_NUMBER_RE = re.compile(r"docs/process/issues/(\d+)-")
 
-GH_TIMEOUT_SECONDS = 30
+GIT_TIMEOUT_SECONDS = 30
 FRONTMATTER_DELIM = "---"
 REQUIRED_FRONTMATTER = ("id", "title", "status", "priority", "area")
 
@@ -284,7 +284,7 @@ def main_issue_numbers(repo: Path) -> frozenset[int] | None:
             cwd=repo,
             capture_output=True,
             text=True,
-            timeout=GH_TIMEOUT_SECONDS,
+            timeout=GIT_TIMEOUT_SECONDS,
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -310,7 +310,7 @@ def main_issue_numbers(repo: Path) -> frozenset[int] | None:
             cwd=repo,
             capture_output=True,
             text=True,
-            timeout=GH_TIMEOUT_SECONDS,
+            timeout=GIT_TIMEOUT_SECONDS,
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -329,14 +329,14 @@ def open_pr_issue_numbers(repo: Path) -> frozenset[int] | None:
     """Issue numbers carried by ``docs/process/issues/NNN-*`` files in open,
     same-repo PRs — *any* author, not just ``@me`` — or ``None`` on failure.
 
-    A refinement PR (or a pipeline PR) already carries its number until it
-    merges; counting only this account's PRs would miss the pipeline bot's. A
-    fork PR is deliberately not counted (spec 080's ``isCrossRepository: false``
-    gate, see `github.open_pr_paths`): it carries no number until merged, so a number a soon-to-merge fork
-    carries can still collide — an accepted trade-off. Every changed path counts
-    (added, modified, renamed), which only errs toward reserving more numbers.
-    ``None`` means "unknown" and the
-    caller must fail safe, exactly like ``refinement_open_pr_slugs``.
+    A refinement PR (or a pipeline PR) already carries its number until it merges;
+    counting only this account's PRs would miss the pipeline bot's. A fork PR is
+    deliberately not counted (spec 080's ``isCrossRepository: false`` gate, see
+    `github.open_pr_paths`): it carries no number until merged, so a number a
+    soon-to-merge fork carries can still collide — an accepted trade-off. Every changed
+    path counts (added, modified, renamed), which only errs toward reserving more
+    numbers. ``None`` means "unknown" and the caller must fail safe, exactly like
+    ``refinement_open_pr_slugs``.
     """
     try:
         paths = open_pr_paths(repo)
