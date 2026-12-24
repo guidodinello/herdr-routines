@@ -1,8 +1,10 @@
 import functools
 import os
+import sys
 import time
 from datetime import datetime
 from pathlib import Path
+from types import FunctionType
 from typing import Any, cast
 
 import pytest
@@ -120,9 +122,24 @@ def _hermetic_git_config(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
 
 
-# The longest real `time.sleep` a test may ask for. Lock and timeout tests poll in
-# fractions of a second; the production intervals (1 s and up) are what this refuses.
-LONGEST_REAL_SLEEP_S = 0.5
+# The longest real `time.sleep` a test may ask for. Tests that wait for a lock or a process
+# poll every few hundredths of a second; the production intervals start at half a second.
+LONGEST_REAL_SLEEP_S = 0.1
+
+
+@functools.cache
+def _keyword_defaults_of_the_package(value: object) -> list[tuple[dict[str, Any], str]]:
+    """Where a `herdr_routines` function has `value` as the default of a keyword argument:
+    the function's `__kwdefaults__` and the argument's name."""
+    return [
+        (defaults, name)
+        for module_name, module in list(sys.modules.items())
+        if module_name.startswith("herdr_routines")
+        for function in vars(module).values()
+        if isinstance(function, FunctionType) and (defaults := function.__kwdefaults__)
+        for name, default in defaults.items()
+        if default is value
+    ]
 
 
 @pytest.fixture(autouse=True)
@@ -132,17 +149,22 @@ def _no_long_real_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
     Autouse for the same reason as `_hermetic_tmp_diagnosis`: a test that forgets to
     shorten a polling interval still passes, only slowly. One left the readiness poll at
     its default and waited out the whole 30 s `start_timeout_ms`, a fifth of the suite.
-    """
+
+    A parameter declared as `sleep=time.sleep` holds the function it got at import, so
+    those defaults are replaced too."""
     real_sleep = time.sleep
 
     def sleep(seconds: float) -> None:
         if seconds > LONGEST_REAL_SLEEP_S:
             pytest.fail(
-                f"the code under test slept {seconds} s for real: shorten the interval "
-                "it polls with (for example `runner.READY_POLL_INTERVAL_S`)"
+                f"the code under test slept {seconds} s for real: shorten both the "
+                "interval it polls with and its deadline (for example "
+                "`runner.READY_POLL_INTERVAL_S` and `start_timeout_ms`), or pass `sleep=`"
             )
         real_sleep(seconds)
 
+    for defaults, name in _keyword_defaults_of_the_package(real_sleep):
+        monkeypatch.setitem(defaults, name, sleep)
     monkeypatch.setattr(time, "sleep", sleep)
 
 
