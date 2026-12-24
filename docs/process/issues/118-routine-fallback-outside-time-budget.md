@@ -13,7 +13,10 @@ When a single-target routine hits a model quota wall, `routine_flow._run_routine
 more on `fallback_model`, with the whole `timeout_ms` again. `schedule.tick_budget_ms`, which
 `validate` compares with the `TimeoutStartSec` of the tick's systemd unit, counts one
 `start_timeout_ms` and one `timeout_ms` for it. A wall late in a long run can then make systemd stop
-the tick in the middle of the fallback.
+the tick in the middle of the fallback. `schedule.run_limit_ms` also counts one `timeout_ms`, from
+the `running` record the fallback gets, which is stamped with the dispatch start, so after a late
+wall `status` can stop saying `running` while the fallback still works; the job lock keeps the tick
+from closing the run.
 
 The shipped unit allows 30,000 seconds, so this needs several long jobs in one tick.
 
@@ -28,6 +31,7 @@ fallback little time.
 
 - What `validate` asks for covers the longest a routine with a fallback can hold the tick.
 - `validate` still accepts the shipped job files with the shipped unit.
+- `status` says `running` for as long as the fallback works.
 
 ## Log
 
