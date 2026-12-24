@@ -1,0 +1,46 @@
+---
+id: "105"
+title: "Gated jobs misreport outcomes, and a quota outage uses up a PR's fix attempts"
+status: in-progress
+priority: high
+area: runner
+---
+
+## Description
+
+The gated flows (`gated_pr_flow`, `gated_event_flow`, `gated_base_flow`) run their own fix
+workers and record how those runs ended differently from `runner`.
+
+1. **A quota wall is not recognised.** `runner` records `quota_exhausted`, both when the marker
+   appears while it waits and when opencode 2 only shows the screen after the prompt returns
+   (issue [091](091-opencode2-failure-markers.md)). The gated flows record the first case as
+   `agent_prompt_failed` and take the second for a normal finish.
+2. **It then costs an attempt.** Each of those records counts against `max_attempts_per_target`,
+   so three quota failures leave a PR skipped for good, even after the provider recovers.
+3. **A spent budget is silent and repeated.** The PR flow writes a new `max_attempts_exceeded` row
+   on every run and only notifies under `notify_policy: always`. The event flow already reports it
+   once (issue [078](078-verify-gates-for-event-fix-workers.md)).
+4. **Spent PRs block the others.** The PR flow applies `max_workers_per_tick` before it checks the
+   attempts, so three spent PRs hold every slot and newer PRs never get a worker.
+5. **The summary says `done` when the record says `failed`**, in the PR flow and in multi-target
+   routines (`routine_targets_flow`).
+6. **Five failure exits of `gated_base_flow` never notify** (issue
+   [009](009-notification-policy-per-job.md): every terminal outcome notifies by default).
+7. **Per-PR `skipped` rows have no `run_id` and no `trigger`.** A terminal row without a trigger
+   counts as a cron run, so a manual run may be able to use up a cron occurrence. Not verified.
+
+## Acceptance
+
+- One function works out how a prompted agent ended (prompt error, blocked, quota on screen,
+  settled). `runner` and the three gated flows all use it.
+- A `quota_exhausted` attempt does not count against a PR or an event. After one, the job waits
+  before it starts another worker, and only the first in a row notifies. An outage must not start
+  an agent, or send a message, on every tick.
+- A PR that runs out of attempts is reported once and does not take a worker slot.
+- The printed summary and the history record always agree on the outcome.
+- Every failure exit of `gated_base_flow` follows `notify_policy`.
+- Tests drive the tick or the flow, and check history rows and notifications.
+
+## Log
+
+- **2026-12-24**: filed from the architecture review of `b774ebb`.
