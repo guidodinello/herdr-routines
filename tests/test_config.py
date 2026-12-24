@@ -1587,7 +1587,7 @@ jobs:
 
 
 def test_no_auto_approve_mode_rejects_permission_keys(tmp_config_path: Path) -> None:
-    """AC 7: config.py rejects unknown keys permission_mode, allow_dangerous,
+    """AC 7: config_file.py rejects unknown keys permission_mode, allow_dangerous,
     skip_permissions (via unknown key ConfigError)."""
     for bad_key in ("permission_mode", "allow_dangerous", "skip_permissions"):
         text = f"""

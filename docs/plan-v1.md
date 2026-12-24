@@ -109,7 +109,7 @@ Checked directly against `herdr 0.8.2` on this machine, not from memory:
 Three figures, referenced from the sections below. Source SVGs are in
 [`docs/diagrams/`](diagrams/); each embeds a text alternative for non-visual readers.
 
-![Layered architecture: an imperative shell of cli.py, tick.py, and runner.py above a pure core of config.py, schedule.py, and history.py, with runner.py calling the herdr.py adapter, which forks to either a real subprocess or a FakeRunner used in tests.](diagrams/architecture-layers.svg)
+![Layered architecture: an imperative shell of cli.py, tick.py, and runner.py above a pure core of config.py, config_file.py, schedule.py, and history.py, with runner.py calling the herdr.py adapter, which forks to either a real subprocess or a FakeRunner used in tests.](diagrams/architecture-layers.svg)
 
 **Fig. A — layers and the adapter seam.** The split discussed in §1: a core with no
 subprocess/network I/O (the only files read or written are the YAML config, parsed by

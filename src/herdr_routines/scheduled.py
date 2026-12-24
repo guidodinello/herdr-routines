@@ -1,6 +1,6 @@
 """`herdr-routines scheduled`: what's scheduled, per config (jobs.d/ or jobs.yaml).
 
-Read-only view over `config.load_config()` output: for every job (disabled ones
+Read-only view over `config_file.load_config()` output: for every job (disabled ones
 included and marked), which cron the tick reads and when it next fires come from
 `schedule.effective_cron` and `schedule.next_fire`, so the table can never disagree with
 what tick would do. Last-run state (and the time that terminal record was written) comes

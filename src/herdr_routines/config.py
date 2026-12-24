@@ -116,7 +116,7 @@ MULTI_TARGET_SELECTORS: frozenset[TargetSelector] = frozenset({"my_open_prs"})
 
 # Closed set of known terminal RunOutcome.reason values eligible for retry.
 # Derived from runner.py + tick.py failure sites. Unknown strings in retry_on
-# raise ConfigError to catch typos and drift as new reasons are added.
+# raise `config_file.ConfigError` to catch typos and drift as new reasons are added.
 VALID_RETRY_REASONS = frozenset(
     {
         "agent_start_failed",
@@ -269,7 +269,7 @@ GateCheckKind = Literal["pr_health", "command", "github_event"]
 
 
 class GithubEventMatch(TypedDict, total=False):
-    """The validated keys of a `github_event.match` mapping (VALID_GITHUB_EVENT_MATCH_KEYS)."""
+    """The validated keys of a `github_event.match` mapping (`config_file.VALID_GITHUB_EVENT_MATCH_KEYS`)."""
 
     label: str
     branch: str
@@ -286,7 +286,7 @@ class GateCheck:
     # -- kind: github_event (issue 014) -----------------------------------------
     # The poll predicate's own knobs: a closed `query` string, an optional explicit
     # `repo: owner/repo` (default: the job's repo), and a `match` mapping validated
-    # against VALID_GITHUB_EVENT_MATCH_KEYS. `timeout_ms` bounds one poll.
+    # against `config_file.VALID_GITHUB_EVENT_MATCH_KEYS`. `timeout_ms` bounds one poll.
     query: str | None = None
     repo: str | None = None
     match: GithubEventMatch | None = None
@@ -310,7 +310,7 @@ class AuditSpec:
 
 
 class JobInvariantError(RuntimeError):
-    """A `Job` lacks a field its `kind` requires. `load_config` rejects such a job, so this
+    """A `Job` lacks a field its `kind` requires. `config_file.load_config` rejects such a job, so this
     only fires on a `Job` built without validation (a programming error, not a bad file)."""
 
 
@@ -361,7 +361,7 @@ class Job:
     # (records store job name / state / run_id / outcome extras; status/scheduled join
     # live config + history by job name only — see cli.py:432-434 / cli.py:481).
     kind: JobKind = "routine"
-    # Prompt source file, read by the pipeline launcher script (not by `load_config`).
+    # Prompt source file, read by the pipeline launcher script (not by `config_file.load_config`).
     # Required for kind: pipeline; a plain routine may also use it as an I/O convenience.
     prompt_file: str | None = None
     # Orchestrator wall-clock budget in ms, feeding the generated systemd unit's

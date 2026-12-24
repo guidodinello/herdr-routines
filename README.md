@@ -14,7 +14,7 @@ run history format, and test strategy.
 
 ## Architecture
 
-![Layered architecture: an imperative shell of cli.py, tick.py, and runner.py above a pure core of config.py, schedule.py, and history.py, with runner.py calling the herdr.py adapter, which forks to either a real subprocess or a FakeRunner used in tests.](docs/diagrams/architecture-layers.svg)
+![Layered architecture: an imperative shell of cli.py, tick.py, and runner.py above a pure core of config.py, config_file.py, schedule.py, and history.py, with runner.py calling the herdr.py adapter, which forks to either a real subprocess or a FakeRunner used in tests.](docs/diagrams/architecture-layers.svg)
 
 A core with no subprocess/network I/O (`config.py` / `config_file.py` / `schedule.py` /
 `history.py`: the job types, the loader that reads them from YAML, the due decision and the JSONL

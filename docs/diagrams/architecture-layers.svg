@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" color="#16303f" viewBox="0 0 900 440" role="img" aria-label="Layered architecture diagram: an imperative shell of cli.py, tick.py, and runner.py sits above a pure core of config.py, schedule.py, and history.py. runner.py calls the herdr.py adapter, which forks to either a real subprocess calling the herdr CLI and Herdr server, or a FakeRunner used in tests.">
+<svg xmlns="http://www.w3.org/2000/svg" color="#16303f" viewBox="0 0 900 440" role="img" aria-label="Layered architecture diagram: an imperative shell of cli.py, tick.py, and runner.py sits above a pure core of config.py, config_file.py, schedule.py, and history.py. runner.py calls the herdr.py adapter, which forks to either a real subprocess calling the herdr CLI and Herdr server, or a FakeRunner used in tests.">
           <defs>
             <marker id="a-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
               <path d="M0,0 L10,5 L0,10 z" fill="currentColor"></path>
@@ -54,7 +54,8 @@
           <text x="36" y="338" font-family="IBM Plex Mono, Consolas, monospace" font-size="11" letter-spacing="1" fill="#4c6472">PURE CORE — FUNCTIONAL CORE</text>
 
           <rect x="40" y="352" width="170" height="48" fill="#e2e7e9" stroke="currentColor" stroke-width="1.3"></rect>
-          <text x="125" y="381" text-anchor="middle" font-family="IBM Plex Mono, Consolas, monospace" font-size="13" fill="currentColor">config.py</text>
+          <text x="125" y="373" text-anchor="middle" font-family="IBM Plex Mono, Consolas, monospace" font-size="13" fill="currentColor">config.py</text>
+          <text x="125" y="391" text-anchor="middle" font-family="IBM Plex Mono, Consolas, monospace" font-size="13" fill="currentColor">config_file.py</text>
 
           <rect x="240" y="352" width="170" height="48" fill="#e2e7e9" stroke="currentColor" stroke-width="1.3"></rect>
           <text x="325" y="381" text-anchor="middle" font-family="IBM Plex Mono, Consolas, monospace" font-size="13" fill="currentColor">schedule.py</text>

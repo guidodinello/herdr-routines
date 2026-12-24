@@ -187,9 +187,6 @@ def test_cli_validate_scheduled_ps_history_directory_layout(
     assert cfg.jobs[0].agent_kind == "opencode"  # from defaults.yaml
 
 
-# -- repository: <url> validation (issue 016) -------------------------------------------
-
-
 # -- kind: pipeline `run --run-id` (issue 026 AC #11) --------------------------------
 
 
@@ -305,7 +302,7 @@ def test_validate_rejects_model_for_unsupported_kind_as_error(
 
 
 # ---------------------------------------------------------------------------
-# Issue 021: retention — `prune` and the tiny-history-threshold warning
+# Issue 021: retention — `prune`
 # ---------------------------------------------------------------------------
 
 
