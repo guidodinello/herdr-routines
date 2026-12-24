@@ -46,5 +46,7 @@ behind the seam, with a fake for tests. The rule for which authors are trusted l
   fake, `tests/fake_github.py`. Fixed on the way, each with a test in
   `tests/test_github_regressions.py`: an event prompt carries the title of a trusted author, a
   cancelled check is not a failed-CI event, `oldest_unreviewed_pr` skips forks, and a reply
-  GitHub cut short or left incomplete is a failed read, not an empty one. The `gh` reads that
+  GitHub cut short or left incomplete is a failed read, not an empty one.
+  A live read of every query found one more: GitHub refused the `issues:opened` query for
+  declaring variables it did not use, so such a poll had never succeeded. The `gh` reads that
   run inside a checkout (`gc`, `pick_feature`, `issue_refinement`) are the third PR.

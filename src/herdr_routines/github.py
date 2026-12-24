@@ -366,7 +366,7 @@ query($owner: String!, $repo: String!) {{
 """
 
 _OPEN_ISSUES_QUERY = f"""
-query($owner: String!, $repo: String!, $searchQuery: String!) {{
+query($searchQuery: String!) {{
   search(query: $searchQuery, type: ISSUE, first: {OPEN_ISSUES_LIMIT}) {{
     nodes {{
       ... on Issue {{
@@ -536,8 +536,6 @@ class RealGhClient:
     def open_issues(self, *, owner: str, repo: str) -> tuple[Issue, ...]:
         data = self._graphql(
             _OPEN_ISSUES_QUERY,
-            owner=owner,
-            repo=repo,
             searchQuery=f"repo:{owner}/{repo} is:issue is:open",
         )
         nodes = _nodes(data.get("search"), "search")

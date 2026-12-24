@@ -98,6 +98,13 @@ class GhWire:
             return 0, self.login + "\n", ""
         if argv[:3] == ["gh", "api", "graphql"]:
             query = next(a for a in argv if a.startswith("query="))
+            # GitHub refuses a query that declares a variable and does not use it.
+            for name in re.findall(r"\$(\w+):", query):
+                if len(re.findall(rf"\${name}\b", query)) == 1:
+                    error = (
+                        f"Variable ${name} is declared by anonymous query but not used"
+                    )
+                    return 1, "", f"gh: {error}"
             return 0, json.dumps(self._graphql(query, argv)), ""
         if argv[:3] == ["gh", "pr", "list"]:
             limit = int(argv[argv.index("--limit") + 1])

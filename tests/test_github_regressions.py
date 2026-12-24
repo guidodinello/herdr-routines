@@ -195,6 +195,28 @@ def test_the_ci_gate_cannot_run_without_a_list_of_checks(
     assert slept == []
 
 
+def test_an_issue_opened_after_the_baseline_fires_an_event(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wire = GhWire().install(monkeypatch)
+    job = _issue_job(_init_repo(tmp_path))
+    client = RecordingHerdrClient()
+    tick = _event_ticks(job, tmp_path, monkeypatch, RealGhClient(), client)  # type: ignore[arg-type]
+    tick(1)
+
+    wire.issues = [
+        {
+            "number": 7,
+            "title": "Issue 7",
+            "author": {"__typename": "User", "login": "testuser"},
+            "labels": {"nodes": []},
+        }
+    ]
+    tick(2)
+
+    assert _dispatched_numbers(client) == [7]
+
+
 def test_a_poll_github_cannot_answer_fails_and_keeps_what_was_seen(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
