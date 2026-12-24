@@ -635,7 +635,7 @@ def test_the_watchdog_ends_an_agent_that_shows_the_wall_twice(
     monkeypatch.setattr(agent_run, "PROMPT_RETRY_DELAYS_S", (5.0, 15.0))
     slept: list[float] = []
     monkeypatch.setattr("herdr_routines.agent_run.time.sleep", slept.append)
-    client = FakeHerdr(_settle_timeout(), polls=(screen, screen), screen=screen)
+    client = FakeHerdr(_settle_timeout(), polls=(screen, screen))
 
     end = _run(client, _task(tmp_path))
 
@@ -653,7 +653,7 @@ def test_the_watchdog_ends_an_agent_that_shows_the_wall_twice(
         (QUOTA_LINE, "all good, implementing...", QUOTA_LINE),
         ("", "", ""),
         ("implementing module A...", "step 39 of 40: running tests..."),
-        # opencode's background service is shared: another job's "Session failed" toast
+        # opencode's background process is shared: another job's "Session failed" toast
         # can render over this pane for as long as the toast lives.
         (_screen("foreign_session_failed_toast"), _screen("http_500_retry")),
         *[(_screen(name), _screen(name)) for name in NOT_QUOTA],

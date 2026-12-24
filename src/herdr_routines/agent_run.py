@@ -621,8 +621,8 @@ def _prompt_agent(client: HerdrClient, task: AgentTask, *, tail_path: Path) -> A
                 return AgentEnd("settled", status=status, tail=screen)
         return AgentEnd("settled", status=status)
 
-    # None is a status outside herdr's schema (the raw value went to the boundary warning
-    # log in herdr._extract_status).
+    # None is a status outside herdr's schema (herdr._extract_status logged the raw value
+    # as a warning).
     return AgentEnd(
         "unsettled",
         status=status,

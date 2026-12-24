@@ -171,8 +171,7 @@ class ScriptedClient:
         self, *, target, text, timeout_ms, poll_interval_s=30.0, on_poll=None
     ):
         # Default: the child settles immediately (zero polls), delegating to agent_prompt_wait
-        # so phase-1 overrides and expected call lists stay valid. Watchdog-specific fakes
-        # (WatchdogClient below) override this with a scripted poll loop.
+        # so phase-1 overrides and expected call lists stay valid.
         return self.agent_prompt_wait(target=target, text=text, timeout_ms=timeout_ms)
 
     def agent_read_visible(self, target, *, lines=200):
