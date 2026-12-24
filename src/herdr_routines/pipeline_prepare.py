@@ -259,6 +259,7 @@ def prepare_run(
             ),
             issue_source=_feature_source(picked.issue.path, repo_parent),
             report=report,
+            reports_dir=reports_dir,
         )
     except OSError as e:
         log.error("pipeline-prepare: could not write the state file: %s", e)

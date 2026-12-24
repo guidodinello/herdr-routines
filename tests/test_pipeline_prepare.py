@@ -29,6 +29,7 @@ from herdr_routines.pipeline_prepare import (
     render_prepared_values,
 )
 from herdr_routines.pipeline_stages import STAGES
+from herdr_routines.pipeline_state import runs_in_flight, write_report
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 ISSUES_DIR = REPO_ROOT / "docs" / "process" / "issues"
@@ -117,7 +118,7 @@ class FakeHerdr:
             )
         assert cwd and branch and base
         # herdr names the dir after the branch with the slash flattened, e.g.
-        # auto-pipeline-<run_id> (pick_feature.PIPELINE_WORKTREE_GLOB relies on that).
+        # auto-pipeline-<run_id> (`pipeline_state` finds runs by that prefix).
         worktree = self.worktrees_root / branch.replace("/", "-")
         worktree.mkdir(parents=True, exist_ok=True)
         self.created_worktrees.append(worktree)
@@ -678,6 +679,44 @@ def test_pipeline_prepare_exit_codes_are_distinct(
     assert EXIT_FAILURE == 1
     assert len({prepared, no_feature, sync_failed, 2}) == 4
     assert EXIT_NO_FEATURE != EXIT_FAILURE
+
+
+# --- a report that is already there when the run starts --------------------------------
+
+
+@pytest.mark.parametrize(
+    "leftover",
+    ["custom.md", f"reports/pipeline-{RUN_ID}.md", f"reports/{RUN_ID}.md"],
+)
+def test_pipeline_prepare_drops_a_report_left_by_an_earlier_attempt(
+    tmp_path: Path,
+    no_open_prs: None,
+    caplog: pytest.LogCaptureFixture,
+    leftover: str,
+) -> None:
+    """A report that exists before the run starts cannot be this run's: left in place, the
+    run reads as over while it is live, and a fix worker can be sent to its branch."""
+    _bare, parent, base = _parent_clone(tmp_path)
+    _seed_issues(parent, ("001", "001-pick-a-feature.md", "open"))
+    left = tmp_path / leftover
+    left.parent.mkdir(parents=True, exist_ok=True)
+    left.write_text("# earlier attempt\n\n## Outcome: failed (repo_sync_failed)\n")
+    kwargs = _prepare_kwargs(
+        tmp_path, parent=parent, base=base, client=FakeHerdr(tmp_path / "worktrees")
+    )
+    kwargs["report"] = tmp_path / "custom.md"
+
+    assert prepare_run(**kwargs).outcome == "ok"
+
+    def in_flight() -> list[str]:
+        runs = runs_in_flight(tmp_path / "worktrees", tmp_path / "reports")
+        return [run.run_id for run in runs]
+
+    assert in_flight() == [RUN_ID]
+    assert str(left) in caplog.text
+
+    write_report(kwargs["report"], run_id=RUN_ID, outcome="ok", lines=[], title="test")
+    assert in_flight() == []
 
 
 # --- AC 8: the sync/pick/state paths need no Herdr server -------------------------------

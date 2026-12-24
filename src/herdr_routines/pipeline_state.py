@@ -1,6 +1,7 @@
 """A pipeline run's state: the `state.json` in its worktree and the report that marks its end.
 
-The only module that knows where the two files are, their keys, and when a run is over.
+The only module that reads or writes a run's `state.json` and its keys, and the one that says
+where the two files are and when a run is over. Other modules may name them in messages.
 It knows files only: it never imports the herdr client, so `gc` and `pick_feature` can use it.
 
 - A run is over when its report exists. Who closes a dead run is not decided here: that is
@@ -278,18 +279,21 @@ def read_run(path: Path) -> PipelineRun | None:
     )
 
 
+def _report_paths(reports_dir: Path, run_id: str, recorded: Path | None) -> list[Path]:
+    """Every path where a report counts as this run's. The recorded one is authoritative,
+    but the repo's own docs disagree on the mirrored convention between `<run_id>.md`
+    (`orchestrator-prompt.md`, `design.md`) and `pipeline-<run_id>.md` (`design.md`'s real
+    example) — check both rather than pick one and risk reporting on a run that already
+    finished cleanly."""
+    paths = [report_path(reports_dir, run_id), reports_dir / f"{run_id}.md"]
+    if recorded is not None:
+        paths.append(recorded)
+    return paths
+
+
 def _has_report(reports_dir: Path, run: PipelineRun) -> bool:
-    """The recorded path is the authoritative one, but the repo's own docs disagree on the
-    mirrored convention between `<run_id>.md` (`orchestrator-prompt.md`, `design.md`) and
-    `pipeline-<run_id>.md` (`design.md`'s real example) — check both rather than pick one
-    and risk reporting on a run that already finished cleanly."""
-    candidates = [
-        report_path(reports_dir, run.run_id),
-        reports_dir / f"{run.run_id}.md",
-    ]
-    if run.recorded_report is not None:
-        candidates.append(run.recorded_report)
-    return any(p.exists() for p in candidates)
+    paths = _report_paths(reports_dir, run.run_id, run.recorded_report)
+    return any(p.exists() for p in paths)
 
 
 def runs_in_flight(
@@ -381,6 +385,25 @@ def _write_document(path: Path, document: Mapping[str, object]) -> None:
     _atomic_write_text(path, json.dumps(document, indent=2, sort_keys=True) + "\n")
 
 
+def _drop_earlier_reports(paths: list[Path]) -> None:
+    """A report that is there before the run starts cannot be this run's: left in place,
+    the run reads as over while it is live, and `babysit-prs` can send a fix worker to its
+    branch. Raises OSError."""
+    for path in paths:
+        if not path.exists():
+            continue
+        try:
+            outcome = report_outcome(path.read_text())
+        except OSError, ValueError:
+            outcome = None
+        path.unlink(missing_ok=True)
+        log.warning(
+            "removed a report left by an earlier attempt: %s (outcome: %s)",
+            path,
+            outcome,
+        )
+
+
 def create_state(
     worktree: Path,
     *,
@@ -391,9 +414,13 @@ def create_state(
     repo_parent: Path,
     issue_source: str,
     report: Path,
+    reports_dir: Path | None = None,
 ) -> Path:
-    """Write a new run's state file and return its path. Raises OSError; then no file
-    exists."""
+    """Write a new run's state file and return its path. First removes any report already
+    at a path that would end this run (`reports_dir` left out means this host's own).
+    Raises OSError; then no state file is written."""
+    reports = _default_reports_dir() if reports_dir is None else reports_dir
+    _drop_earlier_reports(_report_paths(reports, run_id, report))
     path = worktree / _STATE_FILE
     _write_document(
         path,
