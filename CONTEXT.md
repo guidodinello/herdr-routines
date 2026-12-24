@@ -21,6 +21,30 @@ _Avoid_: global setting
 One error or warning `validate` reports about a loaded config.
 _Avoid_: problem, lint
 
+**Occurrence**:
+A time a **Job**'s cron names for it to run.
+_Avoid_: slot, firing
+
+**Owed occurrence**:
+An **Occurrence** that no run has served yet.
+_Avoid_: pending run, backlog
+
+**Off-schedule run**:
+A run started by a person, an event or a request, which serves no **Occurrence**.
+_Avoid_: manual run (which is one kind)
+
+**Open run**:
+A run with no **Ending** yet, however old it is.
+_Avoid_: active run, running run
+
+**Run limit**:
+How long one run of a **Job** may take before it is taken for dead.
+_Avoid_: timeout, deadline
+
+**Stale run**:
+An **Open run** past its **Run limit**.
+_Avoid_: stuck run
+
 **Fact**:
 Something read from GitHub, as this tool understands it rather than as GitHub spells it. A
 **Fact** that could not be read is an error, never an empty one.
@@ -123,6 +147,14 @@ _Avoid_: retry
 Why a run ended or did not start, as a name that decides what follows.
 _Avoid_: error, status
 
+**Ending**:
+The one history row that closes a run, followed by at most one message.
+_Avoid_: result, terminal record
+
+**Progress row**:
+A row about one PR, target or event of a run, which does not end it.
+_Avoid_: partial result
+
 **Attempt**:
 One try at a PR, event or review target that uses up its budget.
 _Avoid_: retry, run
@@ -134,6 +166,7 @@ _Avoid_: log, transcript
 ## Relationships
 
 - A **Job** takes each **Job key** it does not set from a **Shared default**, when that key may be one
+- A **Job** has at most one **Open run**
 - A PR has zero or more **Checks** and zero or more **Review threads**
 - A **Review thread** has one **Root comment** and zero or more **Replies**
 - **Root comments**, **Replies** and **Review summaries** are **Authored text**
@@ -148,3 +181,8 @@ _Avoid_: log, transcript
 > opened a **Review thread** that is still unresolved."
 > **Dev:** "And a fork's PR with a **Failed check**?"
 > **Domain expert:** "No: a fix worker only works on a **Same-repository PR**."
+
+## Flagged ambiguities
+
+- `dispatch_common.Occurrence` is one firing of a **Job** by any trigger, with its run id. An
+  **Occurrence** is only a time its cron names.

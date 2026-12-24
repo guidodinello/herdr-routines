@@ -214,7 +214,6 @@ if [ ! -s "$REPORT" ]; then
       "for the log of this launcher and the state at $STATE_JSON."
   } > "$REPORT"
   echo "=== wrote failed-outcome stub report to $REPORT ==="
-  herdr notification show --sound request >/dev/null 2>&1 || true
 fi
 
 exit "$RUN_RC"

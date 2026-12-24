@@ -22,12 +22,11 @@ from herdr_routines.dispatch_common import (
     Occurrence,
     _append_running,
     _cleanup_worktree,
-    _notify,
-    _notify_gate,
     _occurrence_extra,
     _with_trigger,
     _worktree_reuse_check,
 )
+from herdr_routines.endings import EndState, Notice, PrRef, Run
 from herdr_routines.github import GitHubError, RealGhClient, TrustedAuthors
 from herdr_routines.herdr import (
     LIVE_AGENT_STATUSES,
@@ -36,9 +35,6 @@ from herdr_routines.herdr import (
 )
 from herdr_routines.history import (
     HistoryExtra,
-    HistoryRecord,
-    HistoryState,
-    append,
     default_reports_dir,
 )
 from herdr_routines.reasons import Reason, ReasonText
@@ -112,36 +108,6 @@ def _target_checkout(
         return "clone_failed"
 
 
-def _targets_selector_failed(
-    job: Job,
-    history_path: Path,
-    occ: Occurrence,
-    failed: SelectorFailed,
-    *,
-    client: HerdrClient,
-    now: datetime,
-) -> tuple[str, bool]:
-    """The selector could not answer: a terminal `failed` record, like the single-target
-    path's, so the occurrence counts as having run and is not retried."""
-    extra = _occurrence_extra(occ)
-    extra["reason"] = failed.reason
-    extra["error"] = failed.error
-    append(
-        history_path,
-        HistoryRecord.new(
-            ts=now, job=job.name, state="failed", run_id=occ.run_id, extra=extra
-        ),
-    )
-    if _notify_gate(job, "failure"):
-        _notify(
-            client,
-            f"herdr-routines: {job.name} failed",
-            body=failed.reason,
-            sound="request",
-        )
-    return f"{job.name}: failed ({failed.reason})", True
-
-
 def _run_routine_targets(
     job: Job,
     history_path: Path,
@@ -159,6 +125,7 @@ def _run_routine_targets(
 
     Targets get exactly one attempt: no `fallback_model` and no `retry_attempts`, since a
     retry could post a second review."""
+    run = Run(job, history_path, client, now, occ)
     run_id = occ.run_id
     gh = RealGhClient()
     selected = select_targets(
@@ -171,8 +138,13 @@ def _run_routine_targets(
         )
     )
     if isinstance(selected, SelectorFailed):
-        return _targets_selector_failed(
-            job, history_path, occ, selected, client=client, now=now
+        # Terminal, like the single-target path's, so the occurrence counts as having run
+        # and is not retried.
+        return run.end(
+            "failed",
+            selected.reason,
+            error=selected.error,
+            facts=_occurrence_extra(occ),
         )
     _append_running(job, history_path, occ, now=now)
 
@@ -200,10 +172,7 @@ def _run_routine_targets(
             cand,
             checkout,
             gh=gh,
-            client=client,
-            history_path=history_path,
-            now=now,
-            occ=occ,
+            run=run,
             trusted_authors=selected.trusted_authors,
             trusted_review_authors=trusted_review_authors,
         )
@@ -224,8 +193,9 @@ def _run_routine_targets(
     failed_count = sum(1 for _, d in rows if is_failure_disposition(d))
     skipped_count = len(rows) - dispatched_count - failed_count
     any_failed = failed_count > 0
-    state: HistoryState = "failed" if any_failed else "done"
+    state: EndState = "failed" if any_failed else "done"
 
+    report: Path | None = None
     try:
         reports_dir = default_reports_dir()
         reports_dir.mkdir(parents=True, exist_ok=True)
@@ -242,6 +212,7 @@ def _run_routine_targets(
                 truncated_modes=selected.truncated_modes,
             )
         )
+        report = report_path
     except Exception as e:  # noqa: BLE001
         log.warning("%s: could not write review report: %s", job.name, e)
 
@@ -252,42 +223,29 @@ def _run_routine_targets(
         f"repos_failed={repos_failed})"
     )
 
-    append(
-        history_path,
-        HistoryRecord.new(
-            ts=now,
-            job=job.name,
-            state=state,
-            run_id=run_id,
-            extra=HistoryExtra(
-                gate="failed" if any_failed else "passed",
-                target="pr",
-                enumerated=selected.enumerated,
-                candidates=selected.candidate_count,
-                dispatched=dispatched_count,
-                skipped=skipped_count,
-                failed=failed_count,
-                repos_failed=repos_failed,
-            ),
-        ),
-    )
-
     if any_failed:
-        if _notify_gate(job, "failure"):
-            _notify(
-                client,
-                f"herdr-routines: {job.name} failed",
-                body=(
-                    f"{dispatched_count} dispatched, {failed_count} failed, "
-                    f"{skipped_count} skipped"
-                ),
-                sound="request",
-            )
-        return summary, True
-
-    if _notify_gate(job, "finding" if dispatched_count > 0 else "success"):
-        _notify(client, f"herdr-routines: {job.name} done", sound="done")
-    return summary, False
+        notice = Notice(
+            body=f"{dispatched_count} dispatched, {failed_count} failed, "
+            f"{skipped_count} skipped"
+        )
+    else:
+        notice = Notice(kind="finding" if dispatched_count > 0 else None)
+    return run.end(
+        state,
+        report=report,
+        facts=HistoryExtra(
+            gate="failed" if any_failed else "passed",
+            target="pr",
+            enumerated=selected.enumerated,
+            candidates=selected.candidate_count,
+            dispatched=dispatched_count,
+            skipped=skipped_count,
+            failed=failed_count,
+            repos_failed=repos_failed,
+        ),
+        notice=notice,
+        summary=summary,
+    )
 
 
 def _live_review_agent_exists(
@@ -309,46 +267,6 @@ def _live_review_agent_exists(
         status in LIVE_AGENT_STATUSES
         for name, status in statuses.items()
         if name.lower().startswith(prefix)
-    )
-
-
-def _review_target_record(
-    *,
-    job: Job,
-    cand: Candidate,
-    occ: Occurrence,
-    now: datetime,
-    state: HistoryState,
-    attempt: int,
-    agent_name: str | None,
-    pane_id: str | None,
-    report_path: Path | None,
-    verified: bool | None,
-    reason: Reason | ReasonText | None = None,
-    error: str | None = None,
-) -> HistoryRecord:
-    """One per-target history record, shaped per issue 055's "History and report". It carries
-    no `trigger`: the occurrence's `running` record and this target's own do, and
-    `schedule.decide` links terminals to them by run_id."""
-    extra = HistoryExtra(
-        target_key=cand.target_key,
-        repo=cand.repo,
-        pr_number=cand.number,
-        headRefName=cand.head_ref,
-        select_mode=cand.select_mode,
-        attempt=attempt,
-        agent=agent_name,
-        pane_id=pane_id,
-        report_path=str(report_path) if report_path is not None else None,
-        verified=verified,
-        target="pr",
-    )
-    if reason is not None:
-        extra["reason"] = reason
-    if error is not None:
-        extra["error"] = error
-    return HistoryRecord.new(
-        ts=now, job=job.name, state=state, run_id=occ.run_id, extra=extra
     )
 
 
@@ -401,10 +319,7 @@ def _run_one_target(
     checkout: Path,
     *,
     gh: RealGhClient,
-    client: HerdrClient,
-    history_path: Path,
-    now: datetime,
-    occ: Occurrence,
+    run: Run,
     trusted_authors: TrustedAuthors,
     trusted_review_authors: tuple[str, ...],
 ) -> str:
@@ -412,6 +327,7 @@ def _run_one_target(
     runs the verify gates on this PR), and a per-target record. Always removes the worktree
     after the agent settles. Returns the disposition recorded in the aggregate report:
     `dispatched` when the run is done, otherwise why it was skipped or failed."""
+    history_path, client, occ = run.history_path, run.client, run.occurrence
     run_id = occ.run_id
     attempt = attempt_count_for_target(history_path, job.name, cand.target_key)
     h6 = review_target_hash(job.name, cand.target_key)
@@ -419,7 +335,7 @@ def _run_one_target(
     agent_name = build_review_agent_name(job.name, cand.target_key, run_id)
 
     def record(
-        state: HistoryState,
+        state: EndState,
         *,
         reason: Reason | ReasonText | None = None,
         error: str | None = None,
@@ -428,21 +344,21 @@ def _run_one_target(
         report: Path | None = None,
         verified: bool | None = False,
     ) -> None:
-        append(
-            history_path,
-            _review_target_record(
-                job=job,
-                cand=cand,
-                occ=occ,
-                now=now,
-                state=state,
+        """One per-target history row, shaped per issue 055's "History and report"."""
+        run.progress(
+            PrRef(cand.number, repo=cand.repo, target_key=cand.target_key),
+            state,
+            reason,
+            error=error,
+            facts=HistoryExtra(
+                headRefName=cand.head_ref,
+                select_mode=cand.select_mode,
                 attempt=attempt,
-                agent_name=agent,
+                agent=agent,
                 pane_id=pane_id,
-                report_path=report,
+                report_path=str(report) if report is not None else None,
                 verified=verified,
-                reason=reason,
-                error=error,
+                target="pr",
             ),
         )
 
@@ -458,23 +374,17 @@ def _run_one_target(
         record("failed", reason="worktree_failed", error=str(e))
         return "worktree_failed"
 
-    append(
+    running = HistoryExtra(
+        target_key=cand.target_key,
+        repo=cand.repo,
+        pr_number=cand.number,
+        target="pr",
+    )
+    _append_running(
+        job,
         history_path,
-        HistoryRecord.new(
-            ts=now,
-            job=job.name,
-            state="running",
-            run_id=run_id,
-            extra=_with_trigger(
-                occ,
-                HistoryExtra(
-                    target_key=cand.target_key,
-                    repo=cand.repo,
-                    pr_number=cand.number,
-                    target="pr",
-                ),
-            ),
-        ),
+        Occurrence(run_id, _with_trigger(occ, running)),
+        now=run.now,
     )
     try:
         outcome = execute_run(

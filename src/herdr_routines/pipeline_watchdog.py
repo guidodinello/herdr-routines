@@ -663,11 +663,6 @@ def _resume_run(
             lines=lines,
             title="watchdog report",
         )
-        _notify(
-            client,
-            f"herdr-routines: pipeline {run.run_id} resume failed",
-            body=f"resume launch failed (rc {rc}); see {report}",
-        )
         return (
             WatchdogAction(
                 run_id=run.run_id,
@@ -807,26 +802,28 @@ def _reap_stalled_run(
         ),
         None,
     )
-    if killed_agents:
-        _notify(
-            client,
-            f"herdr-routines: pipeline {run.run_id} stalled, worker killed",
-            body=f"stage {stage_killed} agent(s) {', '.join(sorted(killed_agents))} "
-            f"killed past deadline; see {report}",
-        )
-    elif host_rebooted:
-        _notify(
-            client,
-            f"herdr-routines: pipeline {run.run_id} failed, host rebooted mid-run",
-            body=f"host booted after the orchestrator's last state write; "
-            f"failed early instead of waiting the deadline. See {report}",
-        )
-    else:
-        _notify(
-            client,
-            f"herdr-routines: pipeline {run.run_id} stalled, no report",
-            body=f"deadline exceeded, no live worker found; see {report}",
-        )
+    # A run with a row in history ends in the tick, which reads this report and sends
+    # the run's one message. Nobody else will tell about a run history does not have.
+    in_history = any(
+        (r.extra or {}).get("pipeline_run_id") == run.run_id for r in recorded_history
+    )
+    if not in_history:
+        if killed_agents:
+            title = "stalled, worker killed"
+            body = (
+                f"stage {stage_killed} agent(s) {', '.join(sorted(killed_agents))} "
+                f"killed past deadline; see {report}"
+            )
+        elif host_rebooted:
+            title = "failed, host rebooted mid-run"
+            body = (
+                "host booted after the orchestrator's last state write; "
+                f"failed early instead of waiting the deadline. See {report}"
+            )
+        else:
+            title = "stalled, no report"
+            body = f"deadline exceeded, no live worker found; see {report}"
+        _notify(client, f"herdr-routines: pipeline {run.run_id} {title}", body=body)
     return WatchdogAction(
         run_id=run.run_id,
         killed_agents=tuple(sorted(killed_agents)),

@@ -27,22 +27,15 @@ from herdr_routines.config import (
 )
 from herdr_routines.dispatch_common import (
     _WORKER_FAILED_REASONS,
+    Occurrence,
     _add_worktree,
     _cleanup_worktree,
     _fallback_note,
-    _notify,
-    _notify_gate,
-    quota_already_reported,
     quota_note,
 )
+from herdr_routines.endings import EndState, Notice, Run
 from herdr_routines.herdr import HerdrClient
-from herdr_routines.history import (
-    HistoryExtra,
-    HistoryRecord,
-    HistoryState,
-    append,
-    default_reports_dir,
-)
+from herdr_routines.history import HistoryExtra, default_reports_dir
 from herdr_routines.reasons import Reason, ReasonText
 from herdr_routines.repos import (
     CheckoutBusy,
@@ -53,7 +46,12 @@ log = get_logger(__name__)
 
 
 def _process_base_target(
-    job: Job, history_path: Path, *, client: HerdrClient, now: datetime, run_id: str
+    job: Job,
+    history_path: Path,
+    *,
+    client: HerdrClient,
+    now: datetime,
+    occurrence: Occurrence,
 ) -> tuple[str, bool]:
     """Base-target gate: create worktree at base, run command checks, dispatch fix agent on failure."""
     from herdr_routines.runner import (
@@ -61,6 +59,8 @@ def _process_base_target(
         substitute_prompt,
     )
 
+    run = Run(job, history_path, client, now, occurrence)
+    run_id = occurrence.run_id
     checks = job.require_checks()
     gate_branch = build_branch_name(job.name, run_id)
 
@@ -77,55 +77,23 @@ def _process_base_target(
         reason: Reason | ReasonText = (
             "clone_failed" if not (job.repo / ".git").exists() else "repo_sync_failed"
         )
-        append(
-            history_path,
-            HistoryRecord.new(
-                ts=now,
-                job=job.name,
-                state="failed",
-                run_id=run_id,
-                extra=HistoryExtra(
-                    gate="failed", reason=reason, error=str(e), target="base"
-                ),
-            ),
+        return run.end(
+            "failed",
+            reason,
+            error=str(e),
+            facts=HistoryExtra(gate="failed", target="base"),
         )
-        if _notify_gate(job, "failure"):
-            _notify(
-                client,
-                f"herdr-routines: {job.name} failed",
-                body=reason,
-                sound="request",
-            )
-        return f"{job.name}: failed ({reason})", True
 
     wt_path = Path(job.repo) / ".worktrees" / f"gate-{run_id}"
     try:
         _add_worktree(job.repo, wt_path, job.base)
     except Exception as e:  # noqa: BLE001
-        append(
-            history_path,
-            HistoryRecord.new(
-                ts=now,
-                job=job.name,
-                state="failed",
-                run_id=run_id,
-                extra=HistoryExtra(
-                    gate="failed",
-                    reason="worktree_creation_failed",
-                    error=str(e),
-                    target="base",
-                    gate_branch=gate_branch,
-                ),
-            ),
+        return run.end(
+            "failed",
+            "worktree_creation_failed",
+            error=str(e),
+            facts=HistoryExtra(gate="failed", target="base", gate_branch=gate_branch),
         )
-        if _notify_gate(job, "failure"):
-            _notify(
-                client,
-                f"herdr-routines: {job.name} failed",
-                body="worktree_creation_failed",
-                sound="request",
-            )
-        return f"{job.name}: failed (worktree_creation_failed)", True
 
     gate_outcome = run_checks(checks, cwd=str(wt_path))
 
@@ -141,50 +109,25 @@ def _process_base_target(
         pass
 
     if gate_outcome.passed:
-        append(
-            history_path,
-            HistoryRecord.new(
-                ts=now,
-                job=job.name,
-                state="done",
-                run_id=run_id,
-                extra=HistoryExtra(
-                    gate="passed",
-                    target="base",
-                    gate_branch=gate_branch,
-                    gate_output_path=None,
-                ),
+        return run.end(
+            "done",
+            facts=HistoryExtra(
+                gate="passed",
+                target="base",
+                gate_branch=gate_branch,
+                gate_output_path=None,
             ),
+            summary=f"{job.name}: done (gate passed)",
         )
-        if _notify_gate(job, "success"):
-            _notify(client, f"herdr-routines: {job.name} done", sound="done")
-        return f"{job.name}: done (gate passed)", False
 
     # The budget limits fix-agent dispatches, not gate runs: a passing gate above
     # still records `passed` and resets it, so only a failing gate is skipped here.
     if attempt >= job.max_attempts_per_target:
-        append(
-            history_path,
-            HistoryRecord.new(
-                ts=now,
-                job=job.name,
-                state="skipped",
-                run_id=run_id,
-                extra=HistoryExtra(
-                    reason="max_attempts_exceeded",
-                    gate_branch=gate_branch,
-                    attempt=attempt,
-                ),
-            ),
+        return run.end(
+            "skipped",
+            "max_attempts_exceeded",
+            facts=HistoryExtra(gate_branch=gate_branch, attempt=attempt),
         )
-        if _notify_gate(job, "failure"):
-            _notify(
-                client,
-                f"herdr-routines: {job.name} skipped",
-                body="max_attempts_exceeded",
-                sound="request",
-            )
-        return f"{job.name}: skipped (max_attempts_exceeded)", False
 
     def fail(
         reason: Reason,
@@ -193,32 +136,13 @@ def _process_base_target(
         pane_id: str | None = None,
         fallback_model: str | None = None,
     ) -> tuple[str, bool]:
-        """Record and report a fix run that ended before its agent settled."""
-        extra = HistoryExtra(
-            gate="failed",
-            reason=reason,
-            error=error,
-            target="base",
-            gate_branch=gate_branch,
-        )
+        """End a fix run whose agent never settled."""
+        facts = HistoryExtra(gate="failed", target="base", gate_branch=gate_branch)
         if pane_id is not None:
-            extra["pane_id"] = pane_id
+            facts["pane_id"] = pane_id
         if fallback_model is not None:
-            extra["fallback_model"] = fallback_model
-        append(
-            history_path,
-            HistoryRecord.new(
-                ts=now, job=job.name, state="failed", run_id=run_id, extra=extra
-            ),
-        )
-        if _notify_gate(job, "failure"):
-            _notify(
-                client,
-                f"herdr-routines: {job.name} failed",
-                body=reason,
-                sound="request",
-            )
-        return f"{job.name}: failed ({reason})", True
+            facts["fallback_model"] = fallback_model
+        return run.end("failed", reason, error=error, facts=facts)
 
     gate_output_path = default_reports_dir() / f"{run_id}-gate-output.txt"
     try:
@@ -278,16 +202,15 @@ def _process_base_target(
 
     report_written = report_path.exists()
 
-    state: HistoryState = "done" if end.kind == "settled" else "failed"
+    state: EndState = "done" if end.kind == "settled" else "failed"
     # `end.reason` is why the run failed (`quota_exhausted`, `blocked`,
     # `unsettled_status_*`); a settled agent's run is still the record of a failed gate.
     # With no settle gates to overrule it, a quota marker wins here (issue 105).
     reason = end.reason or "gate_failed"
-    row = HistoryExtra(
+    facts = HistoryExtra(
         gate="failed",
         target="base",
         gate_branch=gate_branch,
-        reason=reason,
         failed_checks=gate_outcome.combined_output,
         gate_output_path=str(gate_output_path) if gate_output_path.exists() else None,
         branch=gate_branch,
@@ -297,39 +220,27 @@ def _process_base_target(
         final_agent_status=end.status,
         session_id=end.session_id,
     )
-    if end.error is not None:
-        row["error"] = end.error
     if end.fallback_model is not None:
-        row["fallback_model"] = end.fallback_model
-    append(
-        history_path,
-        HistoryRecord.new(ts=now, job=job.name, state=state, run_id=run_id, extra=row),
-    )
+        facts["fallback_model"] = end.fallback_model
 
     if state == "failed":
-        body: str | None = reason
+        body: str | None = None
         if end.kind == "quota":
-            if quota_already_reported(history_path, job.name, run_id=run_id, now=now):
-                body = None
-            else:
-                body = f"{reason}; {gate_branch}: {end.error}; {quota_note(now)}"
-        if body is not None and _notify_gate(job, "failure"):
-            _notify(
-                client,
-                f"herdr-routines: {job.name} failed",
-                body=body,
-                sound="request",
-            )
-        return f"{job.name}: failed ({reason})", True
-
-    # Reaching here means the gate check failed above (gate_outcome.passed was False —
-    # otherwise this function already returned at the "gate passed" branch) and the fix
-    # agent then resolved it: a "finding", not a plain "success".
-    if _notify_gate(job, "finding"):
-        _notify(
-            client,
-            f"herdr-routines: {job.name} done",
+            body = f"{reason}; {gate_branch}: {end.error}; {quota_note(now)}"
+        notice = Notice(body=body)
+    else:
+        # Reaching here means the gate check failed above (gate_outcome.passed was
+        # False — otherwise this function already returned at the "gate passed" branch)
+        # and the fix agent then resolved it: a "finding", not a plain "success".
+        notice = Notice(
+            kind="finding",
             body=_fallback_note(job) if end.fallback_model else None,
-            sound="done",
         )
-    return f"{job.name}: done", False
+    return run.end(
+        state,
+        reason,
+        error=end.error,
+        report=report_path if report_written else None,
+        facts=facts,
+        notice=notice,
+    )

@@ -137,6 +137,9 @@ class HistoryExtra(TypedDict, total=False):
     reaped_stale_agent: bool
     verify: list[VerifyRecord]
     worktree_path: str | None
+    # A tree with uncommitted changes, left by a worker or in the way of one. While the
+    # latest row about a tree has it, finding the tree dirty again is not news (issue 113).
+    edits_left_in: str
     # reports and artifacts
     report: str | None
     report_path: str | None

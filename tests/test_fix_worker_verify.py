@@ -18,7 +18,7 @@ from herdr_routines import tick
 from herdr_routines.auto_fix import attempt_count_for_pr
 from herdr_routines.config import GateCheck, Job, RoutinesConfig
 from herdr_routines.dispatch_common import Occurrence
-from herdr_routines.github import PullRequestDetail, ReviewFeedback
+from herdr_routines.github import GitHubError, PullRequestDetail, ReviewFeedback
 from herdr_routines.herdr import PromptWatchdogKilled
 from herdr_routines.history import (
     HistoryExtra,
@@ -1046,8 +1046,9 @@ def test_the_run_stays_open_while_a_worker_runs_after_a_pr_that_got_none(
     world.tick()
 
     assert open_while_working == [True]
-    # Its message waits for its row, so a run that dies here tells nobody twice.
-    assert told_while_working == []
+    # Row and message go out as the PR is found (issue 113). The row is first, so a run
+    # that dies here tells nobody twice.
+    assert len(told_while_working) == (0 if why == "pr_head_unknown" else 1)
     assert [_extra_of(r)["pr_number"] for r in world.rows(why)] == [201]
 
 
@@ -1187,3 +1188,149 @@ def test_a_fallback_that_ends_badly_records_its_own_reason_and_no_wait(
     assert attempt_count_for_pr(world.history_path, world.job.name, PR_NUMBER) == 1
     world.tick()
     assert world.rows("quota_wait") == []
+
+
+# -- issue 113: how a PR run's endings are told --------------------------------------------
+
+
+class _DownGh(FakeGh):
+    """A GitHub that stops answering one call while `down` names it."""
+
+    down: str | None = None
+
+    def _open_prs(self) -> tuple[PullRequestDetail, ...]:
+        if self.down == "open_prs":
+            raise GitHubError("HTTP 502")
+        return super()._open_prs()
+
+
+def _told(world: World, body: str) -> int:
+    return sum((n[1] or "") == body for n in world.client.notifications)
+
+
+def test_prs_that_cannot_be_listed_fail_the_run_and_are_told_once_while_it_lasts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An empty list would read as a healthy run with nothing to fix."""
+    gh = _DownGh(numbers=())
+    world = World(tmp_path, monkeypatch, gh=gh, client=FakeWorkerClient())
+    gh.down = "open_prs"
+
+    world.tick()
+    world.tick()
+
+    failed = world.rows("pr_list_failed")
+    assert [r.state for r in failed] == ["failed", "failed"]
+    assert _told(world, "pr_list_failed") == 1
+
+    gh.down = None
+    world.tick()
+    gh.down = "open_prs"
+    world.tick()
+
+    assert _told(world, "pr_list_failed") == 2
+
+
+def test_a_person_hears_of_an_outage_the_tick_already_told(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gh = _DownGh(numbers=())
+    world = World(tmp_path, monkeypatch, gh=gh, client=FakeWorkerClient())
+    gh.down = "open_prs"
+    at = world.tick()
+
+    world.manual_run(at + timedelta(minutes=1), trigger="request")
+
+    assert _told(world, "pr_list_failed") == 2
+
+
+def test_a_repeated_quota_wall_that_left_edits_still_names_the_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _opencode_world(tmp_path, monkeypatch, max_attempts_per_target=10)
+    world.client.ending = "quota_settled"
+    world.client.on_prompt = _dirty
+    world.tick()
+    (world.retained / "leftover.txt").unlink()
+
+    world.tick(56)
+
+    named = [
+        n for n in world.wall_notifications() if str(world.retained) in (n[1] or "")
+    ]
+    assert len(named) == 2
+
+
+def test_edits_left_by_a_worker_the_wall_killed_are_told_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A killed worker runs no settle gate, so nothing else would name the tree."""
+    world = _opencode_world(tmp_path, monkeypatch, max_attempts_per_target=10)
+    world.client.ending = "quota_during_wait"
+    world.client.on_prompt = _dirty
+
+    world.tick()
+
+    (wall,) = world.wall_notifications()
+    assert str(world.retained) in (wall[1] or "")
+
+    world.tick(56)
+
+    assert world.last_pr_record().state == "skipped"
+    assert world.client.blocked_notifications() == []
+
+
+def test_the_runs_final_row_names_its_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = World(tmp_path, monkeypatch, gh=FakeGh(), client=FakeWorkerClient())
+
+    world.tick()
+
+    final = world.records()[-1]
+    assert final.extra is not None
+    assert final.extra["report"] == str(
+        tmp_reports(world.history_path) / f"{final.run_id}.md"
+    )
+    assert final.extra["trigger"] == "cron"
+
+
+def test_edits_made_after_a_walled_worker_left_the_tree_clean_are_told(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _opencode_world(tmp_path, monkeypatch, max_attempts_per_target=10)
+    _dirty(str(world.retained))
+    world.tick()  # refused and told
+    (world.retained / "leftover.txt").unlink()
+    world.client.ending = "quota_during_wait"
+    world.tick()  # the wall kills the worker; the tree stays clean
+    _dirty(str(world.retained))
+
+    world.tick(56)
+
+    assert world.last_pr_record().state == "skipped"
+    assert len(world.client.blocked_notifications()) == 2
+
+
+def test_a_killed_workers_row_survives_a_tree_git_cannot_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _opencode_world(tmp_path, monkeypatch)
+    world.client.ending = "quota_during_wait"
+    real_run = subprocess.run
+
+    def stall_git_status(args: Any, *rest: Any, **kwargs: Any) -> Any:
+        if "status" in args:
+            raise subprocess.TimeoutExpired(args, 15)
+        return real_run(args, *rest, **kwargs)
+
+    # From the worker's prompt on, so that the reuse check before it still answers.
+    world.client.on_prompt = lambda cwd: monkeypatch.setattr(
+        subprocess, "run", stall_git_status
+    )
+
+    world.tick()
+
+    record = world.last_pr_record()
+    assert record.state == "failed"
+    assert _extra_of(record)["attempt"] == 0

@@ -367,8 +367,7 @@ def test_a_retry_that_raises_before_its_running_row_leaves_the_occurrence_owed(
     assert failed.state == "failed" and failed.run_id is not None
     assert (failed.extra or {}).get("trigger") == "event"
     assert isinstance(decide(world.job, world.records(), now=now), Due)
-    # The tick sends no message for this ending (issue 113).
-    assert world.client.notifications == []
+    assert [body for _, body, _ in world.client.notifications] == ["unexpected_error"]
 
 
 def _b_starts(path: Path, job_name: str) -> None:

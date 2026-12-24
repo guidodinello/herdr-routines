@@ -211,7 +211,7 @@ def _cycle(job: Job, client: _FakeHerdr, history: Path) -> tuple[str, bool]:
         history,
         client=client,  # type: ignore[arg-type]
         now=NOW,
-        run_id=RUN_ID,
+        occurrence=tick.Occurrence(RUN_ID, {"trigger": "cron"}),
     )
 
 
@@ -563,7 +563,7 @@ def test_open_fix_pr_is_not_redispatched_next_cycle(repo: Path, tmp_path: Path) 
         history,
         client=client,  # type: ignore[arg-type]
         now=NOW,
-        run_id=RUN_ID,
+        occurrence=tick.Occurrence(RUN_ID, {"trigger": "cron"}),
     )
     _rec, second = _last(history)
     # Only the capped-out finding is dispatched; the handed-off one is not repeated.
@@ -612,3 +612,25 @@ def test_rebooted_audit_run_agents_are_reaped(repo: Path) -> None:
     )
     assert sorted(reaped) == sorted([audit_name, fix_name])
     assert sorted(client.closed) == ["p-audit", "p-fix"]
+
+
+def test_a_failed_audit_writes_its_row_then_sounds_like_any_failure(
+    repo: Path, tmp_path: Path
+) -> None:
+    history = tmp_path / "history.jsonl"
+    told: list[tuple[str, int]] = []
+
+    class Listening(_FakeHerdr):
+        def notification_show(
+            self, title: str, *, body: str | None = None, sound: str = "none"
+        ) -> None:
+            told.append((sound, len(read_job(history, "audit-type-health"))))
+
+    job = _job(
+        repo,
+        audit=AuditSpec(skill=None, command="no-such-audit", timeout_ms=60_000),
+    )
+
+    _cycle(job, Listening(), history)
+
+    assert told == [("request", 1)]

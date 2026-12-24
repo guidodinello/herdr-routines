@@ -281,7 +281,7 @@ def decide(
     )
 
 
-def _is_progress(record: HistoryRecord) -> bool:
+def is_progress(record: HistoryRecord) -> bool:
     """Whether a record reports on one PR, target or event, and so does not end its run.
     An ending that carries an `event_id` (`no_target`, `selector_failed`) copies the
     occurrence, so it has a `trigger` too."""
@@ -299,7 +299,7 @@ def open_run(records: Sequence[HistoryRecord]) -> HistoryRecord | None:
     if latest is None:
         return None
     ended = latest.run_id is not None and any(
-        r.run_id == latest.run_id and r.state in TERMINAL_STATES and not _is_progress(r)
+        r.run_id == latest.run_id and r.state in TERMINAL_STATES and not is_progress(r)
         for r in records
     )
     return None if ended else latest

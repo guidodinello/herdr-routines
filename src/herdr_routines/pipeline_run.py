@@ -1881,14 +1881,6 @@ def run_pipeline(
             outcome=outcome, run_id=run_id, reason=reason, error=error, stage=stage
         )
 
-    def notify(title: str) -> None:
-        """Fire the same notification channel routine-job failures use. Best-effort: a
-        host with no notification daemon must not turn a bad night into a crash."""
-        try:
-            client.notification_show(title, sound="request")
-        except (HerdrCliError, OSError) as e:
-            log.warning("notification failed: %s", e)
-
     try:
         state = RunState.read(state_json)
     except (OSError, ValueError, TypeError) as e:
@@ -1925,7 +1917,6 @@ def run_pipeline(
         # never mid-stage. Killing a stage halfway through implementing is how a run ends
         # with a branch that neither builds nor has a PR.
         if state.deadline_epoch is not None and clock() >= state.deadline_epoch:
-            notify(f"pipeline {run_id}: partial, deadline exceeded")
             return finish(
                 "partial",
                 "partial_deadline",
@@ -2045,7 +2036,6 @@ def run_pipeline(
         except _Abort as abort:
             if pane_id is not None:
                 _close_pane(client, pane_id)
-            notify(f"pipeline {run_id}: {abort.reason}")
             return finish(
                 abort.outcome,
                 abort.reason,
@@ -2088,7 +2078,6 @@ def run_pipeline(
         if not verdict.passed:
             if pane_id is not None:
                 _close_pane(client, pane_id)
-            notify(f"pipeline {run_id}: gate {spec.stage} failed")
             return finish(
                 "failed",
                 ReasonText(f"gate_{spec.stage}_failed"),
@@ -2108,7 +2097,6 @@ def run_pipeline(
         # representable rather than merely detectable.
         issue = state.sessions_issue()
         if issue is not None:
-            notify(f"pipeline {run_id}: session layout unverifiable")
             return finish(
                 "failed",
                 ReasonText(f"stage_sessions_invalid_{spec.stage}"),
@@ -2158,7 +2146,6 @@ def run_pipeline(
         state, gh=gh_client, owner=owner, repo=repo, runner=run, clock=clock
     )
     if not ci.passed and ci.confirmed:
-        notify(f"pipeline {run_id}: gate ci failed")
         return finish(
             "failed",
             "gate_ci_failed",

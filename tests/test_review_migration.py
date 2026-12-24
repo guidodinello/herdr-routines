@@ -335,6 +335,9 @@ def test_review_job_selection_unchanged_after_migration(
         "skipped": 6,
         "failed": 0,
         "repos_failed": 0,
+        # Added by issue 113: every ending says what started it and names its report.
+        "trigger": "cron",
+        "report": str(state / "reports" / f"review-{RUN_ID}.md"),
     }
 
     # One agent per target, repos in name order, each in its own repo's managed checkout.

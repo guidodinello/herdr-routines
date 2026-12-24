@@ -26,6 +26,7 @@ Reason = Literal[
     "agent_not_interactive",
     "tmp_full",
     "gh_auth_missing",
+    "pr_list_failed",
     "search_failed",
     "selector_failed",
     "launch_failed",
@@ -125,6 +126,9 @@ Reason = Literal[
     "outcome_marker_unrecognized",
 ]
 
+# Which messages a job's `notify_policy` lets through (issue 009).
+NotifyKind = Literal["progress", "success", "failure", "finding"]
+
 # Text that is not one of the fixed names: built at run time (`verify_failed:<gate>`), or
 # written by another version of this tool.
 ReasonText = NewType("ReasonText", str)
@@ -143,6 +147,8 @@ class Rule:
     # What a row with this reason leaves as it was: a pending retry ("retry"), or the cron
     # occurrence and so also a pending retry ("occurrence").
     owed: Literal["nothing", "retry", "occurrence"] = "nothing"
+    # The message of an ending with this reason, in place of the one its state implies.
+    kind: NotifyKind | None = None
 
 
 _DEFAULT: Final = Rule()
@@ -171,6 +177,7 @@ _RULES: Final[dict[Reason, Rule]] = {
     "agent_not_interactive": _OPT_IN,
     "tmp_full": _OPT_IN,
     "gh_auth_missing": _DEFAULT,
+    "pr_list_failed": _DEFAULT,
     "search_failed": _DEFAULT,
     "selector_failed": _DEFAULT,
     "launch_failed": _DEFAULT,
@@ -203,9 +210,11 @@ _RULES: Final[dict[Reason, Rule]] = {
     "audit_command_failed": _DEFAULT,
     "findings_manifest_invalid": _DEFAULT,
     "ledger_corrupt": _DEFAULT,
-    "no_target": _DEFAULT,
+    # A selector with nothing to pick is news only for `notify_policy: always`.
+    "no_target": Rule(kind="progress"),
     "no_feature": _DEFAULT,
-    "max_attempts_exceeded": _DEFAULT,
+    # A skip, and a failure all the same: a person has to look at it (issue 105).
+    "max_attempts_exceeded": Rule(kind="failure"),
     "pr_head_unknown": _DEFAULT,
     "invalid_head_ref": _DEFAULT,
     "head_ref_check_failed": _DEFAULT,

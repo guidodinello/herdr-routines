@@ -171,9 +171,11 @@ a false one:
   after `auto_fix.QUOTA_WALL_MEMORY` (24 hours), but not before a target has finished
   without a wall since, so a target that keeps matching cannot hold the others back on
   every run, whatever the cron is.
-- A streak of walls notifies again every `auto_fix.QUOTA_WALL_MEMORY` (24 hours), naming
-  the target and the marker that matched (PR, event and base jobs; multi-target routines
-  notify on every failed run).
+- A gated job (PR, event and base) tells the first wall of a streak, then once every
+  `auto_fix.QUOTA_WALL_MEMORY` (24 hours), naming the target and the marker that matched
+  (`endings`). Walls in one finished run after another are a streak; skips, waits and event polls
+  do not break it. A GitHub outage (`pr_list_failed`, `gh_auth_missing`) is told by the same rule.
+  Multi-target routines and audits tell every failed run.
 
 ### 3.3 Visible-screen reader + failure tails (G3)
 

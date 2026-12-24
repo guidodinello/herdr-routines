@@ -12,6 +12,7 @@ import pytest
 from herdr_routines import (
     audit_flow,
     dispatch_common,
+    endings,
     gated_base_flow,
     gated_event_flow,
     gated_pr_flow,
@@ -25,6 +26,7 @@ from herdr_routines import (
 DISPATCH_MODULES: tuple[ModuleType, ...] = (
     tick,
     dispatch_common,
+    endings,
     audit_flow,
     gated_pr_flow,
     gated_event_flow,

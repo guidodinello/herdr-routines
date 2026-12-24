@@ -29,11 +29,17 @@ from herdr_routines.dispatch_common import (
     Occurrence,
     _append_running,
     _live_agent_exists,
-    _notify,
-    _notify_gate,
     _occurrence_extra,
     _reap_agents_of_rebooted_run,
     quota_wait_until,
+)
+from herdr_routines.endings import (
+    Notice,
+    Run,
+    end_unexpected,
+    pass_over,
+    poll_answered,
+    poll_failed,
 )
 from herdr_routines.gated_base_flow import (
     _process_base_target,
@@ -213,60 +219,6 @@ class TickOutcome:
     any_job_failed: bool
 
 
-def _record_unexpected_failure(
-    job: Job,
-    history_path: Path,
-    *,
-    now: datetime,
-    error: Exception,
-    run_id: str | None = None,
-    trigger: str | None = None,
-    may_end_open_run: bool = True,
-) -> str:
-    """Give a job whose processing raised unexpectedly a terminal `failed` record.
-
-    It ends the run left open at or after `now`, the clock that run was stamped with
-    (issue 079), which may be a fallback with a `run_id` of its own. An older open run is
-    left to the stale-run guard. A dispatch that raised without its job lock passes
-    `may_end_open_run=False`, since the run left open may be another dispatch's.
-    `run_tick`, which holds no job lock either, keeps the default.
-
-    With no run to end, a dispatch passes the occurrence's `run_id` and `trigger`: without
-    the trigger the record would count as a scheduled run and use up the next cron
-    occurrence. A raise outside a dispatch passes neither, and the record consumes the
-    occurrence rather than re-raising every tick. A pipeline's open run is left alone: its
-    detached unit may still be live and the pipeline watchdog owns finalising it.
-    Best-effort: a history write failing here must not abort the tick either."""
-    extra = HistoryExtra(reason="unexpected_error", error=repr(error))
-    if trigger is not None:
-        extra["trigger"] = trigger
-    try:
-        run = open_run(read_job(history_path, job.name))
-        open_id = None
-        if may_end_open_run and run is not None and run.ts >= now:
-            open_id = run.run_id
-        if job.kind == "pipeline" and open_id:
-            log.warning(
-                "%s: leaving running record %s open for the pipeline watchdog",
-                job.name,
-                open_id,
-            )
-        else:
-            append(
-                history_path,
-                HistoryRecord.new(
-                    ts=now,
-                    job=job.name,
-                    state="failed",
-                    run_id=open_id or run_id,
-                    extra=extra,
-                ),
-            )
-    except Exception as e:  # noqa: BLE001 — see docstring
-        log.warning("%s: could not record unexpected failure: %s", job.name, e)
-    return f"{job.name}: failed (unexpected_error)"
-
-
 def run_tick(
     config: RoutinesConfig, history_path: Path, *, client: HerdrClient, now: datetime
 ) -> TickOutcome:
@@ -303,9 +255,14 @@ def run_tick(
     summaries: list[str] = []
     any_job_failed = False
     for job in config.jobs:
-        if not job.enabled:
-            continue
         try:
+            # A disabled pipeline job can still have a run to close: `herdr-routines
+            # run` starts one, and the tick sends its only message.
+            if not job.enabled and not (
+                job.kind == "pipeline"
+                and open_run(read_job(history_path, job.name)) is not None
+            ):
+                continue
             summary, failed = _process_job(
                 job,
                 history_path,
@@ -316,10 +273,16 @@ def run_tick(
         except Exception as e:
             # One job's unexpected error must not skip the rest of the tick.
             log.exception("%s: unexpected error (continuing)", job.name)
-            summary, failed = (
-                _record_unexpected_failure(job, history_path, now=now, error=e),
-                True,
+            summary = end_unexpected(
+                job,
+                history_path,
+                client=client,
+                now=now,
+                error=e,
+                occurrence=None,
+                holds_job_lock=False,
             )
+            failed = True
         summaries.append(summary)
         any_job_failed = any_job_failed or failed
 
@@ -397,21 +360,19 @@ def _guard_open_run(
             return None
         if not is_stale(job, run, now=now):
             return in_flight
-        stale_extra = HistoryExtra(reason="stale_running_record")
+        stale_extra = HistoryExtra()
         reaped = _reap_agents_of_rebooted_run(
             client, job, run, boot_epoch=system_boot_epoch()
         )
         if reaped:
             stale_extra["reaped_agents"] = reaped
-        append(
-            history_path,
-            HistoryRecord.new(
-                ts=now,
-                job=job.name,
-                state="interrupted_unknown",
-                run_id=run.run_id,
-                extra=stale_extra,
-            ),
+        occurrence = (
+            Occurrence("", HistoryExtra())
+            if run.run_id is None
+            else dispatched_occurrence(read_job(history_path, job.name), run.run_id)
+        )
+        Run(job, history_path, client, now, occurrence).end(
+            "interrupted_unknown", "stale_running_record", facts=stale_extra
         )
     return None
 
@@ -430,14 +391,13 @@ def _skip_if_agent_live(
     before issue 079. The check is repeated inside the job-locked dispatch."""
     if not live_check(client, job):
         return None
-    append(
+    pass_over(
+        job,
         history_path,
-        HistoryRecord.new(
-            ts=now,
-            job=job.name,
-            state="skipped",
-            extra=HistoryExtra(reason="agent_name_live"),
-        ),
+        client=client,
+        now=now,
+        state="skipped",
+        reason="agent_name_live",
     )
     return f"{job.name}: skipped (agent already live)", False
 
@@ -609,14 +569,16 @@ def _fire_triggers(
             # Only a job that has already finished a scheduled run has a real "since" to
             # collapse against. A never-run job's registration is a scheduler watermark,
             # not missed work, so its first run does not invent a `missed` record.
-            collapsed: HistoryRecord | None = None
+            before_dispatch: tuple[_BeforeDispatch, ...] = ()
             if due.skipped_occurrences and due.counted_from is not None:
-                collapsed = HistoryRecord.new(
-                    ts=now,
-                    job=job.name,
+                collapsed = partial(
+                    pass_over,
+                    job,
+                    history_path,
+                    client=client,
                     state="missed",
-                    extra=HistoryExtra(
-                        reason="collapsed_earlier_occurrences",
+                    reason="collapsed_earlier_occurrences",
+                    facts=HistoryExtra(
                         skipped_occurrences=due.skipped_occurrences,
                         skipped_first=due.skipped_first.isoformat()
                         if due.skipped_first
@@ -626,6 +588,7 @@ def _fire_triggers(
                         else None,
                     ),
                 )
+                before_dispatch = (lambda at: collapsed(now=at),)
             return _pending_occurrence(
                 job,
                 history_path,
@@ -640,27 +603,22 @@ def _fire_triggers(
                 client=client,
                 trusted_review_authors=trusted_review_authors,
                 live_check=live_check,
-                before_dispatch=() if collapsed is None else (collapsed,),
+                before_dispatch=before_dispatch,
             )
 
         else:
-            extra = HistoryExtra(
-                reason="outside_catch_up_window",
-                occurrence=due.occurrence.isoformat(),
-            )
+            extra = HistoryExtra(occurrence=due.occurrence.isoformat())
             if due.skipped_occurrences:
                 extra["skipped_occurrences"] = due.skipped_occurrences
-            append(
+            pass_over(
+                job,
                 history_path,
-                HistoryRecord.new(ts=now, job=job.name, state="missed", extra=extra),
+                client=client,
+                now=now,
+                state="missed",
+                reason="outside_catch_up_window",
+                facts=extra,
             )
-            if job.on_missed == "notify":
-                _notify(
-                    client,
-                    f"herdr-routines: {job.name} missed",
-                    body="outside catch-up window",
-                    sound="request",
-                )
             cron_summary = f"{job.name}: missed"
 
     if event_trigger is None:
@@ -730,7 +688,9 @@ def _poll_event_trigger(
     if event_is_gate:
         if event_trigger is None:
             raise RuntimeError(f"{job.name}: no event trigger configured")
-        run_id = make_run_id(job.name, now)
+        occurrence = Occurrence(
+            make_run_id(job.name, now), HistoryExtra(trigger=TRIGGER_EVENT)
+        )
         return _PendingDispatch(
             job=job,
             history_path=history_path,
@@ -740,12 +700,11 @@ def _poll_event_trigger(
                 history_path,
                 client=client,
                 now=dispatched_at,
-                run_id=run_id,
+                occurrence=occurrence,
                 check=event_trigger,
                 trusted_review_authors=trusted_review_authors,
             ),
-            run_id=run_id,
-            trigger=TRIGGER_EVENT,
+            occurrence=occurrence,
         )
 
     check = job.trigger_event
@@ -755,30 +714,21 @@ def _poll_event_trigger(
     previously_failed = _last_event_poll_failed(history_path, job.name)
 
     def _poll_failed(reason: Reason, error: str) -> tuple[str, bool]:
-        append(
+        return poll_failed(
+            job,
             history_path,
-            HistoryRecord.new(
-                ts=now,
-                job=job.name,
-                state="failed",
-                extra=HistoryExtra(
-                    trigger=TRIGGER_EVENT,
-                    phase=_EVENT_POLL_PHASE,
-                    reason=reason,
-                    error=error,
-                    target=event_target,
-                    query=check.query,
-                ),
+            client=client,
+            now=now,
+            reason=reason,
+            error=error,
+            already_failing=previously_failed,
+            facts=HistoryExtra(
+                trigger=TRIGGER_EVENT,
+                phase=_EVENT_POLL_PHASE,
+                target=event_target,
+                query=check.query,
             ),
         )
-        if not previously_failed and _notify_gate(job, "failure"):
-            _notify(
-                client,
-                f"herdr-routines: {job.name} failed",
-                body=reason,
-                sound="request",
-            )
-        return f"{job.name}: failed ({reason})", True
 
     # The poll runs under the global tick lock, so it never waits for the checkout: one
     # non-blocking try, held across the sync (`ensure_repo` re-enters it). A holder is
@@ -817,33 +767,30 @@ def _poll_event_trigger(
 
     last_seen = _last_seen_event_ids(history_path, job.name, check.query)
 
-    def _poll_record(
+    def _poll_facts(
         watermark: list[str], reason: Reason, *, new: int, dispatched: int
-    ) -> HistoryRecord:
-        return HistoryRecord.new(
-            ts=now,
-            job=job.name,
-            state="done",
-            extra=HistoryExtra(
-                trigger=TRIGGER_EVENT,
-                phase=_EVENT_POLL_PHASE,
-                reason=reason,
-                target=event_target,
-                query=check.query,
-                polled=len(events),
-                new=new,
-                dispatched=dispatched,
-                last_seen_event_ids=watermark,
-            ),
+    ) -> HistoryExtra:
+        return HistoryExtra(
+            trigger=TRIGGER_EVENT,
+            phase=_EVENT_POLL_PHASE,
+            reason=reason,
+            target=event_target,
+            query=check.query,
+            polled=len(events),
+            new=new,
+            dispatched=dispatched,
+            last_seen_event_ids=watermark,
         )
+
+    def _poll_answered(facts: HistoryExtra, *, at: datetime = now) -> None:
+        poll_answered(job, history_path, now=at, facts=facts)
 
     if last_seen is None and check.query == "issues:opened":
         # Same first-poll rule as 014's gate: adopt the open issues as the baseline.
-        append(
-            history_path,
-            _poll_record(
+        _poll_answered(
+            _poll_facts(
                 [e.event_id for e in events], "event_baseline", new=0, dispatched=0
-            ),
+            )
         )
         return f"{job.name}: baseline ({len(events)} open issues adopted)", False
 
@@ -857,11 +804,8 @@ def _poll_event_trigger(
     # or the first poll after a failed one (which ends the outage) does.
     if not fired:
         if watermark != (last_seen or []) or previously_failed:
-            append(
-                history_path,
-                _poll_record(
-                    watermark, "event_poll", new=len(new_events), dispatched=0
-                ),
+            _poll_answered(
+                _poll_facts(watermark, "event_poll", new=len(new_events), dispatched=0)
             )
         return f"{job.name}: not due (no new events)", False
 
@@ -870,7 +814,7 @@ def _poll_event_trigger(
     # later poll fires it. It still lands before the run starts, so a crash mid-run never
     # re-fires it.
     event = fired[0]
-    firing_record = _poll_record(
+    firing = _poll_facts(
         watermark, "event_poll", new=len(new_events), dispatched=len(fired)
     )
     return _pending_occurrence(
@@ -887,7 +831,7 @@ def _poll_event_trigger(
         client=client,
         trusted_review_authors=trusted_review_authors,
         live_check=live_check,
-        before_dispatch=(firing_record,),
+        before_dispatch=(lambda at: _poll_answered(firing, at=at),),
     )
 
 
@@ -965,19 +909,15 @@ def _retry_pending_dispatch(
     if decision == "wait":
         return f"{job.name}: retry pending", False
     if decision == "drop":
-        append(
+        pass_over(
+            job,
             history_path,
-            HistoryRecord.new(
-                ts=now,
-                job=job.name,
-                state="skipped",
-                extra=HistoryExtra(
-                    reason=RETRY_DROPPED_REASON,
-                    trigger=pending.trigger,
-                    attempt=pending.attempt,
-                    retry_of=pending.run_id,
-                ),
-            ),
+            client=client,
+            now=now,
+            state="skipped",
+            reason=RETRY_DROPPED_REASON,
+            trigger=pending.trigger,
+            facts=HistoryExtra(attempt=pending.attempt, retry_of=pending.run_id),
         )
         return None
     occ = retry_occurrence(job, pending, now=now)
@@ -989,6 +929,9 @@ def _retry_pending_dispatch(
         trusted_review_authors=trusted_review_authors,
         live_check=live_check,
     )
+
+
+_BeforeDispatch = Callable[[datetime], None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -1003,17 +946,21 @@ class _PendingDispatch:
     # Takes the dispatch-time clock, captured under the job lock (issue 079): a sequential
     # tick can reach this job long after its decision, so tick-start `now` is not its time.
     dispatch: Callable[[datetime], tuple[str, bool]]
-    # The occurrence's run_id, so a sync that finds the checkout busy can close the
-    # `running` record it already wrote instead of leaving it open.
-    run_id: str
-    # The occurrence's `extra.trigger`. Stamped on every skip this dispatch writes, so a
-    # refused manual run is off-schedule and never consumes a cron occurrence.
-    trigger: str
+    # What a skip or a raise is recorded under: its run_id, so a sync that finds the
+    # checkout busy can close the `running` record it already wrote, and its trigger, so a
+    # refused manual run is off-schedule and never consumes a cron occurrence. The poll of
+    # a gated event job has only those two.
+    occurrence: Occurrence
     prefix: str | None = None
-    # Records that belong to this firing but may land only once it really dispatches: the
-    # collapsed-earlier-occurrences record and a firing event poll's watermark. A skip
-    # must leave the occurrence (and the event) owed, not recorded as handled.
-    before_dispatch: tuple[HistoryRecord, ...] = ()
+    # Rows that belong to this firing but may land only once it really dispatches: the
+    # collapsed earlier occurrences and a firing event poll's watermark. A skip must leave
+    # the occurrence (and the event) owed, not recorded as handled. Each takes the
+    # dispatch-time clock.
+    before_dispatch: tuple[_BeforeDispatch, ...] = ()
+
+    @property
+    def trigger(self) -> str:
+        return self.occurrence.extra.get("trigger") or TRIGGER_CRON
 
 
 @dataclass(frozen=True, slots=True)
@@ -1031,7 +978,7 @@ def _pending_occurrence(
     client: HerdrClient,
     trusted_review_authors: tuple[str, ...],
     live_check: Callable[[HerdrClient, Job], bool],
-    before_dispatch: tuple[HistoryRecord, ...] = (),
+    before_dispatch: tuple[_BeforeDispatch, ...] = (),
 ) -> _PendingDispatch:
     return _PendingDispatch(
         job=job,
@@ -1045,8 +992,7 @@ def _pending_occurrence(
             now=dispatched_at,
             trusted_review_authors=trusted_review_authors,
         ),
-        run_id=occ.run_id,
-        trigger=occ.extra.get("trigger") or TRIGGER_CRON,
+        occurrence=occ,
         before_dispatch=before_dispatch,
     )
 
@@ -1094,60 +1040,43 @@ def _dispatch_pending(
     The tick and `run` / `/job` both come through here, the one place that knows the
     occurrence's `run_id` and trigger, so a run that raises ends the same way from
     either (`run_tick` catches what raises before a dispatch). It is recorded while the
-    lock is held, which proves the run left open is this one. Only a person is sent a
-    message; a tick's is issue 113."""
+    lock is held, which proves the run left open is this one."""
     # Capture the clock at dispatch time, not at tick start (issue 079): a sequential tick
     # can reach this job long after its decision, and overlapping ticks may dispatch jobs
     # in a different order than they started, so every record this dispatch writes (and
     # the rotation after the tick) must use the clock as of now.
     now = datetime.now(UTC)
+
+    def raised(error: Exception, *, holds_job_lock: bool) -> DispatchOutcome:
+        log.error("%s: unexpected error", pending.job.name, exc_info=error)
+        summary = end_unexpected(
+            pending.job,
+            pending.history_path,
+            client=client,
+            now=now,
+            error=error,
+            occurrence=pending.occurrence,
+            holds_job_lock=holds_job_lock,
+        )
+        return DispatchOutcome(summary, True)
+
     try:
         with job_lock(pending.history_path, pending.job.name) as acquired:
             if not acquired:
                 return _skip_dispatch(
-                    pending, now, "dispatch_in_flight", "skipped (dispatch in flight)"
+                    pending,
+                    now,
+                    "dispatch_in_flight",
+                    "skipped (dispatch in flight)",
+                    client=client,
                 )
             try:
                 return _dispatch_locked(pending, client=client, now=now)
             except Exception as e:  # noqa: BLE001 — recorded, as `run_tick` does
-                return _raised_dispatch(
-                    pending, client=client, now=now, error=e, may_end_open_run=True
-                )
+                return raised(e, holds_job_lock=True)
     except Exception as e:  # noqa: BLE001 — recorded, as `run_tick` does
         # Raised while the lock was being taken or released, so without it.
-        return _raised_dispatch(
-            pending, client=client, now=now, error=e, may_end_open_run=False
-        )
-
-
-def _raised_dispatch(
-    pending: _PendingDispatch,
-    *,
-    client: HerdrClient,
-    now: datetime,
-    error: Exception,
-    may_end_open_run: bool,
-) -> DispatchOutcome:
-    """Record a dispatch that raised, and tell the person who asked for it."""
-    job = pending.job
-    log.error("%s: unexpected error", job.name, exc_info=error)
-    summary = _record_unexpected_failure(
-        job,
-        pending.history_path,
-        now=now,
-        error=error,
-        run_id=pending.run_id,
-        trigger=pending.trigger,
-        may_end_open_run=may_end_open_run,
-    )
-    if pending.trigger in PERSON_TRIGGERS and _notify_gate(job, "failure"):
-        _notify(
-            client,
-            f"herdr-routines: {job.name} failed",
-            body="unexpected_error",
-            sound="request",
-        )
-    return DispatchOutcome(summary, True)
+        return raised(e, holds_job_lock=False)
 
 
 def _skip_dispatch(
@@ -1156,6 +1085,7 @@ def _skip_dispatch(
     reason: DispatchRefusal,
     summary: str,
     *,
+    client: HerdrClient,
     run_id: str | None = None,
 ) -> DispatchOutcome:
     """Record why a decided firing did not start."""
@@ -1171,15 +1101,15 @@ def _skip_dispatch(
     ):
         log.info("%s: %s (already recorded)", job.name, summary)
         return DispatchOutcome(f"{job.name}: {summary}", False, refusal=reason)
-    append(
+    pass_over(
+        job,
         history_path,
-        HistoryRecord.new(
-            ts=now,
-            job=job.name,
-            state="skipped",
-            run_id=run_id,
-            extra=HistoryExtra(reason=reason, trigger=pending.trigger),
-        ),
+        client=client,
+        now=now,
+        state="skipped",
+        reason=reason,
+        trigger=pending.trigger,
+        run_id=run_id,
     )
     return DispatchOutcome(f"{job.name}: {summary}", False, refusal=reason)
 
@@ -1193,7 +1123,7 @@ def _dispatch_locked(
     job = pending.job
     history_path = pending.history_path
     person = pending.trigger in PERSON_TRIGGERS
-    skip = partial(_skip_dispatch, pending, now)
+    skip = partial(_skip_dispatch, pending, now, client=client)
 
     # Read again under the lock: the decision's records may be out of date.
     run = open_run(read_job(history_path, job.name))
@@ -1231,8 +1161,8 @@ def _dispatch_locked(
     with _root_checkout_lock(job) as owned:
         if not owned:
             return skip("checkout_busy", "skipped (checkout busy)")
-        for record in pending.before_dispatch:
-            append(history_path, replace(record, ts=now))
+        for write in pending.before_dispatch:
+            write(now)
         try:
             summary, failed = pending.dispatch(now)
         except CheckoutBusy as e:
@@ -1243,7 +1173,7 @@ def _dispatch_locked(
             return skip(
                 "checkout_busy",
                 "skipped (checkout busy)",
-                run_id=None if job.kind == "pipeline" else pending.run_id,
+                run_id=None if job.kind == "pipeline" else pending.occurrence.run_id,
             )
     if pending.prefix is not None:
         summary = f"{pending.prefix}; {summary}"
@@ -1317,7 +1247,7 @@ def dispatch_occurrence(
     elif job.kind == "audit":
         _append_running(job, history_path, occ, now=now)
         summary, failed = _audit_cycle(
-            job, history_path, client=client, now=now, run_id=occ.run_id
+            job, history_path, client=client, now=now, occurrence=occ
         )
     elif job.kind == "gated":
         summary, failed = _gated_cycle(
@@ -1356,7 +1286,6 @@ def _gated_cycle(
     the tick polls it in `_poll_event_trigger` and only `run` and `/job` get here."""
     job.require_checks()
     target = job.require_target()
-    run_id = occ.run_id
     event_check, event_is_gate = event_trigger_for(job)
 
     _append_running(job, history_path, occ, now=now)
@@ -1367,7 +1296,7 @@ def _gated_cycle(
             history_path,
             client=client,
             now=now,
-            run_id=run_id,
+            occurrence=occ,
             check=event_check,
             trusted_review_authors=trusted_review_authors,
             on_demand=True,
@@ -1378,12 +1307,12 @@ def _gated_cycle(
             history_path,
             client=client,
             now=now,
-            run_id=run_id,
+            occurrence=occ,
             trusted_review_authors=trusted_review_authors,
         )
     else:
         return _process_base_target(
-            job, history_path, client=client, now=now, run_id=run_id
+            job, history_path, client=client, now=now, occurrence=occ
         )
 
 
@@ -1490,13 +1419,17 @@ def _decide_pipeline_job(
     job: Job, history_path: Path, *, client: HerdrClient, now: datetime
 ) -> tuple[str, bool] | _PendingDispatch:
     records = read_job(history_path, job.name)
+    run = open_run(records)
+    # Checked here too, under the lock: the run may have ended since `run_tick` looked.
+    if not job.enabled and run is None:
+        return f"{job.name}: skipped (disabled)", False
     if not records:
         append(
             history_path, HistoryRecord.new(ts=now, job=job.name, state="registered")
         )
         return f"{job.name}: registered", False
 
-    run = open_run(records)
+    # Every path through here returns before a dispatch, so a disabled job launches nothing.
     if run is not None:
         if _pipeline_run_is_live(client, job, history_path, now=now):
             return f"{job.name}: skipped (already running)", False
@@ -1504,6 +1437,9 @@ def _decide_pipeline_job(
         if run.run_id is None:
             raise RuntimeError(f"{job.name}: open pipeline run record has no run_id")
         bare_run_id = _bare_pipeline_run_id(job.name, run.run_id)
+        ending = Run(
+            job, history_path, client, now, dispatched_occurrence(records, run.run_id)
+        )
         report_path = pipeline_report_path(bare_run_id)
         report_text = ""
         if report_path.exists():
@@ -1528,52 +1464,32 @@ def _decide_pipeline_job(
                         bare_run_id,
                         independence_issue,
                     )
-            extra = HistoryExtra(pipeline_run_id=bare_run_id, report=str(report_path))
-            if reason is not None:
-                extra["reason"] = reason
-            append(
-                history_path,
-                HistoryRecord.new(
-                    ts=now,
-                    job=job.name,
-                    state=state,
-                    run_id=run.run_id,
-                    extra=extra,
-                ),
+            # The pipeline's one message: `pipeline_run` sends none. `skipped` stays
+            # quiet, as prepare already wrote the report and no agent ever ran (issue
+            # 052/054 phase A).
+            see = f"see {report_path}"
+            body = see if state == "done" else f"{reason or 'unknown'}; {see}"
+            summary = f"{job.name}: {state}"
+            if state not in ("done", "skipped"):
+                summary += f" ({reason})"
+            outcome = ending.end(
+                state,
+                reason,
+                report=report_path,
+                facts=HistoryExtra(pipeline_run_id=bare_run_id),
+                notice=Notice(body=body),
+                summary=summary,
             )
-            if state == "done":
-                if _notify_gate(job, "success"):
-                    _notify(client, f"herdr-routines: {job.name} done", sound="done")
-                return f"{job.name}: done", False
-
-            # `skipped` is terminal and quiet: prepare already wrote the report and no
-            # agent ever ran, so there is nothing to retry and nothing to page anyone
-            # about (issue 052/054 phase A). Without this early return it would fall
-            # through to the failure notify below — a Telegram request at 05:00 for a
-            # night where the backlog was simply empty.
-            if state == "skipped":
-                return f"{job.name}: skipped", False
-
-            _maybe_schedule_retry(
-                job,
-                history_path,
-                dispatched_occurrence(read_job(history_path, job.name), run.run_id),
-            )
-
             # No run-level fallback_model relaunch, unlike the routine-job path: a quota
             # wedge already resumed the stage on `StageSpec.fallback_model` inside
             # `pipeline_run`, so a `quota_exhausted` report means that resume was not
-            # possible (the session id could not be read). A relaunch could not change the stage models (they are pinned in
-            # `pipeline_stages.py`, and the launcher ignores `--model`), so it only redid
-            # the night from scratch on the same exhausted Zen models.
-            if _notify_gate(job, "failure"):
-                _notify(
-                    client,
-                    f"herdr-routines: {job.name} failed",
-                    body=reason or "unknown",
-                    sound="request",
-                )
-            return f"{job.name}: {state} ({reason})", True
+            # possible (the session id could not be read). A relaunch could not change the
+            # stage models (they are pinned in `pipeline_stages.py`, and the launcher
+            # ignores `--model`), so it only redid the night from scratch on the same
+            # exhausted Zen models.
+            if state not in ("done", "skipped") and job.enabled:
+                _maybe_schedule_retry(job, history_path, ending.occurrence)
+            return outcome
 
         # No usable report yet. This is deliberately *not* "agent gone => failed": the
         # window between systemd-run returning and the launcher script's `herdr agent
@@ -1587,33 +1503,16 @@ def _decide_pipeline_job(
         ):
             return f"{job.name}: in flight ({run.run_id})", False
 
-        append(
-            history_path,
-            HistoryRecord.new(
-                ts=now,
-                job=job.name,
-                state="failed",
-                run_id=run.run_id,
-                extra=HistoryExtra(reason="no_report", pipeline_run_id=bare_run_id),
-            ),
+        outcome = ending.end(
+            "failed", "no_report", facts=HistoryExtra(pipeline_run_id=bare_run_id)
         )
         # The run is past its deadline, and `_pipeline_run_is_live` (above) found it dead,
         # or done with a report that cannot be read, or could not look. A dead run's
         # worktree keeps its issue claimed until the watchdog writes a report, so a retry
         # that comes before that can pick another issue, or end `no_feature`.
-        _maybe_schedule_retry(
-            job,
-            history_path,
-            dispatched_occurrence(read_job(history_path, job.name), run.run_id),
-        )
-        if _notify_gate(job, "failure"):
-            _notify(
-                client,
-                f"herdr-routines: {job.name} failed",
-                body="no_report",
-                sound="request",
-            )
-        return f"{job.name}: failed (no_report)", True
+        if job.enabled:
+            _maybe_schedule_retry(job, history_path, ending.occurrence)
+        return outcome
 
     live_skip = _skip_if_agent_live(
         job,
@@ -1649,30 +1548,20 @@ def _decide_pipeline_job(
         return f"{job.name}: not due", False
 
     if due.decision == Decision.MISSED:
-        append(
-            history_path,
-            HistoryRecord.new(
-                ts=now,
-                job=job.name,
-                state="missed",
-                extra=HistoryExtra(
-                    reason="outside_catch_up_window",
-                    scheduled_for=due.occurrence.isoformat(),
-                ),
-            ),
-        )
         # Unlike a routine job's ~2h default grace, PIPELINE_CATCH_UP_MINUTES is tight
         # enough that a starved night (tick busy dispatching other jobs) is a real,
         # not just theoretical, way to land here — silently losing a whole night's run
-        # is worse for a nightly job than for a 5-min routine, so surface it whenever
-        # on_missed asks for that (the deploy example sets on_missed: notify).
-        if job.on_missed == "notify":
-            _notify(
-                client,
-                f"herdr-routines: {job.name} missed",
-                body="outside catch-up window",
-                sound="request",
-            )
+        # is worse for a nightly job than for a 5-min routine, so `pass_over` tells
+        # whenever on_missed asks for that (the deploy example sets on_missed: notify).
+        pass_over(
+            job,
+            history_path,
+            client=client,
+            now=now,
+            state="missed",
+            reason="outside_catch_up_window",
+            facts=HistoryExtra(scheduled_for=due.occurrence.isoformat()),
+        )
         return f"{job.name}: missed", False
 
     # Decision.RUN

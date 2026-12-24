@@ -45,7 +45,7 @@ class PendingRetry:
     event: HistoryExtra
 
 
-def _event_of(extra: Mapping[str, object]) -> HistoryExtra:
+def event_of(extra: Mapping[str, object]) -> HistoryExtra:
     """The event a run is about, read back from one of its rows."""
     event = HistoryExtra()
     event_id = extra.get("event_id")
@@ -90,7 +90,7 @@ def pending_retry(records: list[HistoryRecord]) -> PendingRetry | None:
                 reason=eligible if isinstance(eligible, str) else "",
                 failed_at=record.ts,
                 due_at=datetime.fromisoformat(due),
-                event=_event_of(extra),
+                event=event_of(extra),
             )
             continue
         if pending is None:
@@ -121,7 +121,7 @@ def dispatched_occurrence(records: list[HistoryRecord], run_id: str) -> Occurren
     attempt = extra.get("attempt")
     if isinstance(attempt, int):
         occurrence_extra["attempt"] = attempt
-    occurrence_extra.update(_event_of(extra))
+    occurrence_extra.update(event_of(extra))
     return Occurrence(run_id, occurrence_extra)
 
 
@@ -159,7 +159,7 @@ def schedule_record(
         retry_eligible_reason=str((failed.extra or {}).get("reason")),
         retry_due_at=retry_due_at(failed.ts, attempt - 1).isoformat(),
     )
-    extra.update(_event_of(occurrence.extra))
+    extra.update(event_of(occurrence.extra))
     return HistoryRecord.new(ts=failed.ts, job=job.name, state="scheduled", extra=extra)
 
 
