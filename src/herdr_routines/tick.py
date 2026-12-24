@@ -1310,15 +1310,27 @@ def _gated_cycle(
     trusted_review_authors: tuple[str, ...],
 ) -> tuple[str, bool]:
     """One occurrence of a gated job, after the schedule guards: record `running`, then
-    route to the pr / base target. The tick and `run` both land here (issue 074). A
-    `github_event` check no longer dispatches here: it is the job's trigger (issue 077),
-    so the poll in `_poll_event_trigger` runs `_process_event_target` instead."""
+    route to the pr / base target. The tick and `run` both land here (issue 074), except
+    for a job gated on a `github_event` check: that check is its trigger (issue 077), so
+    the tick polls it in `_poll_event_trigger` and only `run` and `/job` get here."""
     job.require_checks()
     target = job.require_target()
     run_id = occ.run_id
+    event_check, event_is_gate = _event_trigger_for(job)
 
     _append_running(job, history_path, occ, now=now)
 
+    if event_is_gate and event_check is not None:
+        return _process_event_target(
+            job,
+            history_path,
+            client=client,
+            now=now,
+            run_id=run_id,
+            check=event_check,
+            trusted_review_authors=trusted_review_authors,
+            on_demand=True,
+        )
     if target == "pr":
         return _process_pr_target(
             job,

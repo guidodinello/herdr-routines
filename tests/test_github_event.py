@@ -420,8 +420,8 @@ def _base_calls(calls: list[str]) -> set[str]:
 def test_github_event_clean_tick_no_dispatch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """AC 1: no new matching event -> no agent, no branch, `done` with
-    `extra.gate == "passed"`, costing only read-only `gh api` polls."""
+    """AC 1: no new matching event -> no agent and no branch, costing only read-only
+    `gh api` polls. The poll runs on every tick, so it writes no row either."""
     repo = _init_repo(tmp_path)
     branches_before = _branches(repo)
     job = _make_event_job(repo)
@@ -434,14 +434,7 @@ def test_github_event_clean_tick_no_dispatch(
     assert client.tab_creates == [], "clean tick spawned an agent"
     assert client.agent_starts == []
     assert _branches(repo) == branches_before, "clean tick created a branch"
-
-    records = read_job(history_path, job.name)
-    terminal = records[-1]
-    assert terminal.state == "done"
-    assert terminal.extra is not None
-    assert terminal.extra.get("gate") == "passed"
-    # The diff watermark: the tick must remember what it has seen.
-    assert isinstance(terminal.extra.get("last_seen_event_ids"), list)
+    assert [r.state for r in read_job(history_path, job.name)] == ["registered"]
 
     # Only the read-only poll ran — no listener, no tunnel, no writes.
     assert len(gh.calls) >= 1, "clean tick never polled gh"
@@ -2341,3 +2334,45 @@ def test_event_worker_that_pushed_is_done_whatever_its_screen_shows(
     assert record.state == "done"
     assert _extra(record).get("reason") is None
     assert _failure_notifications(client) == []
+
+
+def test_quiet_poll_of_a_gated_job_writes_and_says_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The job is polled on every tick, so a poll with nothing new must cost a read only."""
+    repo = _init_repo(tmp_path)
+    job = _make_event_job(repo, notify_policy="terminal")
+    client = RecordingHerdrClient()
+    tick = _event_ticks(job, tmp_path, monkeypatch, ScriptedEventGh([]), client)
+
+    for minute in (5, 10, 15):
+        assert "no new events" in tick(minute)
+
+    history = read_job(tmp_path / "state" / "history.jsonl", job.name)
+    assert [r.state for r in history] == ["registered"]
+    assert client.notifications == []
+
+
+def test_quiet_poll_records_a_cleared_event_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The one quiet poll that matters: without its watermark the event could not fire
+    again when it comes back."""
+    repo = _init_repo(tmp_path)
+    job = _make_event_job(repo)
+    gh = ScriptedEventGh([7])
+    client = RecordingHerdrClient()
+    tick = _event_ticks(job, tmp_path, monkeypatch, gh, client)
+    history = tmp_path / "state" / "history.jsonl"
+    tick(5)
+    fired = len(read_job(history, job.name))
+
+    gh.numbers = []
+    tick(10)
+    tick(15)
+    cleared = read_job(history, job.name)[fired:]
+    assert [(r.extra or {}).get("last_seen_event_ids") for r in cleared] == [[]]
+
+    gh.numbers = [7]
+    tick(20)
+    assert _dispatched_numbers(client) == [7, 7]

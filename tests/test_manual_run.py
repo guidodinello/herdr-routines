@@ -4,6 +4,7 @@ Every test drives a real entry point (`cli.main` / `run_tick`); only the agent r
 (`tick.execute_run`), `gh` and the herdr client are faked.
 """
 
+import re
 import subprocess
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -14,7 +15,13 @@ import pytest
 
 from herdr_routines import cli, tick
 from herdr_routines.auto_fix import GateOutcome
-from herdr_routines.config import AuditSpec, GateCheck, Job, RoutinesConfig
+from herdr_routines.config import (
+    AuditSpec,
+    GateCheck,
+    GithubEventMatch,
+    Job,
+    RoutinesConfig,
+)
 from herdr_routines.herdr import HerdrCliError
 from herdr_routines.history import (
     HistoryRecord,
@@ -24,6 +31,14 @@ from herdr_routines.history import (
 )
 from herdr_routines.runner import RunOutcome
 from tests.dispatch_modules import patch_dispatch
+from tests.test_github_event import (
+    EVENT_LABEL,
+    MockSubprocess,
+    RecordingHerdrClient,
+    ScriptedEventGh,
+    _init_repo,
+    _make_event_job,
+)
 
 # 10:20 on a day when the hourly cron last fired at 10:00.
 FROZEN_NOW = datetime(2026, 10, 20, 10, 20, tzinfo=UTC)
@@ -456,3 +471,112 @@ def test_request_pipeline_run_refused_while_open_notifies(
     assert _run_cli(monkeypatch, job, "--trigger", "request") == 1
     assert launched == []
     assert [n[0] for n in client.notifications] == ["herdr-routines: a request refused"]
+
+
+class _LabelledAndUnhealthyGh(ScriptedEventGh):
+    """PRs in `numbers` carry the label the job waits for. PR 8, on an `auto/` branch, does
+    not, and its CI is red."""
+
+    def pr_list(
+        self, *, owner: str, repo: str, state: str, limit: int
+    ) -> list[dict[str, object]]:
+        labelled = super().pr_list(owner=owner, repo=repo, state=state, limit=limit)
+        unhealthy = {
+            "number": 8,
+            "headRefName": "auto/feature-8",
+            "headRefOid": "8" * 40,
+            "author": {"login": self.user},
+            "url": f"https://github.com/{owner}/{repo}/pull/8",
+            "labels": [],
+            "isCrossRepository": False,
+        }
+        return [*labelled, unhealthy]
+
+    def pr_view(self, *, owner: str, repo: str, number: int) -> dict[str, object]:
+        return {
+            "headRefName": "auto/feature-8" if number == 8 else f"feature-{number}",
+            "headRefOid": f"{number}" * 40,
+            "statusCheckRollup": [
+                {"context": "ci", "state": "FAILURE" if number == 8 else "SUCCESS"}
+            ],
+        }
+
+
+def _event_gated_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, labelled: list[int]
+) -> tuple[Job, RecordingHerdrClient]:
+    """A gated job whose check is a `github_event` query for PRs with a label."""
+    client = RecordingHerdrClient()
+    monkeypatch.setattr(cli, "HerdrClient", lambda: client)
+    patch_dispatch(
+        monkeypatch, "RealGhClient", lambda: _LabelledAndUnhealthyGh(labelled)
+    )
+    patch_dispatch(monkeypatch, "subprocess", MockSubprocess())
+    patch_dispatch(monkeypatch, "_verify_event_worker", lambda *a, **k: ())
+    repo = _init_repo(tmp_path)
+    check = GateCheck(
+        kind="github_event",
+        query="prs:labels",
+        match=GithubEventMatch(label=EVENT_LABEL),
+    )
+    return _make_event_job(repo, checks=(check,)), client
+
+
+def _workers(client: RecordingHerdrClient) -> list[int]:
+    return [
+        int(n) for name in client.agent_starts for n in re.findall(r"-pr(\d+)", name)
+    ]
+
+
+def test_manual_run_of_an_event_gated_job_polls_its_events(
+    tmp_path: Path, history: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its query picks the PRs. It used to run the PR health gate instead: the events were
+    never read, and an unhealthy `auto/` PR that the query does not match got a worker."""
+    job, client = _event_gated_run(tmp_path, monkeypatch, labelled=[7])
+
+    assert _run_cli(monkeypatch, job, "--run-id", "manual-1") == 0
+
+    assert _workers(client) == [7]
+    records = read_job(history, job.name)
+    assert records[0].state == "running"
+    assert (records[0].extra or {}).get("trigger") == "manual"
+    assert (records[-1].state, records[-1].run_id) == ("done", "manual-1")
+
+
+@pytest.mark.parametrize("trigger", ["manual", "request"])
+def test_asked_for_run_with_no_new_event_still_answers(
+    tmp_path: Path, history: Path, monkeypatch: pytest.MonkeyPatch, trigger: str
+) -> None:
+    job, client = _event_gated_run(tmp_path, monkeypatch, labelled=[])
+
+    assert _run_cli(monkeypatch, job, "--run-id", "m", "--trigger", trigger) == 0
+
+    assert _workers(client) == []
+    assert [(r.state, r.run_id) for r in read_job(history, job.name)] == [
+        ("running", "m"),
+        ("done", "m"),
+    ]
+    assert [title for title, _, _ in client.notifications] == [
+        f"herdr-routines: {job.name} done"
+    ]
+
+
+def test_asked_for_run_starts_a_worker_during_a_quota_wait(
+    tmp_path: Path, history: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job, client = _event_gated_run(tmp_path, monkeypatch, labelled=[7])
+    append(
+        history,
+        HistoryRecord(
+            ts=FROZEN_NOW - timedelta(minutes=5),
+            job=job.name,
+            state="failed",
+            run_id="earlier",
+            extra={"reason": "quota_exhausted", "last_seen_event_ids": []},
+        ),
+    )
+
+    assert _run_cli(monkeypatch, job, "--run-id", "m") == 0
+
+    assert _workers(client) == [7]
