@@ -44,6 +44,7 @@ from herdr_routines.auto_fix import (
 from herdr_routines.config import ConfigError, GateCheck, Job, RoutinesConfig
 from herdr_routines.dispatch_common import _WorkerFailed, _WorkerResult, _WorkerSettled
 from herdr_routines.gated_event_flow import _verify_event_worker
+from herdr_routines.herdr import HerdrCliError
 from herdr_routines.history import HistoryRecord, append, read_job
 from herdr_routines.tick import run_tick
 from tests.dispatch_modules import patch_dispatch
@@ -420,8 +421,8 @@ def _base_calls(calls: list[str]) -> set[str]:
 def test_github_event_clean_tick_no_dispatch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """AC 1: no new matching event -> no agent, no branch, `done` with
-    `extra.gate == "passed"`, costing only read-only `gh api` polls."""
+    """AC 1: no new matching event -> no agent and no branch, costing only read-only
+    `gh api` polls. The poll runs on every tick, so it writes no row either."""
     repo = _init_repo(tmp_path)
     branches_before = _branches(repo)
     job = _make_event_job(repo)
@@ -434,14 +435,7 @@ def test_github_event_clean_tick_no_dispatch(
     assert client.tab_creates == [], "clean tick spawned an agent"
     assert client.agent_starts == []
     assert _branches(repo) == branches_before, "clean tick created a branch"
-
-    records = read_job(history_path, job.name)
-    terminal = records[-1]
-    assert terminal.state == "done"
-    assert terminal.extra is not None
-    assert terminal.extra.get("gate") == "passed"
-    # The diff watermark: the tick must remember what it has seen.
-    assert isinstance(terminal.extra.get("last_seen_event_ids"), list)
+    assert [r.state for r in read_job(history_path, job.name)] == ["registered"]
 
     # Only the read-only poll ran — no listener, no tunnel, no writes.
     assert len(gh.calls) >= 1, "clean tick never polled gh"
@@ -1563,8 +1557,8 @@ def test_event_worktree_reuse_not_clean_does_not_consume_attempt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The event path shares the reuse refusal with the pr path: no agent ran, so it is a
-    `skipped` that spends no attempt (the budget here is 3, the refusals 4), leaves the
-    event unseen for the next poll, and tells a human once."""
+    `skipped` that spends no attempt (the budget here is 3, the polls 4) and leaves the
+    event unseen for the next poll. It is recorded and told to a human once."""
     from herdr_routines.auto_fix import attempt_count_for_event
 
     repo = _init_repo(tmp_path)
@@ -1587,21 +1581,93 @@ def test_event_worktree_reuse_not_clean_does_not_consume_attempt(
     for i in range(1, 5):
         run_tick(config, history_path, client=client, now=t0 + timedelta(minutes=i))  # type: ignore[arg-type]
 
-    refusals = [
-        r
-        for r in read_job(history_path, job.name)
-        if r.extra and r.extra.get("event_id") == EVENT_ID
-    ]
-    assert [(r.state, r.extra and r.extra["reason"]) for r in refusals] == [
-        ("skipped", "worktree_reuse_not_clean")
-    ] * 4
-    assert refusals[0].extra is not None
-    assert refusals[0].extra["worktree_path"] == str(retained)
+    [registered, refusal] = read_job(history_path, job.name)
+    assert registered.state == "registered"
+    assert refusal.state == "skipped"
+    assert refusal.extra is not None
+    assert refusal.extra["reason"] == "worktree_reuse_not_clean"
+    assert refusal.extra["event_id"] == EVENT_ID
+    assert refusal.extra["worktree_path"] == str(retained)
     assert client.prompts == []
     assert attempt_count_for_event(history_path, job.name, EVENT_ID) == 0
     blocked = [n for n in client.notifications if "blocked" in n[0]]
     assert len(blocked) == 1
     assert str(retained) in (blocked[0][1] or "")
+
+
+class _RelabelledGh(EventGhClient):
+    """PR #42 with a label that changes: each one is a new event on the same branch."""
+
+    label = EVENT_LABEL
+
+    def pr_list(
+        self, *, owner: str, repo: str, state: str, limit: int
+    ) -> list[dict[str, object]]:
+        [pr] = super().pr_list(owner=owner, repo=repo, state=state, limit=limit)
+        return [pr | {"labels": [{"name": self.label}]}]
+
+
+def _refusals(history_path: Path, job: Job) -> list[str]:
+    return [
+        str(_extra(r)["event_id"])
+        for r in read_job(history_path, job.name)
+        if _extra(r).get("reason") == "worktree_reuse_not_clean"
+    ]
+
+
+def _dirty_event_worktree(tmp_path: Path) -> tuple[Path, Path]:
+    """A repo and its worktree of the event's branch, with an uncommitted file."""
+    repo = _init_repo(tmp_path)
+    _git("branch", EVENT_BRANCH, cwd=repo)
+    worktree = repo / ".worktrees" / "retained"
+    _git("worktree", "add", str(worktree), EVENT_BRANCH, cwd=repo)
+    (worktree / "leftover.txt").write_text("edited, never committed\n")
+    return repo, worktree
+
+
+def test_a_worktree_that_goes_dirty_again_is_reported_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, worktree = _dirty_event_worktree(tmp_path)
+    job = _make_event_job(repo)
+    client = _DirtyWorktreeClient(repo, fails=True)
+    history_path, tick = _gated_ticks(
+        job, tmp_path, monkeypatch, _HeadShaGh(["sha-before"]), client
+    )
+    tick(1)
+    assert _refusals(history_path, job) == [EVENT_ID]
+
+    (worktree / "leftover.txt").unlink()
+    tick(2)
+    [attempt] = _gate_attempt_records(history_path, job.name)
+    assert _extra(attempt)["reason"] == "agent_prompt_failed"
+    for minute in (3, 4):
+        tick(minute)
+
+    assert _refusals(history_path, job) == [EVENT_ID, EVENT_ID]
+    assert len([n for n in client.notifications if "blocked" in n[0]]) == 2
+
+
+def test_each_event_on_a_dirty_worktree_is_reported_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, _worktree = _dirty_event_worktree(tmp_path)
+    job = _make_event_job(repo)
+    gh = _RelabelledGh()
+    client = RecordingHerdrClient()
+    history_path, tick = _gated_ticks(job, tmp_path, monkeypatch, gh, client)
+
+    for minute in (1, 2):
+        tick(minute)
+    gh.label = "needs-docs"
+    for minute in (3, 4):
+        tick(minute)
+
+    assert _refusals(history_path, job) == [
+        f"evt-pr-{EVENT_NUMBER}-{EVENT_LABEL}",
+        f"evt-pr-{EVENT_NUMBER}-needs-docs",
+    ]
+    assert client.prompts == []
 
 
 # -- issue 078: verified gates for event-target fix workers ----------------------
@@ -1649,9 +1715,10 @@ class _DirtyWorktreeClient(RecordingHerdrClient):
     """The worker's agent run edits files it never commits: every worktree under
     repo/.worktrees is dirty when the agent settles."""
 
-    def __init__(self, repo: Path) -> None:
+    def __init__(self, repo: Path, *, fails: bool = False) -> None:
         super().__init__()
         self.repo = repo
+        self.fails = fails
 
     def agent_prompt_wait_with_watchdog(
         self,
@@ -1668,6 +1735,8 @@ class _DirtyWorktreeClient(RecordingHerdrClient):
             for wt in worktrees.iterdir():
                 if wt.is_dir():
                     (wt / "leftover.txt").write_text("edited, never committed\n")
+        if self.fails:
+            raise HerdrCliError("agent prompt: timed out", exit_code=1)
         return "idle"
 
 
@@ -2025,24 +2094,13 @@ def test_event_worker_dirty_worktree_reported(
     assert len(dirty) == 1
     assert str(wt_path) in f"{dirty[0][0]} {dirty[0][1]}"
 
-    # The next tick does not re-notify about the same tree: the retained worktree
-    # is refused as dirty before any agent runs, and already known.
+    # The next tick says nothing more about the same tree: the retained worktree is
+    # refused as dirty before any agent runs, and already known.
+    recorded, sent = read_job(history_path, job.name), list(client.notifications)
     tick(2)
-    assert len(_gate_attempt_records(history_path, job.name)) == 1
-    [refusal] = [
-        r
-        for r in read_job(history_path, job.name)
-        if r.extra and r.extra.get("reason") == "worktree_reuse_not_clean"
-    ]
-    assert refusal.state == "skipped"
-    assert refusal.extra is not None
-    assert refusal.extra.get("worktree_path") == str(wt_path)
-    dirty = [
-        n
-        for n in client.notifications
-        if "uncommitted changes" in f"{n[0]} {n[1]}".lower()
-    ]
-    assert len(dirty) == 1
+    assert read_job(history_path, job.name) == recorded
+    assert client.notifications == sent
+    assert len(client.tab_creates) == 1
 
 
 def test_verify_event_worker_rejects_unmapped_query(tmp_path: Path) -> None:
@@ -2341,3 +2399,66 @@ def test_event_worker_that_pushed_is_done_whatever_its_screen_shows(
     assert record.state == "done"
     assert _extra(record).get("reason") is None
     assert _failure_notifications(client) == []
+
+
+def test_quiet_poll_of_a_gated_job_writes_and_says_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The job is polled on every tick, so a poll with nothing new must cost a read only."""
+    repo = _init_repo(tmp_path)
+    job = _make_event_job(repo, notify_policy="terminal")
+    client = RecordingHerdrClient()
+    tick = _event_ticks(job, tmp_path, monkeypatch, ScriptedEventGh([]), client)
+
+    for minute in (5, 10, 15):
+        assert "no new events" in tick(minute)
+
+    history = read_job(tmp_path / "state" / "history.jsonl", job.name)
+    assert [r.state for r in history] == ["registered"]
+    assert client.notifications == []
+
+
+def test_an_event_out_of_attempts_is_reported_once_and_then_quiet(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It stays out of the watermark, so every later poll still sees it as new."""
+    repo = _init_repo(tmp_path)
+    job = _make_event_job(repo, max_attempts_per_target=1, notify_policy="terminal")
+    client = StatusHerdrClient(["failed"])
+    tick = _event_ticks(job, tmp_path, monkeypatch, ScriptedEventGh([7]), client)
+    history = tmp_path / "state" / "history.jsonl"
+    tick(5)
+    fired, sent = len(read_job(history, job.name)), len(client.notifications)
+
+    for minute in (10, 15, 20):
+        tick(minute)
+
+    [spent] = read_job(history, job.name)[fired:]
+    assert _extra(spent)["reason"] == "max_attempts_exceeded"
+    [(title, _, _)] = client.notifications[sent:]
+    assert title == f"herdr-routines: {job.name} skipped"
+
+
+def test_quiet_poll_records_a_cleared_event_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The one quiet poll that matters: without its watermark the event could not fire
+    again when it comes back."""
+    repo = _init_repo(tmp_path)
+    job = _make_event_job(repo)
+    gh = ScriptedEventGh([7])
+    client = RecordingHerdrClient()
+    tick = _event_ticks(job, tmp_path, monkeypatch, gh, client)
+    history = tmp_path / "state" / "history.jsonl"
+    tick(5)
+    fired = len(read_job(history, job.name))
+
+    gh.numbers = []
+    tick(10)
+    tick(15)
+    cleared = read_job(history, job.name)[fired:]
+    assert [(r.extra or {}).get("last_seen_event_ids") for r in cleared] == [[]]
+
+    gh.numbers = [7]
+    tick(20)
+    assert _dispatched_numbers(client) == [7, 7]

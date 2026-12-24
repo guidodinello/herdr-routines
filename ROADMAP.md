@@ -320,6 +320,15 @@ considered met). One-liner index; full detail in the issue file.
 - **Job types apart from the config parser** — `config.py` holds both, and the rules of
   `validate` live in the CLI. →
   [`114`](docs/process/issues/114-config-types-and-validate-rules.md)
+- **Event-gated jobs on demand** — `run` and `/job` start the PR health gate instead of polling
+  the job's events, and a poll with nothing new notifies every five minutes. →
+  [`115`](docs/process/issues/115-event-gated-job-runs-and-polls.md)
+- **A daily job on the day the clocks go back** — it runs twice in a zone that changes its
+  clocks. →
+  [`116`](docs/process/issues/116-daily-job-twice-when-clocks-go-back.md)
+- **A target that keeps showing a quota marker** — it gets a new worker about once an hour without
+  end, because a wall costs no attempt. →
+  [`117`](docs/process/issues/117-repeated-quota-walls-on-one-target.md)
 
 ## Later
 
