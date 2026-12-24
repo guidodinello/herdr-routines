@@ -189,7 +189,10 @@ SETTLED_AGENT_STATUSES: Final[frozenset[AgentStatus]] = frozenset(
 # whose agent is still registered holds the recurring name hostage — `agent start` then
 # fails `agent_name_taken` every subsequent run. The pre-start reap deliberately leaves
 # these alone (evidence pane, issue 033), so one is only force-closed on an actual
-# name collision, when the prior run is already recorded failed and its tail is on disk.
+# name collision: for a job, the prior run is then recorded failed and its tail is on disk.
+# A pipeline stage saves no tail, and the holder is an earlier attempt at the same run.
+# Closing is still right: only `blocked` and `unknown` agents are closed, and starting one
+# run twice by hand is not protected.
 STICKY_AGENT_STATUSES: Final[frozenset[AgentStatus]] = frozenset(
     {AGENT_STATUS_BLOCKED, AGENT_STATUS_UNKNOWN}
 )

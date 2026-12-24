@@ -377,7 +377,7 @@ def _run_audit(
                 name=agent_name,
                 place=NewTab(wt_path, agent_name),
                 prompt=prompt_text,
-                # A written manifest proves the audit, whatever its screen shows.
+                # With the manifest written, a settled screen is not read for a quota wall.
                 proof_path=paths.manifest,
                 tail_id=f"{run_id}-audit",
                 timeout_ms=audit.timeout_ms,

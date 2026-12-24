@@ -48,5 +48,4 @@ ignored. Multi-target runs keep their recorded rule of one attempt and no fallba
   `agent_run`. `pipeline_run` joins for start and readiness only (`start_agent`): a full join
   would also need a pane that stays open until the stage's gate has passed, a heartbeat hook, a
   provider error read from the session export, a fallback without markers and its own `stage_*`
-  reasons. One behaviour change: an audit agent or audit fix worker stopped by a quota wall now
-  records `quota_exhausted`. `fallback_model` follows in the second PR.
+  reasons. Five behaviour changes, listed in the PR. `fallback_model` follows in the second PR.

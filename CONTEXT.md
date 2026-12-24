@@ -115,7 +115,8 @@ Said of an agent that stopped as `idle` or `done`.
 _Avoid_: completed
 
 **Fallback**:
-A second attempt on another model after a **Quota wall**.
+A second attempt on another model after a **Quota wall**, and in the pipeline after any provider
+error.
 _Avoid_: retry
 
 **Tail**:
