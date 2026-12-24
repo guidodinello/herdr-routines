@@ -1260,7 +1260,7 @@ def own_open_prs(checkout: Path) -> tuple[OwnPR, ...]:
 
 def open_pr_paths(checkout: Path) -> frozenset[str]:
     """Every path changed by an open PR from a branch of the checkout's repository, by
-    any author."""
+    any author, up to the 3,000 files of one PR that GitHub lists."""
     entries = _list_in_checkout(
         checkout,
         [
@@ -1272,7 +1272,7 @@ def open_pr_paths(checkout: Path) -> frozenset[str]:
             "--limit",
             str(_OPEN_PR_PATHS_LIMIT),
             "--json",
-            "headRefName,files,isCrossRepository",
+            "number,headRefName,files,changedFiles,isCrossRepository",
         ],
         what="gh pr list",
     )
@@ -1282,11 +1282,34 @@ def open_pr_paths(checkout: Path) -> frozenset[str]:
         if not isinstance(entry, dict) or not _in_this_repo(entry):
             continue
         files = entry.get("files")
-        for changed in files if isinstance(files, list) else []:
+        listed = files if isinstance(files, list) else []
+        total = entry.get("changedFiles")
+        # `gh pr list` returns a PR's first 100 files and says nothing about the rest.
+        if isinstance(total, int) and total > len(listed):
+            paths.update(_pr_paths(checkout, entry.get("number")))
+            continue
+        for changed in listed:
             path = changed.get("path") if isinstance(changed, dict) else None
             if isinstance(path, str):
                 paths.add(path)
     return frozenset(paths)
+
+
+def _pr_paths(checkout: Path, number: object) -> list[str]:
+    """Every path one PR changes, up to GitHub's 3,000, read page by page. `gh` fills
+    `{owner}` and `{repo}` in from the checkout."""
+    if not isinstance(number, int):
+        raise GitHubError("gh pr list: a PR with a cut file list has no number")
+    argv = [
+        "gh",
+        "api",
+        "--paginate",
+        f"repos/{{owner}}/{{repo}}/pulls/{number}/files?per_page=100",
+        "--jq",
+        ".[].filename",
+    ]
+    result = _run_gh(argv, timeout_s=_TIMEOUT_S, cwd=checkout)
+    return _output(result, f"gh api files of PR #{number}").splitlines()
 
 
 def merged_prs(checkout: Path) -> dict[str, list[MergedPr]]:

@@ -891,3 +891,70 @@ def test_a_full_list_of_own_prs_is_warned_about(
     own_open_prs(tmp_path)
 
     assert "own open PRs stops at 30" in caplog.text
+
+
+def _gh_lists(
+    monkeypatch: pytest.MonkeyPatch, pr: dict[str, object], *, files_code: int = 0
+) -> list[list[str]]:
+    """`gh pr list` answers `pr`, and `gh api` answers two paths, one per line."""
+    calls: list[list[str]] = []
+
+    def run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(argv)
+        if argv[1] == "api":
+            return subprocess.CompletedProcess(argv, files_code, "a\nb\n", "boom")
+        return subprocess.CompletedProcess(argv, 0, json.dumps([pr]), "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    return calls
+
+
+LONG_PR: dict[str, object] = {
+    "number": 323,
+    "isCrossRepository": False,
+    "changedFiles": 2,
+    "files": [{"path": "a"}],
+}
+
+
+def test_open_pr_paths_reads_the_rest_of_a_cut_file_list(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls = _gh_lists(monkeypatch, LONG_PR)
+
+    assert open_pr_paths(tmp_path) == frozenset({"a", "b"})
+
+    listing, files = calls
+    assert "changedFiles" in listing[listing.index("--json") + 1].split(",")
+    assert files[:3] == ["gh", "api", "--paginate"]
+    assert files[3].startswith("repos/{owner}/{repo}/pulls/323/files")
+
+
+@pytest.mark.parametrize(
+    "pr",
+    [LONG_PR | {"changedFiles": 1}, LONG_PR | {"isCrossRepository": True}],
+    ids=["complete-list", "fork"],
+)
+def test_open_pr_paths_asks_once(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, pr: dict[str, object]
+) -> None:
+    calls = _gh_lists(monkeypatch, pr)
+
+    open_pr_paths(tmp_path)
+
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("pr", "code"), [(LONG_PR, 1), (LONG_PR | {"number": None}, 0)]
+)
+def test_a_cut_file_list_that_cannot_be_completed_raises(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    pr: dict[str, object],
+    code: int,
+) -> None:
+    _gh_lists(monkeypatch, pr, files_code=code)
+
+    with pytest.raises(GitHubError):
+        open_pr_paths(tmp_path)
