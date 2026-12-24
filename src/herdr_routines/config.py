@@ -193,11 +193,6 @@ DEFAULT_MAX_AGE_S = 3600
 # is generous on purpose — it only ever applies to an explicit `prune reports --yes`.
 DEFAULT_REPORTS_MAX_AGE_DAYS = 90
 
-# `history_max_bytes` under this would rotate on essentially every tick (a 5-minute tick
-# appending a handful of lines per run crosses 1 MiB in well under a day). A soft
-# `validate` warning, not a load error — same posture as the $ROUTINE_REPORT checks.
-TINY_HISTORY_MAX_BYTES = 1_048_576  # 1 MiB
-
 # The GitHub logins whose review feedback an unattended agent may act on when
 # `trusted_review_authors:` is absent. Copilot's PR reviewer posts as this login (a `Bot`
 # whose `authorAssociation` is `NONE`, so the login is the only usable signal). The

@@ -11,7 +11,6 @@ import argparse
 import importlib.metadata
 import json
 import os
-import re
 import subprocess
 import sys
 from collections.abc import Callable
@@ -25,7 +24,6 @@ import herdr_routines
 from herdr_routines import gc, reports_prune, tick
 from herdr_routines.config import (
     DEFAULT_REPORTS_MAX_AGE_DAYS,
-    TINY_HISTORY_MAX_BYTES,
     Job,
     RoutinesConfig,
     default_config_path,
@@ -57,7 +55,6 @@ from herdr_routines.history import (
 from herdr_routines.host_drift import check_host, format_findings
 from herdr_routines.issue_refinement import (
     apply_roadmap_pointer,
-    job_is_opencode_only,
     run_check_issue,
     run_loop_check,
     run_next_issue_id,
@@ -91,7 +88,6 @@ from herdr_routines.reports_prune import (
     prune_reports,
     prune_rolled_history,
 )
-from herdr_routines.repos import is_repo_less
 from herdr_routines.review_scan import (
     Candidate,
     Classification,
@@ -108,7 +104,6 @@ from herdr_routines.schedule import (
     decide,
     is_stale,
     open_run,
-    tick_budget_ms,
 )
 from herdr_routines.scheduled import build_scheduled_rows, render_scheduled
 from herdr_routines.self_update import default_state_path, run_self_update
@@ -121,6 +116,7 @@ from herdr_routines.telegram_spawn import (
 )
 from herdr_routines.tick import default_lock_path, run_tick
 from herdr_routines.tmp_hygiene import reap_tmp
+from herdr_routines.validate import check_config
 
 log = get_logger(__name__)
 
@@ -874,71 +870,6 @@ def _cmd_history(args: argparse.Namespace) -> int:
     return 0
 
 
-# Margin added on top of the largest job's timeout_ms when checking the systemd service unit's
-# TimeoutStartSec — see docs/plan-v1.md §3 on why TimeoutStartSec must never be `infinity`.
-SYSTEMD_TIMEOUT_MARGIN_SECONDS = 300
-
-_TIMEOUT_START_SEC_RE = re.compile(
-    r"^TimeoutStartSec=(?P<value>\S.*?)\s*$", re.MULTILINE
-)
-
-# systemd.time(7) unit suffixes, in seconds. A bare number with no suffix means seconds.
-_SYSTEMD_TIME_UNIT_SECONDS = {
-    "us": 0.000001,
-    "usec": 0.000001,
-    "ms": 0.001,
-    "msec": 0.001,
-    "s": 1.0,
-    "sec": 1.0,
-    "secs": 1.0,
-    "second": 1.0,
-    "seconds": 1.0,
-    "m": 60.0,
-    "min": 60.0,
-    "mins": 60.0,
-    "minute": 60.0,
-    "minutes": 60.0,
-    "h": 3600.0,
-    "hr": 3600.0,
-    "hrs": 3600.0,
-    "hour": 3600.0,
-    "hours": 3600.0,
-    "d": 86400.0,
-    "day": 86400.0,
-    "days": 86400.0,
-    "w": 604800.0,
-    "week": 604800.0,
-    "weeks": 604800.0,
-}
-
-_TIME_SPAN_TOKEN_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([a-zA-Z]*)")
-
-
-def _parse_systemd_seconds(value: str) -> float | None:
-    """Parse a systemd.time(7) span (e.g. "3000", "50min", "1h 30min") into seconds, or None
-    if it doesn't match the grammar we support."""
-    value = value.strip()
-    if re.fullmatch(r"\d+", value):
-        return float(value)
-
-    total = 0.0
-    pos = 0
-    matched_any = False
-    for m in _TIME_SPAN_TOKEN_RE.finditer(value):
-        if m.start() != pos:
-            return None
-        number, unit = m.groups()
-        unit = unit.lower()
-        if unit not in _SYSTEMD_TIME_UNIT_SECONDS:
-            return None
-        total += float(number) * _SYSTEMD_TIME_UNIT_SECONDS[unit]
-        matched_any = True
-        pos = m.end()
-    if not matched_any or pos != len(value):
-        return None
-    return total
-
-
 def _cmd_validate(args: argparse.Namespace) -> int:
     path = args.config or default_config_path()
     try:
@@ -947,206 +878,15 @@ def _cmd_validate(args: argparse.Namespace) -> int:
         print(f"error: {e}", file=sys.stderr)
         return 1
 
-    problems: list[str] = []
-    warnings: list[str] = []
-
-    # Per-file errors from directory loader (jobs.d/ layout).
-    problems.extend(config.errors)
-
-    for job in config.jobs:
-        # Triggers (issue 075): a job that nothing fires, or one `/job` can never reach.
-        if job.cron is None and job.trigger_event is None and not job.request:
-            warnings.append(
-                f"{job.name}: no trigger (cron, event or request): it never runs on "
-                "its own; only `herdr-routines run` reaches it"
-            )
-        if job.request and not job.enabled:
-            warnings.append(
-                f"{job.name}: request: true but enabled: false: /job refuses it, so "
-                "it can never run"
-            )
-        if is_repo_less(job):
-            # kind: review has no single checkout: `repo` is the managed base dir, and
-            # per-repo checkouts are created lazily at tick time. Nothing on disk to
-            # validate here.
-            pass
-        elif job.repository is not None:
-            # Repository jobs: skip existence/.git errors, warn if not yet cloned
-            if not job.repo.exists():
-                warnings.append(
-                    f"{job.name}: repository job not yet cloned: {job.repo}"
-                )
-        else:
-            if not job.repo.exists():
-                problems.append(f"{job.name}: repo path does not exist: {job.repo}")
-            elif (job.workspace == "worktree" or job.kind == "pipeline") and not (
-                job.repo / ".git"
-            ).exists():
-                # `workspace: worktree` calls `herdr worktree create --cwd <repo>`, which creates a
-                # *new* linked worktree elsewhere (under ~/.herdr/worktrees/) from whatever `repo`
-                # is — confirmed empirically against a live herdr server: a plain clone (`.git` a
-                # directory) works exactly like an already-linked worktree (`.git` a file) here.
-                # `repo` just needs to be a git repo at all, either shape. `workspace:` doesn't
-                # apply to kind: pipeline (config.py rejects it explicitly), but its `repo` is
-                # still always the plain parent clone the orchestrator branches its own worktree
-                # from — checked the same way regardless of the (unused, possibly
-                # defaults.yaml-inherited) `job.workspace` value.
-                problems.append(
-                    f"{job.name}: repo is not a git repository (no .git): {job.repo}"
-                )
-        if job.kind == "pipeline":
-            if (
-                job.prompt_file is not None
-                and not (job.repo / job.prompt_file).exists()
-            ):
-                problems.append(
-                    f"{job.name}: prompt_file does not exist: {job.repo / job.prompt_file}"
-                )
-        elif (
-            job.enabled
-            # gated and audit jobs inject their own prompts when `prompt` is empty; an
-            # audit's verdict is its manifest, not $ROUTINE_REPORT. (A `kind: review` job
-            # loads with the engine review prompt, which does name it.)
-            and job.kind not in ("gated", "audit")
-            and (job.prompt is None or "$ROUTINE_REPORT" not in job.prompt)
-        ):
-            # A run only settles as "done" when the report file exists and is non-empty (see
-            # runner.execute_run's no_report check); the agent only writes it if the prompt
-            # asks. A prompt that never mentions the placeholder can never succeed. Empty
-            # prompts are diagnosed separately — they fail earlier as agent_prompt_failed
-            # (config.py:87 defaults omitted prompt to ""), not no_report.
-            if job.prompt is None or not job.prompt.strip():
-                warnings.append(
-                    f"{job.name}: prompt is empty — the run will fail before "
-                    f"$ROUTINE_REPORT can be written; set a prompt that tells the "
-                    f"agent to write its summary there"
-                )
-            else:
-                warnings.append(
-                    f"{job.name}: prompt never mentions $ROUTINE_REPORT — the run will always "
-                    f"fail with no_report; tell the agent to write its summary there"
-                )
-
-    # Issue 071: a `verify` the job inherited but its kind does not honor would otherwise
-    # be dropped without a word; and a prompt that runs /code-review with no
-    # `review_posted` gate is done on the agent's word, the #839 incident.
-    for job in config.jobs:
-        if job.ignored_pick:
-            warnings.append(
-                f"{job.name}: inherits pick from defaults but kind {job.kind} does "
-                f"not honor it (issue 073)"
-            )
-        if job.ignored_verify:
-            warnings.append(
-                f"{job.name}: inherits verify from defaults but kind {job.kind} does "
-                f"not honor it yet (issue 071 phase A)"
-            )
-        if (
-            job.enabled
-            and job.kind == "routine"
-            and job.prompt is not None
-            and "/code-review" in job.prompt
-            and "review_posted" not in job.verify
-        ):
-            warnings.append(
-                f"{job.name}: prompt runs /code-review but verify lacks review_posted — "
-                f"the run is done on the agent's word (issue 071)"
-            )
-
-    # Issue 029: the issue-refinement job is opencode only, no Claude. Keyed on the
-    # prompt running the refinement selector rather than on the job name, so a
-    # renamed or copied refinement job is still covered. Soft, like the checks above.
-    for job in config.jobs:
-        if (
-            job.enabled
-            and job.prompt is not None
-            and "herdr-routines refine-issue" in job.prompt
-            and not job_is_opencode_only(
-                {
-                    "agent_kind": job.agent_kind,
-                    "model": job.model,
-                    "fallback_model": job.fallback_model,
-                }
-            )
-        ):
-            warnings.append(
-                f"{job.name}: runs `herdr-routines refine-issue` but is not opencode-only "
-                f"(agent_kind={job.agent_kind}, model={job.model}, "
-                f"fallback_model={job.fallback_model}) — issue 029 keeps the "
-                f"issue-refinement job off Claude"
-            )
-
-    # Soft, exit-code-unchanged, same posture as the $ROUTINE_REPORT checks above: a
-    # threshold this small is almost certainly a typo or a test, but rotation is
-    # non-destructive (it renames, never deletes) so a bad value costs file churn, not data.
-    if (
-        config.retention.history_max_bytes is not None
-        and config.retention.history_max_bytes < TINY_HISTORY_MAX_BYTES
-    ):
-        warnings.append(
-            f"retention.history_max_bytes is {config.retention.history_max_bytes} bytes, "
-            f"below 1 MiB — history.jsonl will roll on essentially every tick; "
-            f"expect a new history-<timestamp>.jsonl per tick"
-        )
-
-    problems += _check_systemd_timeout(config, args.systemd_unit)
-
-    for w in warnings:
-        print(f"warning: {w}", file=sys.stderr)
-
-    if problems:
-        for p in problems:
-            print(f"error: {p}", file=sys.stderr)
+    findings = check_config(config, systemd_unit=args.systemd_unit)
+    for finding in findings:
+        print(f"{finding.severity}: {finding.message}", file=sys.stderr)
+    if any(finding.severity == "error" for finding in findings):
         return 1
 
+    # `self-update` parses this line for the job count.
     print(f"ok: {len(config.jobs)} job(s) valid")
     return 0
-
-
-def _check_systemd_timeout(config: RoutinesConfig, unit_path: Path) -> list[str]:
-    """If the systemd service unit exists, make sure its TimeoutStartSec covers a tick running
-    every enabled job sequentially in the worst case — a unit with too small a value (or the
-    tempting `infinity`) can leave a wedged tick blocking every future run forever. Silently
-    skipped if the unit file isn't found, since `validate` is also usable before deployment
-    exists."""
-    enabled_jobs = [job for job in config.jobs if job.enabled]
-    if not enabled_jobs or not unit_path.exists():
-        return []
-
-    directive_lines = [
-        line
-        for line in unit_path.read_text().splitlines()
-        if not line.lstrip().startswith("#")
-    ]
-    text = "\n".join(directive_lines)
-
-    if re.search(r"^TimeoutStartSec=infinity\s*$", text, re.MULTILINE):
-        return [
-            f"{unit_path}: TimeoutStartSec=infinity is a trap — see docs/plan-v1.md §3"
-        ]
-
-    match = _TIMEOUT_START_SEC_RE.search(text)
-    if match is None:
-        return [f"{unit_path}: no TimeoutStartSec= line found"]
-
-    unit_timeout_s = _parse_systemd_seconds(match.group("value"))
-    if unit_timeout_s is None:
-        return [
-            f"{unit_path}: could not parse TimeoutStartSec={match.group('value')!r}"
-        ]
-
-    # A tick runs every due job sequentially in one service invocation, so the worst case is
-    # every enabled job being due at once.
-    total_job_seconds = sum(tick_budget_ms(job) for job in enabled_jobs) / 1000
-    required_s = total_job_seconds + SYSTEMD_TIMEOUT_MARGIN_SECONDS
-    if unit_timeout_s < required_s:
-        message = (
-            f"{unit_path}: TimeoutStartSec={unit_timeout_s:.0f} is less than the sum of every "
-            f"enabled job's start+run timeout ({total_job_seconds:.0f}s, worst case for one "
-            f"tick) plus {SYSTEMD_TIMEOUT_MARGIN_SECONDS}s margin = {required_s:.0f}s — bump it"
-        )
-        return [message]
-    return []
 
 
 # What a refused `run` / `/job` tells the operator, per `tick.DispatchRefusal` (issue 079).
