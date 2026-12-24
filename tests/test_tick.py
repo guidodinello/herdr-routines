@@ -13,7 +13,7 @@ import pytest
 
 from herdr_routines import pipeline_watchdog
 from herdr_routines import tick as tick_module
-from herdr_routines.auto_fix import attempt_count_for_pr
+from herdr_routines.auto_fix import GithubEvent, attempt_count_for_pr
 from herdr_routines.config import (
     PIPELINE_CATCH_UP_MINUTES,
     GateCheck,
@@ -3916,6 +3916,43 @@ def test_base_quota_wall_is_not_an_attempt_and_starts_a_wait(
     green.write_text("")
     assert world.tick(113) == "a: done (gate passed)"
     assert world.last()["gate"] == "passed"
+
+
+def test_a_poll_row_does_not_end_the_quota_streak(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each event-fired run is preceded by its poll's own `done` row."""
+    client = _BaseWorkerClient(ending="quota")
+    world = _BaseGateWorld(
+        tmp_path,
+        monkeypatch,
+        client,
+        agent_kind="opencode",
+        cron=None,
+        trigger_event=GateCheck(
+            kind="github_event", query="prs:labels", repo="o/r", match={"label": "go"}
+        ),
+    )
+    events = [_labelled("evt-1")]
+    patch_dispatch(monkeypatch, "poll_github_event", lambda gh, **kw: list(events))
+
+    world.tick(1)
+    events.append(_labelled("evt-2"))
+    world.tick(61)  # past the wait
+
+    assert len(client.started) == 2
+    assert len(client.notifications) == 1, "a second wall in a row is silent"
+
+
+def _labelled(event_id: str) -> GithubEvent:
+    return GithubEvent(
+        event_id=event_id,
+        number=1,
+        title="t",
+        head_ref=None,
+        label="go",
+        payload={},
+    )
 
 
 def test_blocked_base_fix_worker_is_blocked_everywhere(

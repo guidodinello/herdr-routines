@@ -11,7 +11,7 @@ aggregate report.
 
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 from logger import get_logger
@@ -220,8 +220,10 @@ def cap_candidates(
 ) -> tuple[list[Candidate], list[Candidate]]:
     """Keep the first *max_workers* candidates; the rest are ``over_cap``.
 
-    Candidates arrive oldest-first, with those that hit a quota wall moved back, so the
-    cap starves the newest, never the backlog."""
+    Candidates arrive oldest-first, with those that hit a quota wall in the last day moved
+    back, so the cap starves the newest, never the backlog. A walled one is behind the
+    others for a day at most; one that keeps matching then holds them back for one wait a
+    day, or on every run of a job that runs no more than once a day."""
     kept = list(candidates[:max_workers])
     over = [replace(c, skip_reason="over_cap") for c in candidates[max_workers:]]
     return kept, over
@@ -257,6 +259,7 @@ def classify_review_candidates(
     history_path: Path,
     trusted_authors: frozenset[str],
     limit: int = REVIEW_SEARCH_MAX_RESULTS,
+    now: datetime | None = None,
 ) -> Classification | None:
     """Run the whole selector pipeline once and return its pre-dispatch verdicts.
 
@@ -292,7 +295,9 @@ def classify_review_candidates(
         (cand, cand.skip_reason or "max_attempts_exceeded") for cand in budget_skipped
     )
 
-    walls = last_quota_walls(history_path, job.name, field="target_key")
+    walls = last_quota_walls(
+        history_path, job.name, field="target_key", now=now or datetime.now(UTC)
+    )
     budgeted = sorted(budgeted, key=lambda c: walls[c.target_key])
 
     window = budgeted[: job.max_targets_per_run]

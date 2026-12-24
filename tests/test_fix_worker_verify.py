@@ -859,6 +859,18 @@ def test_a_walled_pr_lets_the_next_one_go_first(
     assert _pr_numbers(world.client)[1] == 202
 
 
+def test_a_wall_more_than_a_day_old_no_longer_holds_its_pr_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _opencode_world(tmp_path, monkeypatch, numbers=(201, 202))
+    world.client.marker_on = {201}
+
+    world.tick()
+    world.tick(25 * 60)
+
+    assert _pr_numbers(world.client)[:2] == [201, 201]
+
+
 def test_two_prs_that_always_match_do_not_starve_the_third(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

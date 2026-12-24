@@ -389,7 +389,7 @@ def _process_event_target(
         candidates.append(event)
 
     # A walled event goes to the back, so a false match cannot hold back the others.
-    walls = last_quota_walls(history_path, job.name, field="event_id")
+    walls = last_quota_walls(history_path, job.name, field="event_id", now=now)
     candidates.sort(key=lambda event: walls[event.event_id])
 
     wait_until = quota_wait_until(history_path, job.name, now=now)

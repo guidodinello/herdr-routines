@@ -741,6 +741,46 @@ def test_review_flow_lets_the_others_go_before_a_walled_target(
     )
 
 
+def test_review_flow_forgets_a_wall_after_a_day(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    walled = {"now": True}
+
+    def on_prompt(text: str) -> None:
+        if walled["now"] and "acme/widgets#1" in text:
+            raise PromptWatchdogKilled(
+                "failure marker matched",
+                marker="Free usage exceeded",
+                screen_text="Error: Free usage exceeded",
+            )
+        _mark_posted(env.gh)(text)
+
+    env = _review_env(
+        tmp_path,
+        monkeypatch,
+        prs=(
+            _pr(1, created_at="2026-10-01T00:00:00Z"),
+            _pr(2, created_at="2026-10-02T00:00:00Z"),
+        ),
+        client=lambda _gh: ReviewHerdrClient(on_prompt=on_prompt),
+        max_workers_per_tick=1,
+    )
+
+    env.run()
+    walled["now"] = False
+    tick._process_job(
+        env.job,
+        env.history,
+        client=env.client,  # type: ignore[arg-type]
+        now=NOW + timedelta(hours=25),
+    )
+
+    # The walled target is the oldest again, so it is first under the cap.
+    assert [r.extra["target_key"] for r in env.target_records()[1:] if r.extra] == [
+        "acme/widgets#1"
+    ]
+
+
 def test_review_target_with_a_live_agent_is_skipped_not_redispatched(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

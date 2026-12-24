@@ -228,7 +228,7 @@ def _process_pr_target(
         no_worker.append((row, (title, "max_attempts_exceeded")))
 
     # A walled PR goes to the back, so a false match cannot hold back the others.
-    walls = last_quota_walls(history_path, job.name, field="pr_number")
+    walls = last_quota_walls(history_path, job.name, field="pr_number", now=now)
     unspent.sort(key=lambda item: walls[item[0].pr.number])
 
     failed_count = 0

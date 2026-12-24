@@ -172,6 +172,7 @@ def _run_routine_targets(
             gh=gh,
             trusted_review_authors=trusted_review_authors,
             history_path=history_path,
+            now=now,
         )
     )
     if isinstance(selected, SelectorFailed):
@@ -183,7 +184,7 @@ def _run_routine_targets(
     # Pre-dispatch rows come from the selector; post-dispatch dispositions are appended below.
     rows: list[tuple[Candidate, str]] = list(selected.rows)
     # By repo name, oldest first within a repo, with the walled targets moved back.
-    walls = last_quota_walls(history_path, job.name, field="target_key")
+    walls = last_quota_walls(history_path, job.name, field="target_key", now=now)
     queue = sorted(selected.dispatchable, key=lambda c: (walls[c.target_key], c.repo))
 
     own_repo = _own_repo(job)

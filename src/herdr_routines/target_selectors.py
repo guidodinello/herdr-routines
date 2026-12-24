@@ -18,6 +18,7 @@ timeout. The one non-gh call is the local `git remote get-url origin` lookup.
 import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
@@ -57,6 +58,8 @@ class SelectorContext:
     trusted_review_authors: tuple[str, ...]
     # The attempt budget of `my_open_prs` reads the job's own history.
     history_path: Path | None = None
+    # The dispatch's clock, for the age of a quota wall; None is the current time.
+    now: datetime | None = None
 
 
 # The closed set of `reason` values a failed selector run may record.
@@ -228,6 +231,7 @@ def my_open_prs(ctx: SelectorContext) -> Classification:
         trusted_authors=effective_trusted_authors(
             ctx.trusted_review_authors, viewer_login=login
         ),
+        now=ctx.now,
     )
     if classification is None:
         raise SelectorError("search_failed", "the PR search failed")

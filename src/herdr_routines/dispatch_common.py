@@ -15,6 +15,7 @@ from logger import get_logger
 
 from herdr_routines import verify
 from herdr_routines.auto_fix import (
+    QUOTA_WALL_MEMORY,
     build_audit_agent_name,
     build_gate_worker_agent_name,
     build_pr_agent_name,
@@ -52,8 +53,6 @@ NotifyKind = Literal["progress", "success", "failure", "finding"]
 QUOTA_WAIT = timedelta(minutes=55)
 # Not `quota_exhausted`, or each skipped run would renew the wait.
 QUOTA_WAIT_REASON: Final = "quota_wait"
-# How long a streak of quota walls stays quiet after it notified.
-QUOTA_RENOTIFY = timedelta(hours=24)
 
 
 @dataclass(frozen=True, slots=True)
@@ -188,7 +187,8 @@ def quota_wait_until(
 ) -> datetime | None:
     """Until when the job starts no worker because of its latest quota wall, or None.
     Rows are stamped with the dispatch start, so a wall hit late in a long run gives a
-    shorter wait."""
+    shorter wait. A later success does not end it, because a `done` row does not say
+    whether an agent ran."""
     for record in reversed(read_job(history_path, job_name)):
         extra = record.extra or {}
         if record.state == "failed" and extra.get("reason") == "quota_exhausted":
@@ -202,10 +202,11 @@ def quota_already_reported(
 ) -> bool:
     """Whether a quota wall hit by run `run_id` is already covered by a notification.
 
-    Walls in consecutive finished runs are one streak: skips and waits do not break it,
-    any other finished run does. Its first wall notifies, then the first one in each
-    following `QUOTA_RENOTIFY`, so a job that keeps matching does not go quiet. A wall in
-    a run a person asked for always notifies, and the quiet time starts again from it."""
+    Walls in consecutive finished runs are one streak: skips, waits and event polls do
+    not break it, any other finished run does. Its first wall notifies, then the first one
+    in each following `QUOTA_WALL_MEMORY`, so a job that keeps matching does not go quiet.
+    A wall in a run a person asked for always notifies, and the quiet time starts again
+    from it."""
     records = read_job(history_path, job_name)
     asked = {
         r.run_id
@@ -219,17 +220,18 @@ def quota_already_reported(
     }
     notified: datetime | None = None
     for record in records:
-        if record.state not in ("done", "failed") or record.run_id == run_id:
+        # A row without a run_id is an event poll, not a run.
+        if record.state not in ("done", "failed") or record.run_id in (None, run_id):
             continue
         if record.run_id not in walled:
             notified = None
         elif (
             notified is None
             or record.run_id in asked
-            or record.ts - notified >= QUOTA_RENOTIFY
+            or record.ts - notified >= QUOTA_WALL_MEMORY
         ):
             notified = record.ts
-    return notified is not None and now - notified < QUOTA_RENOTIFY
+    return notified is not None and now - notified < QUOTA_WALL_MEMORY
 
 
 def quota_note(now: datetime) -> str:
