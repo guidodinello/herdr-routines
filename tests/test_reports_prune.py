@@ -259,6 +259,7 @@ _EXPECTED_DELETERS = {
     "gc.py",
     "pipeline_prepare.py",
     "pipeline_run.py",
+    "pipeline_state.py",
     "reports_prune.py",
     "repos.py",
     "runner.py",
