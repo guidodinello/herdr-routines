@@ -93,13 +93,31 @@ def pending_retry(records: list[HistoryRecord]) -> PendingRetry | None:
     return pending
 
 
+def dispatched_occurrence(records: list[HistoryRecord], run_id: str) -> Occurrence:
+    """Rebuild, from its history, the occurrence a later tick is reconciling.
+
+    The launch is the *first* `running` record of the run: a watchdog resume appends a
+    later one under the same `run_id` without `trigger` or `attempt`. A record with no
+    `trigger` predates issue 075 and was started by cron."""
+    launch = next(r for r in records if r.state == "running" and r.run_id == run_id)
+    extra = launch.extra or {}
+    trigger = extra.get("trigger")
+    occurrence_extra = HistoryExtra(
+        trigger=trigger if isinstance(trigger, str) else TRIGGER_CRON
+    )
+    attempt = extra.get("attempt")
+    if isinstance(attempt, int):
+        occurrence_extra["attempt"] = attempt
+    return Occurrence(run_id, occurrence_extra)
+
+
 def retry_decision(
     pending: PendingRetry, *, cron: str | None, timezone: str, now: datetime
 ) -> RetryDecision:
     """Whether a pending retry is due now, superseded by the next cron fire, or waiting."""
     if cron is not None:
         next_fire = next_occurrence_after(cron, timezone, pending.failed_at)
-        if next_fire <= pending.due_at and next_fire <= now:
+        if next_fire <= now:
             return "drop"
     if now >= pending.due_at:
         return "due"

@@ -91,6 +91,7 @@ from herdr_routines.repos import (
 )
 from herdr_routines.retry import (
     RETRY_DROPPED_REASON,
+    dispatched_occurrence,
     pending_retry,
     retry_decision,
     retry_occurrence,
@@ -914,22 +915,34 @@ _SCHEDULABLE_TRIGGERS: Final = frozenset({TRIGGER_CRON, TRIGGER_EVENT})
 
 
 def _maybe_schedule_retry(job: Job, history_path: Path, occ: Occurrence) -> None:
+    """Write the marker for the next attempt if `occ` failed with a retryable reason.
+
+    The retry number comes from the occurrence, not from the failed record: only a routine
+    records it there, and on a gated record `attempt` counts fix attempts on a PR."""
     if job.retry_attempts <= 0 or job.retry_on is None:
         return
     trigger = occ.extra.get("trigger")
     if not isinstance(trigger, str) or trigger not in _SCHEDULABLE_TRIGGERS:
         return
     records = read_job(history_path, job.name)
-    failed = next((r for r in reversed(records) if r.state in TERMINAL_STATES), None)
-    if failed is None or failed.state != "failed" or failed.run_id is None:
+    # A `running` record on top means the run is still open (a pipeline launch), so an
+    # earlier failure is not this occurrence's.
+    failed = next(
+        (
+            r
+            for r in reversed(records)
+            if r.run_id is not None
+            and (r.state == "running" or r.state in TERMINAL_STATES)
+        ),
+        None,
+    )
+    if failed is None or failed.state != "failed":
         return
-    extra = failed.extra or {}
-    reason = extra.get("reason")
-    attempt = extra.get("attempt", 0)
+    reason = (failed.extra or {}).get("reason")
+    attempt = occ.extra.get("attempt", 0)
     if (
         not isinstance(reason, str)
         or reason not in job.retry_on
-        or not isinstance(attempt, int)
         or attempt >= job.retry_attempts
         or pending_retry(records) is not None
     ):
@@ -1479,7 +1492,9 @@ def _decide_pipeline_job(
             _maybe_schedule_retry(
                 job,
                 history_path,
-                Occurrence(open_run.run_id, HistoryExtra(trigger=TRIGGER_CRON)),
+                dispatched_occurrence(
+                    read_job(history_path, job.name), open_run.run_id
+                ),
             )
 
             # No run-level fallback_model relaunch, unlike the routine-job path: a quota

@@ -1,7 +1,7 @@
 ---
 id: "104"
 title: "`retry_attempts` only caps retries for routines"
-status: in-progress
+status: done
 priority: high
 area: scheduler
 ---
@@ -46,3 +46,8 @@ second attempt succeeds.
 ## Log
 
 - **2026-12-24**: filed from the architecture review of `b774ebb`.
+- **2026-12-24**: fixed. The retry number comes from the dispatched occurrence; a pipeline reads it,
+  and its trigger, from the launch's `running` record (the first one for the run, since a watchdog
+  resume writes neither). Beyond the description: a pending retry is now dropped once the next cron
+  fire has passed, even one that came after the retry was due (host off, agent or checkout busy), so
+  it never takes that occurrence's place.

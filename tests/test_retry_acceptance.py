@@ -7,6 +7,7 @@ import inspect
 import sys
 import warnings
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -29,6 +30,7 @@ from herdr_routines.history import (
     TRIGGER_REQUEST,
     HistoryExtra,
     HistoryRecord,
+    append,
     read_job,
 )
 from herdr_routines.runner import RunOutcome
@@ -51,6 +53,7 @@ from tests.test_tick import (
     make_job,
     make_pipeline_job,
 )
+from tests.test_triggers import EVENT_CHECK, _event, _poll_returns
 
 TICK_INTERVAL = timedelta(minutes=5)
 REGISTER_AT = datetime(2026, 1, 1, 4, 59, tzinfo=UTC)
@@ -245,12 +248,8 @@ def _audit_script(tmp_path: Path) -> str:
     return f"{sys.executable} {script}"
 
 
-def _run_sync_kind_retry(
-    kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("HERDR_PLUGIN_STATE_DIR", str(tmp_path / "state"))
-    history_path = tmp_path / "state" / "history.jsonl"
-
+def _sync_kind_job(kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Job:
+    """A daily job of `kind` with one retry on a sync failure, ready to be ticked."""
     if kind == "routine":
         job = make_job(
             tmp_path,
@@ -328,6 +327,15 @@ def _run_sync_kind_retry(
         raise AssertionError(f"unknown kind {kind}")
 
     assert repo.exists()
+    return job
+
+
+def _run_sync_kind_retry(
+    kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HERDR_PLUGIN_STATE_DIR", str(tmp_path / "state"))
+    history_path = tmp_path / "state" / "history.jsonl"
+    job = _sync_kind_job(kind, tmp_path, monkeypatch)
 
     def _fail_only_before_first_failure(job: Job) -> Path:
         if any(r.state == "failed" for r in read_job(history_path, job.name)):
@@ -367,9 +375,14 @@ def _run_sync_kind_retry(
     )
 
 
-def _run_pipeline_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("HERDR_PLUGIN_STATE_DIR", str(tmp_path / "state"))
-    history_path = tmp_path / "state" / "history.jsonl"
+def _pipeline_job(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    report: str | None = None,
+) -> tuple[Job, list[list[str]]]:
+    """A daily pipeline job with one retry on a sync failure, and the list its launches
+    are recorded in. `report`, if given, is what every launch writes as its report."""
     job = make_pipeline_job(
         tmp_path,
         cron="0 5 * * *",
@@ -377,8 +390,6 @@ def _run_pipeline_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
         retry_on=("clone_failed", "repo_sync_failed"),
     )
     (job.repo / ".git").mkdir(parents=True, exist_ok=True)
-    config = RoutinesConfig(jobs=(job,))
-    client = FakePipelineClient()
     patch_dispatch(monkeypatch, "ensure_repo", lambda job: job.repo)
     patch_dispatch(monkeypatch, "pipeline_unit_active", lambda run_id: False)
     patch_dispatch(
@@ -392,9 +403,22 @@ def _run_pipeline_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
         argv: list[str], *, timeout_s: float = 30.0
     ) -> tuple[int, str, str]:
         launches.append(argv)
+        if report is not None:
+            path = Path(argv[argv.index("--report") + 1])
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(report)
         return 0, "", ""
 
     patch_dispatch(monkeypatch, "launch_pipeline", fake_launch)
+    return job, launches
+
+
+def _run_pipeline_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HERDR_PLUGIN_STATE_DIR", str(tmp_path / "state"))
+    history_path = tmp_path / "state" / "history.jsonl"
+    job, launches = _pipeline_job(tmp_path, monkeypatch)
+    config = RoutinesConfig(jobs=(job,))
+    client = FakePipelineClient()
 
     run_tick(config, history_path, client=client, now=REGISTER_AT)  # type: ignore[arg-type]
     run_tick(config, history_path, client=client, now=CRON_AT)  # type: ignore[arg-type]
@@ -955,3 +979,339 @@ def test_ci_green_with_retry_backoff_blocking_tests_run_first() -> None:
         assert position < first_non_blocking, (
             f"{name} must be defined before non-blocking tests"
         )
+
+
+# ---------------------------------------------------------------------------
+# Issue 104: `retry_attempts` caps every kind, not only `kind: routine`
+# ---------------------------------------------------------------------------
+
+DAILY_FIRES = (CRON_AT, CRON_AT + timedelta(days=1))
+REPORT_SYNC_FAILED = "## Outcome: failed (repo_sync_failed)\n"
+
+
+def _tick_every_interval(
+    job: Job, history_path: Path, client: Any, *, start: datetime, hours: int = 2
+) -> None:
+    config = RoutinesConfig(jobs=(job,))
+    at = start
+    while at <= start + timedelta(hours=hours):
+        run_tick(config, history_path, client=client, now=at)
+        at += TICK_INTERVAL
+
+
+def _tick_two_fires(job: Job, history_path: Path, client: Any) -> None:
+    """Register the job, then tick every five minutes for two hours from each of two
+    daily cron fires."""
+    run_tick(RoutinesConfig(jobs=(job,)), history_path, client=client, now=REGISTER_AT)
+    for fire in DAILY_FIRES:
+        _tick_every_interval(job, history_path, client, start=fire)
+
+
+def _failures_per_fire(records: list[HistoryRecord]) -> list[int]:
+    return [
+        sum(r.ts.date() == fire.date() for r in _failed(records))
+        for fire in DAILY_FIRES
+    ]
+
+
+def _marker_attempts(records: list[HistoryRecord]) -> list[object]:
+    return [(r.extra or {}).get("attempt") for r in _scheduled_retries(records)]
+
+
+def _append_resume_record(history_path: Path, job_name: str, *, at: datetime) -> None:
+    """Append the second `running` record a watchdog resume writes for an open run: the
+    same run_id, without the launch's `trigger` and `attempt`."""
+    launch = [r for r in read_job(history_path, job_name) if r.state == "running"][-1]
+    assert launch.run_id is not None
+    bare_run_id = launch.run_id.removeprefix(f"{job_name}-")
+    append(
+        history_path,
+        HistoryRecord.new(
+            ts=at,
+            job=job_name,
+            state="running",
+            run_id=launch.run_id,
+            extra=HistoryExtra(
+                pipeline_run_id=bare_run_id,
+                unit=f"herdr-pipeline-{bare_run_id}",
+                deadline_epoch=int(at.timestamp()) + 25_200,
+                resume_count=1,
+            ),
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "kind", ["routine", "audit", "gated-base", "gated-pr", "pipeline"]
+)
+def test_failure_that_never_clears_stops_at_the_retry_cap(
+    kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    history_path = tmp_path / "state" / "history.jsonl"
+    client: Any
+    if kind == "pipeline":
+        job, _ = _pipeline_job(tmp_path, monkeypatch)
+        client = FakePipelineClient()
+    else:
+        job = _sync_kind_job(kind, tmp_path, monkeypatch)
+        client = FakeClient(settle_status="idle")
+    job = replace(job, retry_attempts=2)
+    if kind.startswith("gated"):
+        # Out of the way, so only the retry cap can stop the runs.
+        job = replace(job, max_attempts_per_target=100)
+    _patch_ensure_repo(monkeypatch, _always_fail_ensure_repo)
+
+    _tick_two_fires(job, history_path, client)
+
+    records = read_job(history_path, job.name)
+    assert _failures_per_fire(records) == [3, 3]
+    assert _marker_attempts(records) == [1, 2, 1, 2]
+
+
+def test_pipeline_report_failure_stops_at_the_retry_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    history_path = tmp_path / "state" / "history.jsonl"
+    job, launches = _pipeline_job(tmp_path, monkeypatch, report=REPORT_SYNC_FAILED)
+    job = replace(job, retry_attempts=2)
+
+    _tick_two_fires(job, history_path, FakePipelineClient())
+
+    records = read_job(history_path, job.name)
+    assert len(launches) == 6
+    assert _failures_per_fire(records) == [3, 3]
+    assert _marker_attempts(records) == [1, 2, 1, 2]
+
+
+@pytest.mark.parametrize("resumed", [False, True], ids=["not-resumed", "resumed"])
+@pytest.mark.parametrize("trigger", [TRIGGER_MANUAL, TRIGGER_REQUEST])
+def test_pipeline_run_by_hand_that_fails_schedules_no_retry(
+    trigger: str, resumed: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    history_path = tmp_path / "state" / "history.jsonl"
+    job, _ = _pipeline_job(tmp_path, monkeypatch, report=REPORT_SYNC_FAILED)
+    config = RoutinesConfig(jobs=(job,))
+    client: Any = FakePipelineClient()
+    run_tick(config, history_path, client=client, now=CRON_AT - 4 * TICK_INTERVAL)
+
+    outcome = tick.dispatch_manual_occurrence(
+        job,
+        history_path,
+        Occurrence(f"{job.name}-20260101T045000Z", HistoryExtra(trigger=trigger)),
+        client=client,
+        now=CRON_AT - 2 * TICK_INTERVAL,
+    )
+    assert outcome.refusal is None
+    if resumed:
+        _append_resume_record(history_path, job.name, at=CRON_AT - 2 * TICK_INTERVAL)
+    run_tick(config, history_path, client=client, now=CRON_AT - TICK_INTERVAL)
+
+    records = read_job(history_path, job.name)
+    assert [(r.extra or {}).get("reason") for r in _failed(records)] == [
+        "repo_sync_failed"
+    ]
+    assert not _scheduled_retries(records)
+
+
+def test_resumed_pipeline_retry_keeps_its_place_under_the_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    history_path = tmp_path / "state" / "history.jsonl"
+    job, launches = _pipeline_job(tmp_path, monkeypatch, report=REPORT_SYNC_FAILED)
+    config = RoutinesConfig(jobs=(job,))
+    client: Any = FakePipelineClient()
+    run_tick(config, history_path, client=client, now=REGISTER_AT)
+    for step in range(3):
+        at = CRON_AT + step * TICK_INTERVAL
+        run_tick(config, history_path, client=client, now=at)
+    assert len(launches) == 2, "the one allowed retry did not launch"
+
+    _append_resume_record(history_path, job.name, at=CRON_AT + 2 * TICK_INTERVAL)
+    _tick_every_interval(
+        job, history_path, client, start=CRON_AT + 3 * TICK_INTERVAL, hours=1
+    )
+
+    assert len(launches) == 2
+    assert _marker_attempts(read_job(history_path, job.name)) == [1]
+
+
+def test_successful_pipeline_launch_ignores_an_earlier_failed_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    history_path = tmp_path / "state" / "history.jsonl"
+    job, _ = _pipeline_job(tmp_path, monkeypatch)
+    config = RoutinesConfig(jobs=(job,))
+    client: Any = FakePipelineClient()
+    noon = CRON_AT + timedelta(hours=7)
+    run_tick(config, history_path, client=client, now=noon)
+    _patch_ensure_repo(monkeypatch, _always_fail_ensure_repo)
+    tick.dispatch_manual_occurrence(
+        job,
+        history_path,
+        Occurrence(
+            f"{job.name}-20260101T120500Z", HistoryExtra(trigger=TRIGGER_MANUAL)
+        ),
+        client=client,
+        now=noon + TICK_INTERVAL,
+    )
+    assert _failed(read_job(history_path, job.name))
+
+    _patch_ensure_repo(monkeypatch, lambda job: job.repo)
+    run_tick(config, history_path, client=client, now=DAILY_FIRES[1])
+
+    records = read_job(history_path, job.name)
+    assert records[-1].state == "running", _states(records)
+    assert not _scheduled_retries(records)
+
+
+def test_retry_still_pending_at_the_next_cron_fire_is_dropped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The host is off between the failure and the next day's fire: the new occurrence
+    runs with its own retries instead of the old retry taking its place."""
+    history_path = tmp_path / "state" / "history.jsonl"
+    job = replace(_sync_kind_job("routine", tmp_path, monkeypatch), retry_attempts=2)
+    client: Any = FakeClient()
+    _patch_ensure_repo(monkeypatch, _always_fail_ensure_repo)
+    config = RoutinesConfig(jobs=(job,))
+    run_tick(config, history_path, client=client, now=REGISTER_AT)
+    run_tick(config, history_path, client=client, now=CRON_AT)
+
+    _tick_every_interval(job, history_path, client, start=DAILY_FIRES[1])
+
+    records = read_job(history_path, job.name)
+    dropped = [r for r in records if (r.extra or {}).get("reason") == "retry_dropped"]
+    assert len(dropped) == 1, _states(records)
+    assert _failures_per_fire(records) == [1, 3]
+    assert _marker_attempts(records) == [1, 1, 2]
+
+
+def test_pipeline_run_recorded_without_a_trigger_counts_as_cron(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A `running` record from before issue 075 carries no trigger."""
+    history_path = tmp_path / "state" / "history.jsonl"
+    job, _ = _pipeline_job(tmp_path, monkeypatch)
+    bare_run_id = "20260101T050000Z"
+    append(
+        history_path,
+        HistoryRecord.new(ts=REGISTER_AT, job=job.name, state="registered"),
+    )
+    append(
+        history_path,
+        HistoryRecord.new(
+            ts=CRON_AT,
+            job=job.name,
+            state="running",
+            run_id=f"{job.name}-{bare_run_id}",
+            extra=HistoryExtra(pipeline_run_id=bare_run_id),
+        ),
+    )
+    report_path = tmp_path / "state" / "reports" / f"pipeline-{bare_run_id}.md"
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(REPORT_SYNC_FAILED)
+
+    run_tick(
+        RoutinesConfig(jobs=(job,)),
+        history_path,
+        client=FakePipelineClient(),  # type: ignore[arg-type]
+        now=CRON_AT + TICK_INTERVAL,
+    )
+
+    markers = _scheduled_retries(read_job(history_path, job.name))
+    assert [(r.extra or {}).get("trigger") for r in markers] == [TRIGGER_CRON]
+
+
+class _BusyClient(FakeClient):
+    """Reports `agent` as live while it is set."""
+
+    agent: str | None = None
+
+    def agent_statuses(self) -> dict[str, str]:
+        return {} if self.agent is None else {self.agent: "working"}
+
+
+def test_retry_blocked_by_a_live_agent_keeps_its_attempt_number(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    history_path = tmp_path / "state" / "history.jsonl"
+    job = replace(_sync_kind_job("routine", tmp_path, monkeypatch), retry_attempts=2)
+    client: Any = _BusyClient()
+    _patch_ensure_repo(monkeypatch, _always_fail_ensure_repo)
+    config = RoutinesConfig(jobs=(job,))
+    run_tick(config, history_path, client=client, now=REGISTER_AT)
+    run_tick(config, history_path, client=client, now=CRON_AT)
+
+    client.agent = job.agent_name
+    for step in range(1, 4):
+        at = CRON_AT + step * TICK_INTERVAL
+        run_tick(config, history_path, client=client, now=at)
+    records = read_job(history_path, job.name)
+    assert [(r.extra or {}).get("reason") for r in records if r.state == "skipped"] == [
+        "agent_name_live"
+    ] * 3
+
+    client.agent = None
+    _tick_every_interval(job, history_path, client, start=CRON_AT + 4 * TICK_INTERVAL)
+
+    records = read_job(history_path, job.name)
+    assert len(_failed(records)) == 3, _states(records)
+    assert _marker_attempts(records) == [1, 2]
+
+
+def test_event_triggered_failure_stops_at_the_retry_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    history_path = tmp_path / "state" / "history.jsonl"
+    job = replace(
+        _sync_kind_job("routine", tmp_path, monkeypatch),
+        cron=None,
+        trigger_event=EVENT_CHECK,
+        retry_attempts=2,
+    )
+    _poll_returns(monkeypatch, [_event("evt-1")])
+    # The poll syncs the repo too and must succeed, so only the run's own sync fails.
+    patch_dispatch(monkeypatch, "ensure_repo", lambda job: job.repo)
+    monkeypatch.setattr("herdr_routines.runner.ensure_repo", _always_fail_ensure_repo)
+
+    _tick_every_interval(job, history_path, FakeClient(), start=REGISTER_AT)
+
+    records = read_job(history_path, job.name)
+    assert len(_failed(records)) == 3, _states(records)
+    assert _marker_attempts(records) == [1, 2]
+
+
+def test_failed_fallback_run_schedules_one_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The fallback_model run ends under its own run_id; that failure is the one retried."""
+    history_path = tmp_path / "state" / "history.jsonl"
+    job = make_job(
+        tmp_path,
+        name="fallback-fails",
+        cron="0 5 * * *",
+        workspace="root",
+        repo=_init_repo_with_branch(tmp_path, branch="unused"),
+        agent_kind="opencode",
+        model="primary-model",
+        fallback_model="fallback-model",
+        retry_attempts=1,
+        retry_on=("agent_prompt_failed",),
+    )
+    config = RoutinesConfig(jobs=(job,))
+    client: Any = FakeClient(
+        fail_at="agent_prompt_wait", quota_exhausted_for_model="primary-model"
+    )
+    _patch_ensure_repo(monkeypatch, lambda job: job.repo)
+
+    run_tick(config, history_path, client=client, now=REGISTER_AT)
+    run_tick(config, history_path, client=client, now=CRON_AT)
+
+    records = read_job(history_path, job.name)
+    failed = _failed(records)
+    assert [(r.extra or {}).get("reason") for r in failed] == [
+        "quota_exhausted",
+        "agent_prompt_failed",
+    ]
+    markers = _scheduled_retries(records)
+    assert [(r.extra or {}).get("retry_of") for r in markers] == [failed[1].run_id]
