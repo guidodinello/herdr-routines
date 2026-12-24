@@ -192,7 +192,6 @@ def _process_pr_target(
     # (PR number, worktree path, reason) of every dirty worktree left for a human.
     dirty_worktrees: list[tuple[int, str, str]] = []
     # The trees this run's own workers left dirty, which the closing message names.
-    left_behind: list[str] = []
     # The cap counts workers started, not PRs looked at.
     for position, (elig_pr, attempt) in enumerate(unspent):
         if wall is not None:
@@ -271,10 +270,7 @@ def _process_pr_target(
             wt = worker_outcome.worktree_path
             notice = None
             if not already_told_of_edits(history_path, job.name, wt):
-                notice = Notice(
-                    headline=f"PR #{elig_pr.pr.number} blocked",
-                    body=f"uncommitted changes in {wt}; rescue or discard by hand",
-                )
+                notice = _blocked_notice(elig_pr.pr.number, wt)
             run.progress(
                 PrRef(elig_pr.pr.number),
                 "skipped",
@@ -330,7 +326,6 @@ def _process_pr_target(
             and verify.has_uncommitted_changes(Path(tree))
         ):
             left = tree
-            left_behind.append(tree)
             dirty_worktrees.append((elig_pr.pr.number, tree, str(outcome_reason)))
 
         extra_record = HistoryExtra(
@@ -372,6 +367,9 @@ def _process_pr_target(
             outcome_state,
             facts=extra_record,
             edits_left_in=left,
+            # With the row: the row says the tree was told about, and the run may die
+            # before it ends.
+            notice=None if left is None else _blocked_notice(elig_pr.pr.number, left),
         )
 
         if outcome_state == "failed":
@@ -426,12 +424,10 @@ def _process_pr_target(
 
     if failed_count:
         body = f"{dispatched_count} dispatched, {skipped_count} skipped"
-        if left_behind:
-            body += f"; uncommitted changes kept at {', '.join(left_behind)}"
         if wall is not None:
             body += f"; {wall}; {quota_note(now)}"
         # A wall is the run's only quota failure, since it ends the dispatching.
-        walled_only = wall is not None and failed_count == 1 and not left_behind
+        walled_only = wall is not None and failed_count == 1
         notice = Notice(body=body, cause="quota_exhausted" if walled_only else None)
     else:
         # dispatched_count > 0 means the gate found eligible PRs and dispatched fix
@@ -457,6 +453,13 @@ def _process_pr_target(
         ),
         notice=notice,
         summary=summary,
+    )
+
+
+def _blocked_notice(number: int, tree: str) -> Notice:
+    return Notice(
+        headline=f"PR #{number} blocked",
+        body=f"uncommitted changes in {tree}; rescue or discard by hand",
     )
 
 

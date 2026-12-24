@@ -530,13 +530,12 @@ def test_dirty_worktree_after_settle_already_notified_stays_silent(
     world = World(tmp_path, monkeypatch, gh=FakeGh(), client=client)
 
     world.tick()
-    failed = [n for n in client.notifications if n[0].endswith("failed")]
-    assert len(failed) == 1
-    assert str(world.retained) in (failed[0][1] or "")
+    (note,) = client.blocked_notifications()
+    assert str(world.retained) in (note[1] or "")
 
     world.tick()
     assert world.last_pr_record().state == "skipped"
-    assert client.blocked_notifications() == []
+    assert client.blocked_notifications() == [note]
 
 
 def test_dirty_worktree_surfaced_in_babysit_report(
@@ -1007,8 +1006,10 @@ def test_a_walled_worker_that_left_edits_still_has_them_named(
     world.tick()
 
     assert _extra_of(world.last_pr_record())["reason"] == "quota_exhausted"
-    (note,) = world.wall_notifications()
-    assert f"uncommitted changes kept at {world.retained}" in (note[1] or "")
+    (note,) = world.client.blocked_notifications()
+    assert f"uncommitted changes in {world.retained}" in (note[1] or "")
+    (wall,) = world.wall_notifications()
+    assert str(world.retained) not in (wall[1] or "")
 
 
 @pytest.mark.parametrize(
@@ -1255,10 +1256,8 @@ def test_a_repeated_quota_wall_that_left_edits_still_names_the_tree(
 
     world.tick(56)
 
-    named = [
-        n for n in world.wall_notifications() if str(world.retained) in (n[1] or "")
-    ]
-    assert len(named) == 2
+    named = world.client.blocked_notifications()
+    assert [str(world.retained) in (n[1] or "") for n in named] == [True, True]
 
 
 def test_edits_left_by_a_worker_the_wall_killed_are_told_once(
@@ -1271,13 +1270,45 @@ def test_edits_left_by_a_worker_the_wall_killed_are_told_once(
 
     world.tick()
 
-    (wall,) = world.wall_notifications()
-    assert str(world.retained) in (wall[1] or "")
+    (note,) = world.client.blocked_notifications()
+    assert str(world.retained) in (note[1] or "")
 
     world.tick(56)
 
     assert world.last_pr_record().state == "skipped"
-    assert world.client.blocked_notifications() == []
+    assert world.client.blocked_notifications() == [note]
+
+
+def test_a_tree_is_named_as_soon_as_its_row_is_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run that dies on a later PR has no closing message, and the row already says the
+    tree was told about."""
+    world = World(
+        tmp_path,
+        monkeypatch,
+        gh=FakeGh(numbers=(201, 202)),
+        client=FakeWorkerClient(),
+        max_workers_per_tick=2,
+    )
+    world.client.endings = ["blocked"]
+    world.client.on_prompt = _dirty
+
+    def ensure_repo_until_a_worker_ran(job: Job) -> Path:
+        if world.client.prompts:
+            raise ValueError("dispatch blew up")
+        return job.repo
+
+    patch_dispatch(monkeypatch, "ensure_repo", ensure_repo_until_a_worker_ran)
+    world.tick()
+    tree = _extra_of(world.last_pr_record(201))["worktree_path"]
+    world.client.on_prompt = None
+    patch_dispatch(monkeypatch, "ensure_repo", lambda job: job.repo)
+    world.tick()
+
+    assert world.last_pr_record(201).state == "skipped"
+    (note,) = [n for n in world.client.notifications if tree in (n[1] or "")]
+    assert "PR #201 blocked" in note[0]
 
 
 def test_the_runs_final_row_names_its_report(
