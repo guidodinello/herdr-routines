@@ -338,6 +338,9 @@ considered met). One-liner index; full detail in the issue file.
 - **One rule for the state directory and for an agent's name** — the state directory is written out
   in eight modules, and the herdr client matches a pipeline agent's name on its own. →
   [`120`](docs/process/issues/120-one-rule-for-state-dir-and-agent-name.md)
+- **Fix attempts that never started an agent** — they use up a PR's or an event's budget, and not
+  counting them would repeat a permanent failure without end. →
+  [`121`](docs/process/issues/121-attempts-that-never-started-an-agent.md)
 - **What an event watermark was read with** — a job whose repository, `match` or trusted authors
   change takes no new baseline. →
   [`122`](docs/process/issues/122-event-watermark-does-not-record-how-it-was-read.md)
