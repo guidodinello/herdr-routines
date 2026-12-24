@@ -21,7 +21,7 @@ from herdr_routines.history import (
     append,
     read_job,
 )
-from herdr_routines.schedule import Due, decide
+from herdr_routines.schedule import Due, decide, open_run
 from herdr_routines.tick import run_tick
 from tests.dispatch_modules import patch_dispatch
 from tests.test_fix_worker_verify import (
@@ -369,6 +369,70 @@ def test_a_retry_that_raises_before_its_running_row_leaves_the_occurrence_owed(
     assert isinstance(decide(world.job, world.records(), now=now), Due)
     # The tick sends no message for this ending (issue 113).
     assert world.client.notifications == []
+
+
+def _b_starts(path: Path, job_name: str) -> None:
+    """Another dispatch of the same job writes its `running` row."""
+    append(
+        path,
+        HistoryRecord(
+            ts=datetime.now(UTC),
+            job=job_name,
+            state="running",
+            run_id="b",
+            extra={"trigger": "manual"},
+        ),
+    )
+
+
+def _assert_b_is_open_and_a_has_its_own_row(world: World) -> None:
+    run = open_run(world.records())
+    assert run is not None and run.run_id == "b"
+    assert [
+        (r.state, (r.extra or {}).get("trigger"))
+        for r in world.records()
+        if r.run_id == "a"
+    ] == [("failed", "manual")]
+
+
+def test_a_run_that_raises_is_recorded_before_it_lets_the_job_lock_go(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _world_an_hour_old(tmp_path, monkeypatch)
+    patch_dispatch(monkeypatch, "_append_running", _fail)
+    lock = tick.job_lock
+
+    @contextmanager
+    def b_takes_the_lock_next(path: Path, name: str) -> Generator[bool]:
+        try:
+            with lock(path, name) as idle:
+                yield idle
+        finally:
+            _b_starts(path, name)
+
+    monkeypatch.setattr(tick, "job_lock", b_takes_the_lock_next)
+
+    assert cli.main(["run", world.job.name, "--run-id", "a"]) == 1
+
+    _assert_b_is_open_and_a_has_its_own_row(world)
+
+
+def test_a_raise_while_taking_the_job_lock_closes_no_other_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _world_an_hour_old(tmp_path, monkeypatch)
+
+    @contextmanager
+    def cannot_lock(path: Path, name: str) -> Generator[bool]:
+        _b_starts(path, name)
+        raise OSError("too many open files")
+        yield True
+
+    monkeypatch.setattr(tick, "job_lock", cannot_lock)
+
+    assert cli.main(["run", world.job.name, "--run-id", "a"]) == 1
+
+    _assert_b_is_open_and_a_has_its_own_row(world)
 
 
 # -- closing a stale run --------------------------------------------------------------------

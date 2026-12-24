@@ -8,6 +8,7 @@ from collections.abc import Callable, Generator, Iterable
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Final, Literal
 
@@ -222,24 +223,30 @@ def _record_unexpected_failure(
     error: Exception,
     run_id: str | None = None,
     trigger: str | None = None,
+    may_end_open_run: bool = True,
 ) -> str:
     """Give a job whose processing raised unexpectedly a terminal `failed` record.
 
     It ends the run left open at or after `now`, the clock that run was stamped with
     (issue 079), which may be a fallback with a `run_id` of its own. An older open run is
-    left to the stale-run guard. With no such run, a dispatch passes the occurrence's
-    `run_id` and `trigger`: without the trigger the record would count as a scheduled run
-    and use up the next cron occurrence. A raise outside a dispatch passes neither, and
-    the record consumes the occurrence rather than re-raising every tick. A pipeline's
-    open run is left alone: its detached unit may still be live and the pipeline watchdog
-    owns finalising it. Best-effort: a history write failing here must not abort the tick
-    either."""
+    left to the stale-run guard. A dispatch that raised without its job lock passes
+    `may_end_open_run=False`, since the run left open may be another dispatch's.
+    `run_tick`, which holds no job lock either, keeps the default.
+
+    With no run to end, a dispatch passes the occurrence's `run_id` and `trigger`: without
+    the trigger the record would count as a scheduled run and use up the next cron
+    occurrence. A raise outside a dispatch passes neither, and the record consumes the
+    occurrence rather than re-raising every tick. A pipeline's open run is left alone: its
+    detached unit may still be live and the pipeline watchdog owns finalising it.
+    Best-effort: a history write failing here must not abort the tick either."""
     extra = HistoryExtra(reason="unexpected_error", error=repr(error))
     if trigger is not None:
         extra["trigger"] = trigger
     try:
         run = open_run(read_job(history_path, job.name))
-        open_id = run.run_id if run is not None and run.ts >= now else None
+        open_id = None
+        if may_end_open_run and run is not None and run.ts >= now:
+            open_id = run.run_id
         if job.kind == "pipeline" and open_id:
             log.warning(
                 "%s: leaving running record %s open for the pipeline watchdog",
@@ -1081,11 +1088,18 @@ def _deferral_skip_recorded(
 def _dispatch_pending(
     pending: _PendingDispatch, *, client: HerdrClient
 ) -> DispatchOutcome:
-    """Dispatch one decided firing under its job lock, and record one that raises.
+    """Take the per-job lock and dispatch one decided firing (issue 079), and record one
+    that raises.
+
+    Losing the non-blocking lock is skip-not-queue: the loser records `skipped`
+    (`dispatch_in_flight`) so a starved firing is visible in history, but that reason never
+    consumes a cron occurrence (`history.NOT_A_RUN_REASONS`): the winner's terminal record
+    does.
 
     The tick and `run` / `/job` both come through here, the one place that knows the
     occurrence's `run_id` and trigger, so a run that raises ends the same way from
-    either (`run_tick` catches what raises before a dispatch). Only a person is sent a
+    either (`run_tick` catches what raises before a dispatch). It is recorded while the
+    lock is held, which proves the run left open is this one. Only a person is sent a
     message; a tick's is issue 113."""
     # Capture the clock at dispatch time, not at tick start (issue 079): a sequential tick
     # can reach this job long after its decision, and overlapping ticks may dispatch jobs
@@ -1093,124 +1107,152 @@ def _dispatch_pending(
     # the rotation after the tick) must use the clock as of now.
     now = datetime.now(UTC)
     try:
-        return _dispatch_locked(pending, client=client, now=now)
-    except Exception as e:
-        job = pending.job
-        log.exception("%s: unexpected error", job.name)
-        summary = _record_unexpected_failure(
-            job,
-            pending.history_path,
-            now=now,
-            error=e,
-            run_id=pending.run_id,
-            trigger=pending.trigger,
+        with job_lock(pending.history_path, pending.job.name) as acquired:
+            if not acquired:
+                return _skip_dispatch(
+                    pending, now, "dispatch_in_flight", "skipped (dispatch in flight)"
+                )
+            try:
+                return _dispatch_locked(pending, client=client, now=now)
+            except Exception as e:  # noqa: BLE001 — recorded, as `run_tick` does
+                return _raised_dispatch(
+                    pending, client=client, now=now, error=e, may_end_open_run=True
+                )
+    except Exception as e:  # noqa: BLE001 — recorded, as `run_tick` does
+        # Raised while the lock was being taken or released, so without it.
+        return _raised_dispatch(
+            pending, client=client, now=now, error=e, may_end_open_run=False
         )
-        if pending.trigger in PERSON_TRIGGERS and _notify_gate(job, "failure"):
-            _notify(
-                client,
-                f"herdr-routines: {job.name} failed",
-                body="unexpected_error",
-                sound="request",
-            )
-        return DispatchOutcome(summary, True)
+
+
+def _raised_dispatch(
+    pending: _PendingDispatch,
+    *,
+    client: HerdrClient,
+    now: datetime,
+    error: Exception,
+    may_end_open_run: bool,
+) -> DispatchOutcome:
+    """Record a dispatch that raised, and tell the person who asked for it."""
+    job = pending.job
+    log.error("%s: unexpected error", job.name, exc_info=error)
+    summary = _record_unexpected_failure(
+        job,
+        pending.history_path,
+        now=now,
+        error=error,
+        run_id=pending.run_id,
+        trigger=pending.trigger,
+        may_end_open_run=may_end_open_run,
+    )
+    if pending.trigger in PERSON_TRIGGERS and _notify_gate(job, "failure"):
+        _notify(
+            client,
+            f"herdr-routines: {job.name} failed",
+            body="unexpected_error",
+            sound="request",
+        )
+    return DispatchOutcome(summary, True)
+
+
+def _skip_dispatch(
+    pending: _PendingDispatch,
+    now: datetime,
+    reason: DispatchRefusal,
+    summary: str,
+    *,
+    run_id: str | None = None,
+) -> DispatchOutcome:
+    """Record why a decided firing did not start."""
+    job = pending.job
+    history_path = pending.history_path
+    # A root-held checkout or a quota wait writes no `running` record, so suppress repeats
+    # of the same trigger's skip; a sync that failed after `running` must still close that
+    # record.
+    if (
+        run_id is None
+        and reason in ("checkout_busy", "quota_wait")
+        and _deferral_skip_recorded(history_path, job.name, pending.trigger, reason)
+    ):
+        log.info("%s: %s (already recorded)", job.name, summary)
+        return DispatchOutcome(f"{job.name}: {summary}", False, refusal=reason)
+    append(
+        history_path,
+        HistoryRecord.new(
+            ts=now,
+            job=job.name,
+            state="skipped",
+            run_id=run_id,
+            extra=HistoryExtra(reason=reason, trigger=pending.trigger),
+        ),
+    )
+    return DispatchOutcome(f"{job.name}: {summary}", False, refusal=reason)
 
 
 def _dispatch_locked(
     pending: _PendingDispatch, *, client: HerdrClient, now: datetime
 ) -> DispatchOutcome:
-    """Take the per-job lock and dispatch one decided firing (issue 079).
-
-    Losing the non-blocking lock is skip-not-queue: the loser records `skipped`
-    (`dispatch_in_flight`) so a starved firing is visible in history, but that reason never
-    consumes a cron occurrence (`history.NOT_A_RUN_REASONS`): the winner's terminal record
-    does. The live-agent guard, and for scheduled firings the open-run guard, are repeated
-    inside the job-locked section because the decision ran before the lock was won."""
+    """Dispatch one decided firing, with its job lock held. The live-agent guard, and for
+    scheduled firings the open-run guard, are repeated here because the decision ran before
+    the lock was won."""
     job = pending.job
     history_path = pending.history_path
     person = pending.trigger in PERSON_TRIGGERS
+    skip = partial(_skip_dispatch, pending, now)
 
-    def skip(
-        reason: DispatchRefusal, summary: str, *, run_id: str | None = None
-    ) -> DispatchOutcome:
-        # A root-held checkout or a quota wait writes no `running` record, so suppress
-        # repeats of the same trigger's skip; a sync that failed after `running` must still
-        # close that record.
-        if (
-            run_id is None
-            and reason in ("checkout_busy", "quota_wait")
-            and _deferral_skip_recorded(history_path, job.name, pending.trigger, reason)
-        ):
-            log.info("%s: %s (already recorded)", job.name, summary)
-            return DispatchOutcome(f"{job.name}: {summary}", False, refusal=reason)
-        append(
-            history_path,
-            HistoryRecord.new(
-                ts=now,
-                job=job.name,
-                state="skipped",
-                run_id=run_id,
-                extra=HistoryExtra(reason=reason, trigger=pending.trigger),
-            ),
+    # Read again under the lock: the decision's records may be out of date.
+    run = open_run(read_job(history_path, job.name))
+    if (
+        not person
+        and job.kind != "pipeline"
+        and run is not None
+        and not is_stale(job, run, now=now)
+    ):
+        return DispatchOutcome(
+            f"{job.name}: skipped (already running)",
+            False,
+            refusal="already_running",
         )
-        return DispatchOutcome(f"{job.name}: {summary}", False, refusal=reason)
 
-    with job_lock(history_path, job.name) as acquired:
-        if not acquired:
-            return skip("dispatch_in_flight", "skipped (dispatch in flight)")
+    # A manual or request run of a pipeline must be refused, not launched alongside an
+    # open run (and not silently reported as a failure): the pipeline branch of
+    # `dispatch_occurrence` cannot express a refusal, so guard here.
+    if job.kind == "pipeline" and person and run is not None:
+        return skip("already_running", "skipped (already running)")
 
-        # Read again under the lock: the decision's records may be out of date.
-        run = open_run(read_job(history_path, job.name))
-        if (
-            not person
-            and job.kind != "pipeline"
-            and run is not None
-            and not is_stale(job, run, now=now)
-        ):
-            return DispatchOutcome(
-                f"{job.name}: skipped (already running)",
-                False,
-                refusal="already_running",
+    if pending.live_check(client, job):
+        return skip("agent_name_live", "skipped (agent already live)")
+
+    # A scheduled gated run waits out a model quota wall (issue 105). A job whose event
+    # check is its gate must keep polling, so `_process_event_target` waits for it.
+    if not person and job.kind == "gated" and not event_trigger_for(job)[1]:
+        until = quota_wait_until(history_path, job.name, now=now)
+        if until is not None:
+            return skip(
+                QUOTA_WAIT_REASON,
+                f"skipped ({QUOTA_WAIT_REASON} until {until.isoformat()})",
             )
 
-        # A manual or request run of a pipeline must be refused, not launched alongside an
-        # open run (and not silently reported as a failure): the pipeline branch of
-        # `dispatch_occurrence` cannot express a refusal, so guard here.
-        if job.kind == "pipeline" and person and run is not None:
-            return skip("already_running", "skipped (already running)")
-
-        if pending.live_check(client, job):
-            return skip("agent_name_live", "skipped (agent already live)")
-
-        # A scheduled gated run waits out a model quota wall (issue 105). A job whose event
-        # check is its gate must keep polling, so `_process_event_target` waits for it.
-        if not person and job.kind == "gated" and not event_trigger_for(job)[1]:
-            until = quota_wait_until(history_path, job.name, now=now)
-            if until is not None:
-                return skip(
-                    QUOTA_WAIT_REASON,
-                    f"skipped ({QUOTA_WAIT_REASON} until {until.isoformat()})",
-                )
-
-        with _root_checkout_lock(job) as owned:
-            if not owned:
-                return skip("checkout_busy", "skipped (checkout busy)")
-            for record in pending.before_dispatch:
-                append(history_path, replace(record, ts=now))
-            try:
-                summary, failed = pending.dispatch(now)
-            except CheckoutBusy as e:
-                # The sync met another dispatch's checkout holder (issue 079). That is
-                # contention, not a failed run: close any `running` record the dispatch
-                # wrote (a pipeline launch writes none) and leave the occurrence owed.
-                log.info("%s: dispatch skipped: %s", job.name, e)
-                return skip(
-                    "checkout_busy",
-                    "skipped (checkout busy)",
-                    run_id=None if job.kind == "pipeline" else pending.run_id,
-                )
-        if pending.prefix is not None:
-            summary = f"{pending.prefix}; {summary}"
-        return DispatchOutcome(summary, failed)
+    with _root_checkout_lock(job) as owned:
+        if not owned:
+            return skip("checkout_busy", "skipped (checkout busy)")
+        for record in pending.before_dispatch:
+            append(history_path, replace(record, ts=now))
+        try:
+            summary, failed = pending.dispatch(now)
+        except CheckoutBusy as e:
+            # The sync met another dispatch's checkout holder (issue 079). That is
+            # contention, not a failed run: close any `running` record the dispatch
+            # wrote (a pipeline launch writes none) and leave the occurrence owed.
+            log.info("%s: dispatch skipped: %s", job.name, e)
+            return skip(
+                "checkout_busy",
+                "skipped (checkout busy)",
+                run_id=None if job.kind == "pipeline" else pending.run_id,
+            )
+    if pending.prefix is not None:
+        summary = f"{pending.prefix}; {summary}"
+    return DispatchOutcome(summary, failed)
 
 
 def _finish_dispatch(
