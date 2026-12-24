@@ -24,6 +24,7 @@ from herdr_routines.findings import (
     prune_ledger,
     save_ledger,
 )
+from herdr_routines.history import default_reports_dir
 
 NOW = datetime(2026, 10, 10, 4, 0, 0, tzinfo=UTC)
 
@@ -374,10 +375,6 @@ def test_ledger_write_is_atomic_and_outside_reports_dir(
 
     path = ledger_path("audit-type-health")
     assert path == tmp_path / "state" / "findings" / "audit-type-health.json"
-
-    from herdr_routines.runner import (
-        default_reports_dir,
-    )
 
     assert default_reports_dir() != path.parent
     assert default_reports_dir() not in path.parents

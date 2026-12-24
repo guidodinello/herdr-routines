@@ -63,6 +63,7 @@ from herdr_routines.history import (
     HistoryRecord,
     HistoryState,
     append,
+    default_reports_dir,
     read_job,
 )
 from herdr_routines.pipeline_state import branch_in_flight
@@ -464,8 +465,6 @@ def _process_pr_target(
     state: HistoryState = "failed" if failed_count else "done"
 
     try:
-        from herdr_routines.runner import default_reports_dir
-
         reports_dir = default_reports_dir()
         reports_dir.mkdir(parents=True, exist_ok=True)
         report_path = reports_dir / f"{run_id}.md"
@@ -578,7 +577,6 @@ def _dispatch_fix_worker(
     creates a new auto/* branch that the agent would push to instead of the PR
     branch."""
     from herdr_routines.runner import (
-        default_reports_dir,
         substitute_prompt,
     )
 

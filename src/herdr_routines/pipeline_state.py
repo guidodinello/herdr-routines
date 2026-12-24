@@ -24,7 +24,7 @@ from pathlib import Path
 
 from logger import get_logger
 
-from herdr_routines.history import default_history_path
+from herdr_routines.history import default_reports_dir
 from herdr_routines.pipeline_stages import STAGES
 
 log = get_logger(__name__)
@@ -63,12 +63,6 @@ def default_worktrees_root() -> Path:
     repo's registrations, reported every entry, a live one included, as an orphan (issue
     048)."""
     return Path.home() / ".herdr" / "worktrees" / "herdr-routines"
-
-
-def _default_reports_dir() -> Path:
-    # Beside the history file. Not `runner.default_reports_dir`: `runner` loads the herdr
-    # client.
-    return default_history_path().parent / "reports"
 
 
 def pipeline_branch(run_id: str) -> str:
@@ -318,7 +312,7 @@ def runs_in_flight(
     one bad file would be worse. A second path to a file already read (herdr can leave a
     link next to the real worktree, issue 045) is skipped, so no run is handled twice."""
     root = default_worktrees_root() if worktrees_root is None else worktrees_root
-    reports = _default_reports_dir() if reports_dir is None else reports_dir
+    reports = default_reports_dir() if reports_dir is None else reports_dir
     if not root.exists():
         return []
     runs = []

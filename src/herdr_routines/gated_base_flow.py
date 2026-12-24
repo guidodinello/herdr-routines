@@ -36,6 +36,7 @@ from herdr_routines.history import (
     HistoryRecord,
     HistoryState,
     append,
+    default_reports_dir,
 )
 from herdr_routines.repos import (
     CheckoutBusy,
@@ -51,7 +52,6 @@ def _process_base_target(
     """Base-target gate: create worktree at base, run command checks, dispatch fix agent on failure."""
     from herdr_routines.runner import (
         build_branch_name,
-        default_reports_dir,
         substitute_prompt,
     )
 

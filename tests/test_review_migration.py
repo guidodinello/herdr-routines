@@ -36,11 +36,11 @@ from herdr_routines.history import (
     STALE_MARGIN,
     HistoryRecord,
     append,
+    default_reports_dir,
     read_job,
 )
 from herdr_routines.review_prompt import build_review_prompt, review_marker
 from herdr_routines.runner import (
-    default_reports_dir,
     substitute_prompt,
 )
 from tests.dispatch_modules import patch_dispatch

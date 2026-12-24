@@ -94,6 +94,11 @@ def default_history_path() -> Path:
     return Path.home() / ".local" / "state" / "herdr-routines" / "history.jsonl"
 
 
+def default_reports_dir() -> Path:
+    """Where a run's report and its side files are written: beside the history file."""
+    return default_history_path().parent / "reports"
+
+
 class VerifyRecord(TypedDict):
     """One post-run verify gate's result as recorded under `extra.verify` (issue 071)."""
 

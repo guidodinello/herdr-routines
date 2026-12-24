@@ -39,6 +39,7 @@ from herdr_routines.history import (
     HistoryRecord,
     HistoryState,
     append,
+    default_reports_dir,
 )
 from herdr_routines.repos import _ensure_checkout, ensure_repo
 from herdr_routines.review_prompt import review_marker
@@ -50,7 +51,6 @@ from herdr_routines.review_scan import (
 )
 from herdr_routines.runner import (
     TargetPlacement,
-    default_reports_dir,
     execute_run,
 )
 from herdr_routines.target_selectors import (

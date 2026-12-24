@@ -29,7 +29,13 @@ from herdr_routines.auto_fix import (
 from herdr_routines.config import GateCheck, Job, RoutinesConfig
 from herdr_routines.findings import ledger_path, load_ledger
 from herdr_routines.herdr import HerdrCliError, PromptWatchdogKilled
-from herdr_routines.history import STALE_MARGIN, HistoryRecord, append, read_job
+from herdr_routines.history import (
+    STALE_MARGIN,
+    HistoryRecord,
+    append,
+    default_reports_dir,
+    read_job,
+)
 from tests.dispatch_modules import patch_dispatch
 from tests.fake_github import FakeGitHub
 from tests.test_audit_dispatch import _FakeHerdr, _finding, _git
@@ -544,7 +550,7 @@ def test_review_flow_dispatches_the_oldest_target_and_reports_every_skip_reason(
     )
     assert record.extra["pane_id"] == "w1:p1"
     assert record.extra["report_path"] == str(
-        runner.default_reports_dir() / f"auto-review-{run_id}-{h6}.md"
+        default_reports_dir() / f"auto-review-{run_id}-{h6}.md"
     )
     aggregate = read_job(env.history, env.job.name)[-1]
     assert aggregate.state == "done"
@@ -559,7 +565,7 @@ def test_review_flow_dispatches_the_oldest_target_and_reports_every_skip_reason(
         aggregate.extra["failed"],
         aggregate.extra["repos_failed"],
     ) == (4, 4, 1, 3, 0, 0)
-    report = (runner.default_reports_dir() / f"review-{run_id}.md").read_text()
+    report = (default_reports_dir() / f"review-{run_id}.md").read_text()
     for reason in ("max_attempts_exceeded", "review_already_posted", "over_cap"):
         assert reason in report
     assert env.client.started == [record.extra["agent"]]
@@ -617,7 +623,7 @@ def test_review_flow_isolates_a_repo_whose_info_cannot_be_read(
     assert aggregate.extra is not None
     assert aggregate.extra["gate"] == "failed"
     assert aggregate.extra["repos_failed"] == 1
-    report = (runner.default_reports_dir() / f"review-{env.run_id()}.md").read_text()
+    report = (default_reports_dir() / f"review-{env.run_id()}.md").read_text()
     assert "repo_info_failed" in report
     assert env.client.notifications == [
         (
@@ -671,7 +677,7 @@ def test_review_flow_starts_no_other_target_after_a_quota_wall(
     assert "dispatched=0, skipped=2, failed=1" in summary
     assert read_job(env.history, env.job.name)[-1].state == "failed"
     run_id = env.target_records()[0].run_id
-    report = (runner.default_reports_dir() / f"review-{run_id}.md").read_text()
+    report = (default_reports_dir() / f"review-{run_id}.md").read_text()
     assert report.count("quota_held_back") == 2
 
     walled["now"] = False
@@ -990,7 +996,7 @@ def test_review_job_prompt_replaces_the_engine_prompt_with_placeholders_resolved
     env.run()
 
     run_id = env.run_id()
-    report = runner.default_reports_dir() / (
+    report = default_reports_dir() / (
         f"auto-review-{run_id}-{review_target_hash(env.job.name, 'acme/widgets#1')}.md"
     )
     assert env.client.prompt_texts == [
@@ -1062,7 +1068,7 @@ def _auditor(
     def on_prompt(agent: Any) -> str:
         if agent.name != AUDIT_AGENT:
             return fix_status
-        manifest = runner.default_reports_dir() / f"{AUDIT_RUN_ID}-findings.json"
+        manifest = default_reports_dir() / f"{AUDIT_RUN_ID}-findings.json"
         manifest.parent.mkdir(parents=True, exist_ok=True)
         manifest.write_text(
             json.dumps({"version": 1, "check": "type-health", "findings": findings})
@@ -1128,9 +1134,7 @@ def test_audit_flow_runs_the_audit_then_one_fix_worker_in_their_own_worktrees(
     assert extra["agent_name"] == FIX_AGENT
     assert extra["final_agent_status"] == "idle"
     assert extra["session_id"] == f"ses-{FIX_AGENT}"
-    assert extra["report_path"] == str(
-        runner.default_reports_dir() / f"{AUDIT_RUN_ID}.md"
-    )
+    assert extra["report_path"] == str(default_reports_dir() / f"{AUDIT_RUN_ID}.md")
     # The audit and the fix worker each ran in a worktree of their own, both gone now.
     audit, fix = client.agents
     assert (audit.name, audit.cwd) == (AUDIT_AGENT, _worktree(audit_repo, "audit"))
@@ -1174,9 +1178,7 @@ def test_audit_repo_that_cannot_be_prepared_fails_before_any_agent_starts(
     assert extra["gate"] == "failed"
     assert extra["target"] == "base"
     assert extra["report_written"] is False
-    assert extra["report_path"] == str(
-        runner.default_reports_dir() / f"{AUDIT_RUN_ID}.md"
-    )
+    assert extra["report_path"] == str(default_reports_dir() / f"{AUDIT_RUN_ID}.md")
     assert client.agents == []
     assert client.notifications == ["herdr-routines: audit-type-health failed"]
 
@@ -1421,7 +1423,7 @@ def test_audit_agent_stopped_by_the_quota_wall_is_recorded_as_quota_exhausted(
     assert _WALL in extra["error"]
     assert extra.get("phase") == phase
     tail = f"{AUDIT_RUN_ID}-{'audit' if walled == AUDIT_AGENT else 'fix'}.tail.txt"
-    assert _WALL in (runner.default_reports_dir() / tail).read_text()
+    assert _WALL in (default_reports_dir() / tail).read_text()
     if walled == FIX_AGENT:
         (fid,) = extra["dispatched_ids"]
         ledger = load_ledger(ledger_path(AUDIT_JOB))

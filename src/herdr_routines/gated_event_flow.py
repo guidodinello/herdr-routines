@@ -65,6 +65,7 @@ from herdr_routines.history import (
     HistoryRecord,
     HistoryState,
     append,
+    default_reports_dir,
     read_job,
 )
 from herdr_routines.repos import (
@@ -739,7 +740,6 @@ def _dispatch_event_worker(
     The worker checks out the event's head branch when the event carries one (a PR
     event), else a detached base checkout."""
     from herdr_routines.runner import (
-        default_reports_dir,
         substitute_prompt,
     )
 

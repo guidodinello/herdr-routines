@@ -66,6 +66,7 @@ from herdr_routines.history import (
     HistoryExtra,
     HistoryRecord,
     append,
+    default_reports_dir,
 )
 from herdr_routines.repos import (
     CheckoutBusy,
@@ -73,7 +74,6 @@ from herdr_routines.repos import (
 )
 from herdr_routines.runner import (
     build_branch_name,
-    default_reports_dir,
     substitute_prompt,
 )
 

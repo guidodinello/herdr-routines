@@ -20,7 +20,7 @@ from typing import Any
 import pytest
 import yaml
 
-from herdr_routines import dispatch_common, routine_targets_flow, runner, tick
+from herdr_routines import dispatch_common, routine_targets_flow, tick
 from herdr_routines.auto_fix import (
     attempt_count_for_target,
     build_review_agent_name,
@@ -46,7 +46,13 @@ from herdr_routines.github import (
     ReviewSelectMode,
     TrustedAuthors,
 )
-from herdr_routines.history import HistoryExtra, HistoryRecord, append, read_job
+from herdr_routines.history import (
+    HistoryExtra,
+    HistoryRecord,
+    append,
+    default_reports_dir,
+    read_job,
+)
 from herdr_routines.review_prompt import build_review_prompt, review_marker
 from herdr_routines.review_scan import (
     Candidate,
@@ -826,9 +832,7 @@ def test_review_dispatch_creates_per_repo_checkout(
     # The refactor must keep the report's aggregate block byte-identical (issue 066):
     # same numbers today as after `_review_cycle`'s row-building moves into the shared
     # classifier.
-    report_path = (
-        runner.default_reports_dir() / "review-review-my-prs-20261010T083000Z.md"
-    )
+    report_path = default_reports_dir() / "review-review-my-prs-20261010T083000Z.md"
     report = report_path.read_text()
     for line in (
         "**Enumerated**: 2",
@@ -1722,7 +1726,7 @@ def test_review_scan_drift_tick_report_matches_classification(
     client = ReviewHerdrClient(on_prompt=_mark_posted(gh))
     _summary, _failed = _run_cycle(job, history, gh, client, run_id="drift1")
 
-    report = (runner.default_reports_dir() / "review-drift1.md").read_text()
+    report = (default_reports_dir() / "review-drift1.md").read_text()
     target_lines = [
         m.groups() for m in map(_TARGET_LINE.match, report.splitlines()) if m
     ]
