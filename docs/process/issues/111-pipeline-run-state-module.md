@@ -24,7 +24,7 @@ is running". Its callers never see a key name.
 
 ## Acceptance
 
-- No other module names `state.json` or its keys.
+- No other module reads or writes `state.json` or its keys.
 - The module does not import the herdr client, and a test checks it.
 - The keys on disk and the wording of the report stay compatible. The nightly pipeline runs from
   its own checkout, which is updated on every run, so it can be newer than the tick and the
@@ -37,8 +37,9 @@ is running". Its callers never see a key name.
 - **2026-12-24**: done in `pipeline_state.py`. Seven places parsed the file by then (`ps` had
   stopped, with issue 107). Decided where the copies differed: a run is over when its report is at
   the recorded path, `pipeline-<run_id>.md` or `<run_id>.md` (`gc` checked only the second, so a run
-  launched by hand with its own `--report` kept its branch and its PR); a state file that is not
-  UTF-8 counts as unreadable instead of ending the whole sweep; a linked worktree directory
-  (issue 045) lists its run once; `gc` and `pick-feature` now log an unreadable file, which still
-  counts as no run for them. A blank report file meaning "over" here and "not yet" to the tick is
-  left to issue 113.
+  launched by hand with its own `--report` kept its branch and its PR); a report already at one of
+  those paths when a run starts is removed; a state file that is not UTF-8 counts as no run, like
+  one that is not JSON (before, `gc`, `pick-feature`, the tick and the watchdog stopped on it with
+  an error); a linked worktree directory (issue 045) lists its run once; `gc` and `pick-feature` now
+  log an unreadable file. A blank report file meaning "over" here and "not yet" to the tick is left
+  to issue 113.
