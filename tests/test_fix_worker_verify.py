@@ -1247,6 +1247,45 @@ def test_a_person_hears_of_an_outage_the_tick_already_told(
     assert _told(world, "pr_list_failed") == 2
 
 
+def _no_network(job: Job) -> Path:
+    raise RuntimeError("fatal: unable to access the remote")
+
+
+def test_a_sync_that_keeps_failing_is_told_once_a_day(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = World(tmp_path, monkeypatch, gh=FakeGh(), client=FakeWorkerClient())
+    patch_dispatch(monkeypatch, "ensure_repo", _no_network)
+
+    told = []
+    for minutes in (1, 1, 24 * 60):
+        world.tick(minutes)
+        told.append(len(world.client.notifications))
+
+    assert len(world.rows("repo_sync_failed")) == 3
+    assert told == [1, 1, 2]
+
+
+def test_a_failed_sync_and_a_list_github_does_not_answer_are_one_outage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gh = _DownGh(numbers=())
+    world = World(tmp_path, monkeypatch, gh=gh, client=FakeWorkerClient())
+    gh.down = "open_prs"
+
+    for sync in (_no_network, lambda job: job.repo, _no_network):
+        patch_dispatch(monkeypatch, "ensure_repo", sync)
+        world.tick()
+
+    failed = [r for r in world.records() if r.state == "failed"]
+    assert [(r.extra or {}).get("reason") for r in failed] == [
+        "repo_sync_failed",
+        "pr_list_failed",
+        "repo_sync_failed",
+    ]
+    assert len(world.client.notifications) == 1
+
+
 def test_a_repeated_quota_wall_that_left_edits_still_names_the_tree(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

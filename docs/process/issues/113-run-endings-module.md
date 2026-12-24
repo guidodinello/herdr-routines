@@ -34,8 +34,8 @@ retry decision, whether an attempt was used up, and the summary line.
 - Rows written before this change still read correctly (issue
   [064](064-enforce-history-extra-on-write.md): typed on write, open on read).
 - A PR list GitHub does not answer fails the run instead of reading as no PRs.
-- A quota wall and a GitHub outage of a gated job are told once while they last, then daily. A run
-  a person asked for always tells.
+- A gated job's quota wall, and its repository or GitHub out of reach, are told once while they
+  last, then daily. A run a person asked for always tells.
 - Edits a fix worker leaves are named whatever it ended as, and told again when a later worker
   dirties a tree somebody cleaned.
 - A pipeline run sends one message, from the tick.

@@ -174,8 +174,10 @@ a false one:
 - A gated job (PR, event and base) tells the first wall of a streak, then once every
   `auto_fix.QUOTA_WALL_MEMORY` (24 hours), naming the target and the marker that matched
   (`endings`). Walls in one finished run after another are a streak; skips, waits and event polls
-  do not break it. A GitHub outage (`pr_list_failed`, `gh_auth_missing`) is told by the same rule.
-  Multi-target routines and audits tell every failed run.
+  do not break it. A run that cannot reach its repository or GitHub (`clone_failed`,
+  `repo_sync_failed`, `repo_detection_failed`, `pr_list_failed`, `gh_auth_missing`) is told by
+  the same rule, and so is what keeps raising. Multi-target routines and audits tell every failed
+  run.
 
 ### 3.3 Visible-screen reader + failure tails (G3)
 

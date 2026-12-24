@@ -396,6 +396,45 @@ def test_a_routine_that_raises_on_every_run_is_told_every_time(
     assert [body for _, body, _ in client.notifications] == ["unexpected_error"] * 2
 
 
+@pytest.mark.parametrize(
+    ("kind", "told"), [("gated", [1, 1, 2]), ("routine", [1, 2, 3])]
+)
+def test_only_a_gated_job_is_told_a_failing_sync_once_a_day(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, told: list[int]
+) -> None:
+    """The base gate follows the rule of the PR gate. A routine runs rarely enough to
+    tell every time."""
+    monkeypatch.setenv("HERDR_PLUGIN_STATE_DIR", str(tmp_path / "state"))
+    history_path = tmp_path / "state" / "history.jsonl"
+    gate: dict[str, Any] = {
+        "kind": "gated",
+        "target": "base",
+        "checks": (GateCheck(kind="command", command="true"),),
+        "max_attempts_per_target": 3,
+    }
+    overrides = gate if kind == "gated" else {}
+    job = make_job(tmp_path, cron="*/5 * * * *", **overrides)
+    config = RoutinesConfig(jobs=(job,))
+    client = FakeClient()
+
+    def no_network(job: Job) -> Path:
+        raise RuntimeError("fatal: unable to access the remote")
+
+    patch_dispatch(monkeypatch, "ensure_repo", no_network)
+    run_tick(config, history_path, client=client, now=REGISTER_AT)  # type: ignore[arg-type]
+
+    counts = []
+    for after in (timedelta(0), timedelta(minutes=5), timedelta(hours=24)):
+        run_tick(config, history_path, client=client, now=CRON_AT + after)  # type: ignore[arg-type]
+        counts.append(len(client.notifications))
+
+    rows = read_job(history_path, job.name)
+    failed = [(r.extra or {}).get("reason") for r in rows if r.state == "failed"]
+    # This repo is no git repo, so the sync is a clone.
+    assert failed == ["clone_failed"] * 3
+    assert counts == told
+
+
 def _fail_lock_releases(monkeypatch: pytest.MonkeyPatch) -> None:
     real = tick_module.job_lock
 

@@ -4,9 +4,10 @@ An ending is the one history row that closes a run, followed by at most one mess
 row first: a row records what happened, not that a message arrived. No error from sending a
 message leaves this module.
 
-A failure that lasts is told once while it lasts: the quota wall and a GitHub outage of a
-gated job are told by the first run that meets one, then once a day, until another run of
-the job finishes. A run a person asked for always tells.
+A failure that lasts is told once while it lasts: the quota wall of a gated job, and its
+repository or GitHub out of reach, are told by the first run that meets one, then once a
+day, until another run of the job finishes. So is what keeps raising in one. A run a
+person asked for always tells.
 
 `Run.end` closes a run. `Run.progress` reports on one PR, target or event of a run and
 `Run.fall_back` hands a run to another model, so neither closes it. What never became a
@@ -81,7 +82,16 @@ _DEFAULT_NOTICE: Final = Notice()
 # reasons does not start a new one.
 _LASTING: Final[tuple[frozenset[Reason | ReasonText], ...]] = (
     frozenset({"quota_exhausted"}),
-    frozenset({"pr_list_failed", "gh_auth_missing"}),
+    # The run could not reach its repository or GitHub.
+    frozenset(
+        {
+            "clone_failed",
+            "repo_sync_failed",
+            "repo_detection_failed",
+            "pr_list_failed",
+            "gh_auth_missing",
+        }
+    ),
 )
 
 
