@@ -6,8 +6,8 @@ message leaves this module.
 
 A failure that lasts is told once while it lasts: the quota wall of a gated job, and its
 repository or GitHub out of reach, are told by the first run that meets one, then once a
-day, until another run of the job finishes. So is what keeps raising in one. A run a
-person asked for always tells.
+day, until another run of the job finishes. So is what keeps raising in one, and an event
+poll's outage, until a poll answers. A run a person asked for always tells.
 
 `Run.end` closes a run. `Run.progress` reports on one PR, target or event of a run and
 `Run.fall_back` hands a run to another model, so neither closes it. What never became a
@@ -16,7 +16,7 @@ run has its own functions: `poll_failed`, `poll_answered` and `pass_over`, and
 after the dispatch, from the row.
 """
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -122,6 +122,19 @@ def already_told_of_edits(history_path: Path, job_name: str, tree: str) -> bool:
     return False
 
 
+def _due_to_tell(outcomes: Iterable[datetime | None], *, now: datetime) -> bool:
+    """Whether a failure that lasts is news again. `outcomes` is a job's history in order:
+    when the failure was met, or None for what shows it over. The first of a streak
+    tells, then the first in each following `QUOTA_WALL_MEMORY`."""
+    told: datetime | None = None
+    for at in outcomes:
+        if at is None:
+            told = None
+        elif told is None or at - told >= QUOTA_WALL_MEMORY:
+            told = at
+    return told is None or now - told >= QUOTA_WALL_MEMORY
+
+
 def _told_recently(
     records: list[HistoryRecord],
     group: frozenset[Reason | ReasonText],
@@ -143,20 +156,21 @@ def _told_recently(
     if run_id in asked:
         return False
     met = {r.run_id for r in records if (r.extra or {}).get("reason") in group}
-    told: datetime | None = None
-    for record in records:
-        # A row without a run_id is an event poll, not a run.
-        if record.state not in ("done", "failed") or record.run_id in (None, run_id):
-            continue
-        if record.run_id not in met:
-            told = None
-        elif (
-            told is None
-            or record.run_id in asked
-            or record.ts - told >= QUOTA_WALL_MEMORY
-        ):
-            told = record.ts
-    return told is not None and now - told < QUOTA_WALL_MEMORY
+
+    def outcomes() -> Iterator[datetime | None]:
+        for record in records:
+            # A row without a run_id is an event poll, not a run.
+            if record.state not in ("done", "failed") or record.run_id in (
+                None,
+                run_id,
+            ):
+                continue
+            # A person was told whatever the streak, so it starts again from there.
+            if record.run_id in asked:
+                yield None
+            yield record.ts if record.run_id in met else None
+
+    return not _due_to_tell(outcomes(), now=now)
 
 
 @dataclass(frozen=True, slots=True)
@@ -428,11 +442,12 @@ def poll_failed(
     now: datetime,
     reason: Reason,
     error: str,
-    already_failing: bool,
+    polls: Sequence[datetime | None],
     facts: HistoryExtra,
 ) -> tuple[str, bool]:
-    """Record an event poll that got no answer. Tells once per outage: silent when
-    `already_failing`. A poll is not a run, so its row has no run_id."""
+    """Record an event poll that got no answer. `polls` is the job's earlier ones: when
+    each failed, or None for one that answered. An outage is told once while it lasts,
+    then daily. A poll is not a run, so its row has no run_id."""
     _write(
         job,
         history_path,
@@ -441,7 +456,7 @@ def poll_failed(
         run_id=None,
         extra=_row_extra(facts, reason, error),
     )
-    if not already_failing:
+    if _due_to_tell(polls, now=now):
         _tell(job, client, "failure", "failed", reason)
     return f"{job.name}: failed ({reason})", True
 
@@ -504,21 +519,17 @@ def _started(records: list[HistoryRecord]) -> set[str]:
     return {r.run_id for r in records if r.state == "running" and r.run_id is not None}
 
 
-def _due_for_a_reminder(records: list[HistoryRecord], *, now: datetime) -> bool:
-    """Whether an error that may raise again and again should be told: the first in a row
-    tells, then once a day. A finished run in between starts a new streak."""
-    told: datetime | None = None
+def _raises(records: list[HistoryRecord]) -> Iterator[datetime | None]:
+    """The raises of a job and the runs that finished, for `_due_to_tell`."""
     for record in records:
         if (record.extra or {}).get("reason") == "unexpected_error":
-            if told is None or record.ts - told >= QUOTA_WALL_MEMORY:
-                told = record.ts
+            yield record.ts
         elif (
             record.run_id is not None
             and record.state in ("done", "failed", "interrupted_unknown")
             and not is_progress(record)
         ):
-            told = None
-    return told is None or now - told >= QUOTA_WALL_MEMORY
+            yield None
 
 
 def _record_unexpected(
@@ -532,7 +543,7 @@ def _record_unexpected(
 ) -> bool:
     """Write `end_unexpected`'s row, if one is due. Returns whether to tell: always for a
     run a person asked for, and for one with a `running` row unless the job is gated, else
-    by `_due_for_a_reminder`."""
+    by `_due_to_tell`."""
     records = read_job(history_path, job.name)
     run = open_run(records)
     own = None if occurrence is None else occurrence.run_id
@@ -559,7 +570,7 @@ def _record_unexpected(
     tell = (
         trigger in PERSON_TRIGGERS
         or (job.kind != "gated" and (held or own) in _started(records))
-        or _due_for_a_reminder(records, now=now)
+        or _due_to_tell(_raises(records), now=now)
     )
     _write(
         job,

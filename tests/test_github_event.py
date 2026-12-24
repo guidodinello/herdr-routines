@@ -2077,6 +2077,12 @@ def test_event_poll_outage_notifies_once(
     tick(5)
     assert _failure_notifications(client) == [reason, reason]
 
+    # It lasts: silent for a day, then told again.
+    tick(5 + 12 * 60)
+    assert _failure_notifications(client) == [reason] * 2
+    tick(5 + 24 * 60)
+    assert _failure_notifications(client) == [reason] * 3
+
 
 def test_event_poll_outage_during_a_quota_wait_is_not_silent_the_second_time(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

@@ -647,11 +647,14 @@ def _fire_triggers(
 _EVENT_POLL_PHASE = "event_poll"
 
 
-def _last_event_poll_failed(history_path: Path, job_name: str) -> bool:
-    for r in reversed(read_job(history_path, job_name)):
-        if r.extra and r.extra.get("phase") == _EVENT_POLL_PHASE:
-            return r.state == "failed"
-    return False
+def _event_poll_results(history_path: Path, job_name: str) -> list[datetime | None]:
+    """The job's `trigger.event` polls in order: when one failed, or None for one that
+    did not."""
+    return [
+        r.ts if r.state == "failed" else None
+        for r in read_job(history_path, job_name)
+        if r.extra and r.extra.get("phase") == _EVENT_POLL_PHASE
+    ]
 
 
 def _poll_event_trigger(
@@ -678,7 +681,7 @@ def _poll_event_trigger(
     the poll's network round trips too, not only for the schedule decision. A failed run is retried by its own `retry_on` / `fallback_model`, not here.
     Every record this writes without a run_id carries `trigger: event`, so none of them
     counts toward `schedule.decide`. A poll failure fails closed (never "no events") and
-    pages once per outage, not every tick.
+    pages once while the outage lasts, then daily.
 
     A gated job whose `github_event` check was moved here (issue 077) keeps 014's whole
     poll path instead: per-event attempt budget, baseline adoption, head-ref validation
@@ -711,7 +714,8 @@ def _poll_event_trigger(
     if check is None:
         raise RuntimeError(f"{job.name}: no event trigger configured")
     event_target = _event_target(check)
-    previously_failed = _last_event_poll_failed(history_path, job.name)
+    polls = _event_poll_results(history_path, job.name)
+    previously_failed = bool(polls) and polls[-1] is not None
 
     def _poll_failed(reason: Reason, error: str) -> tuple[str, bool]:
         return poll_failed(
@@ -721,7 +725,7 @@ def _poll_event_trigger(
             now=now,
             reason=reason,
             error=error,
-            already_failing=previously_failed,
+            polls=polls,
             facts=HistoryExtra(
                 trigger=TRIGGER_EVENT,
                 phase=_EVENT_POLL_PHASE,

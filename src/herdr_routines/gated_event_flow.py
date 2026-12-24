@@ -103,17 +103,18 @@ def _last_seen_event_ids(
     return None
 
 
-def _previous_poll_failed(history_path: Path, job_name: str) -> bool:
-    """Whether the job's last poll failed, so an outage pages once (the rule of
-    `tick._poll_event_trigger`). A poll that answered leaves a watermark; only the three
-    poll exits write a `failed` row with a `gate` and none."""
-    for record in reversed(read_job(history_path, job_name)):
+def _poll_results(history_path: Path, job_name: str) -> list[datetime | None]:
+    """The job's polls in order: when one failed, or None for one that answered. A poll
+    that answered leaves a watermark; only the three poll exits write a `failed` row with
+    a `gate` and none."""
+    results: list[datetime | None] = []
+    for record in read_job(history_path, job_name):
         extra = record.extra or {}
         if isinstance(extra.get("last_seen_event_ids"), list):
-            return False
-        if record.state == "failed" and "gate" in extra:
-            return True
-    return False
+            results.append(None)
+        elif record.state == "failed" and "gate" in extra:
+            results.append(record.ts)
+    return results
 
 
 def _event_target(check: GateCheck) -> str:
@@ -169,13 +170,14 @@ def _process_event_target(
     run_id = occurrence.run_id
     gh = RealGhClient()
     event_target = _event_target(check)
-    previous_poll_failed = _previous_poll_failed(history_path, job.name)
+    polls = _poll_results(history_path, job.name)
+    previous_poll_failed = bool(polls) and polls[-1] is not None
 
     def _gate_error(
         reason: Reason, error: Exception, facts: HistoryExtra
     ) -> tuple[str, bool]:
-        """A poll that got no answer. The tick reports an outage once, not on every
-        poll."""
+        """A poll that got no answer. The tick reports an outage once while it lasts,
+        then daily."""
         if on_demand:
             return run.end("failed", reason, error=str(error), facts=facts)
         return poll_failed(
@@ -185,7 +187,7 @@ def _process_event_target(
             now=now,
             reason=reason,
             error=str(error),
-            already_failing=previous_poll_failed,
+            polls=polls,
             facts=facts,
         )
 

@@ -441,6 +441,12 @@ def test_event_poll_failure_fails_closed_and_pages_once(
     _tick(job, history, client, FROZEN_NOW + timedelta(minutes=15))
     assert len(client.notifications) == 2
 
+    # It lasts: silent for a day, then told again.
+    _tick(job, history, client, FROZEN_NOW + timedelta(minutes=15, hours=12))
+    assert len(client.notifications) == 2
+    _tick(job, history, client, FROZEN_NOW + timedelta(minutes=15, hours=24))
+    assert len(client.notifications) == 3
+
 
 # -- AC 4 ---------------------------------------------------------------------------
 
