@@ -714,7 +714,7 @@ def test_a_fallback_that_finds_the_checkout_busy_ends_its_run(
     assert open_run(records) is None
     assert fallback.run_id == records[3].run_id
     assert (fallback.extra or {})["reason"] == "quota_exhausted"
-    assert "held by another dispatch" in (fallback.extra or {})["error"]
+    assert "held by another dispatch" in str((fallback.extra or {})["error"])
     assert (records[5].extra or {})["retry_of"] == fallback.run_id
     assert client.notifications == [
         (f"herdr-routines: {name} failed", "quota_exhausted", "request")
