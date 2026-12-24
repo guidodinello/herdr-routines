@@ -353,6 +353,89 @@ def test_run_ci_gate_says_when_it_could_not_confirm() -> None:
     assert verdict.confirmed is False
 
 
+def test_run_ci_gate_reports_a_failed_check_though_others_never_finish() -> None:
+    rollup = [_actions_check("FAILURE", name="lint"), _RUNNING_CHECK]
+    gh = FakeGhClient(pr_views=[{"statusCheckRollup": rollup}])
+    clock = _FakeClock()
+
+    verdict = run_ci_gate(
+        gh,
+        owner="o",
+        repo="r",
+        pr=1,
+        timeout_s=30.0,
+        clock=clock,
+        sleep=clock.sleep,
+    )
+
+    assert verdict.passed is False
+    assert verdict.confirmed is True
+    assert verdict.reason == "CI check(s) failed: lint"
+
+
+def test_run_ci_gate_does_not_report_the_failed_checks_of_another_commit() -> None:
+    view: dict[str, object] = {
+        "headRefOid": "old",
+        "statusCheckRollup": [_actions_check("FAILURE")],
+    }
+    clock = _FakeClock()
+
+    verdict = run_ci_gate(
+        FakeGhClient(pr_views=[view]),
+        owner="o",
+        repo="r",
+        pr=1,
+        head_sha="new",
+        timeout_s=30.0,
+        clock=clock,
+        sleep=clock.sleep,
+    )
+
+    assert verdict.confirmed is False
+
+
+def test_run_ci_gate_starts_the_grace_time_when_the_head_arrives() -> None:
+    """A head that lags behind the push must not use up the time its checks get to
+    appear."""
+    stale: dict[str, object] = {"headRefOid": "old", "statusCheckRollup": []}
+    arrived: dict[str, object] = {"headRefOid": "new", "statusCheckRollup": []}
+    red: dict[str, object] = {
+        "headRefOid": "new",
+        "statusCheckRollup": [_actions_check("FAILURE")],
+    }
+    clock = _FakeClock()
+
+    verdict = run_ci_gate(
+        FakeGhClient(pr_views=[*[stale] * 5, arrived, red]),
+        owner="o",
+        repo="r",
+        pr=1,
+        head_sha="new",
+        clock=clock,
+        sleep=clock.sleep,
+    )
+
+    assert verdict.passed is False
+    assert verdict.confirmed is True
+
+
+def test_run_ci_gate_does_not_sleep_past_its_timeout() -> None:
+    gh = FakeGhClient(pr_views=[{"statusCheckRollup": [_RUNNING_CHECK]}])
+    clock = _FakeClock()
+
+    run_ci_gate(
+        gh,
+        owner="o",
+        repo="r",
+        pr=1,
+        timeout_s=20.0,
+        clock=clock,
+        sleep=clock.sleep,
+    )
+
+    assert clock.now == 20.0
+
+
 def _unanswered_thread(thread_id: str) -> dict[str, object]:
     node = {
         "id": thread_id,

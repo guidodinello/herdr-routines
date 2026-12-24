@@ -171,9 +171,13 @@ def run_ci_gate(
     then evaluate. With `head_sha`, only the checks of that commit count: right after a
     push GitHub can still answer with the previous head's. This function only reports
     the result, the caller decides what to do with it. Bounded to `timeout_s` so a stuck
-    check can't eat the deadline; running out of it is an unconfirmed verdict."""
+    check can't eat the deadline. Running out of it with a check already failed is that
+    failure; with none failed it is an unconfirmed verdict."""
     start = clock()
     deadline = start + timeout_s
+    # The grace for an empty rollup runs from the first read of the right commit, so a
+    # head that lags behind the push does not use it up.
+    grace_from = start if head_sha is None else None
     while True:
         view = gh.pr_view(owner=owner, repo=repo, number=pr)
         raw_checks = view.get("statusCheckRollup")
@@ -185,13 +189,18 @@ def run_ci_gate(
         stale = head_sha is not None and view.get("headRefOid") != head_sha
 
         if not stale:
+            if grace_from is None:
+                grace_from = clock()
             if checks:
                 if all(check_outcome(c) is not None for c in checks):
                     return evaluate_ci_checks(checks)
-            elif clock() >= start + empty_rollup_grace_s:
+            elif clock() >= grace_from + empty_rollup_grace_s:
                 return evaluate_ci_checks(checks)
 
-        if clock() >= deadline:
+        now = clock()
+        if now >= deadline:
+            if not stale and failed_checks(checks):
+                return evaluate_ci_checks(checks)
             waiting = (
                 f" (the PR head is not {head_sha} yet)" if stale and head_sha else ""
             )
@@ -200,7 +209,7 @@ def run_ci_gate(
                 reason=f"CI checks still pending after {timeout_s:.0f}s{waiting}",
                 confirmed=False,
             )
-        sleep(poll_interval_s)
+        sleep(min(poll_interval_s, deadline - now))
 
 
 # ---------------------------------------------------------------------------
@@ -692,6 +701,7 @@ def run_stage_gate(
     trusted_authors: frozenset[str] | None = None,
     given_thread_ids: frozenset[str] | None = None,
     head_sha: str | None = None,
+    ci_timeout_s: float = CI_POLL_TIMEOUT_S,
 ) -> GateVerdict:
     """Dispatch one gate by its CLI stage token. Raises `ValueError` for an unknown token
     or a missing requirement, so the CLI can exit 2 / the pipeline can abort rather than
@@ -740,7 +750,14 @@ def run_stage_gate(
     if token == "ci":
         if pr is None:
             raise ValueError("gate ci requires a PR number")
-        return run_ci_gate(gh, owner=owner, repo=repo, pr=pr, head_sha=head_sha)
+        return run_ci_gate(
+            gh,
+            owner=owner,
+            repo=repo,
+            pr=pr,
+            head_sha=head_sha,
+            timeout_s=ci_timeout_s,
+        )
     raise ValueError(
         f"unknown gate stage {stage!r} (expected one of {', '.join(GATE_STAGE_CHOICES)})"
     )

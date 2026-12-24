@@ -32,7 +32,7 @@ from typing import Any, Final, cast
 
 import pytest
 
-from herdr_routines import pipeline_run, runner, tick
+from herdr_routines import gates, pipeline_run, runner, tick
 from herdr_routines.auto_fix import (
     GhClient,
     PostedBody,
@@ -2988,6 +2988,92 @@ def test_stage_7_is_not_started_when_the_ci_status_cannot_be_read(
     assert outcome.reason == "ci_status_unavailable", outcome
     assert outcome.stage == 7
     assert not [c for c in client.started if c["name"].startswith("pl-7")]
+
+
+_RUNNING_CHECK: dict[str, Any] = GREEN_CHECK | {
+    "name": "Lint Python",
+    "status": "IN_PROGRESS",
+    "conclusion": "",
+}
+
+
+@pytest.mark.parametrize(
+    ("checks", "reason"),
+    [
+        ([_RUNNING_CHECK], None),
+        ([RED_CHECK], "gate_ci_failed"),
+        ([RED_CHECK, _RUNNING_CHECK], "gate_ci_failed"),
+    ],
+    ids=["pending", "failed", "failed-and-pending"],
+)
+def test_past_the_deadline_the_final_ci_check_reads_once(
+    prepared: PipelineFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    checks: list[dict[str, Any]],
+    reason: str | None,
+) -> None:
+    deadline = prepared.state()["deadline_epoch"]
+    now = [time.time()]
+    gh = FakeGh()
+    client = _client()
+
+    def outlive_the_deadline(_worktree: Path, _text: str) -> None:
+        now[0] = deadline + 1
+        gh.checks = checks
+
+    def no_sleep(seconds: float) -> None:
+        pytest.fail(f"Gate CI slept {seconds} s with no time left")
+
+    client.hooks[7] = outlive_the_deadline
+    assert gates.run_ci_gate.__kwdefaults__ is not None
+    monkeypatch.setitem(gates.run_ci_gate.__kwdefaults__, "sleep", no_sleep)
+
+    outcome, _fake, _gh = _run(prepared, client=client, gh=gh, clock=lambda: now[0])
+
+    assert outcome.reason == reason, outcome
+    report = prepared.report.read_text()
+    assert ("CI was not confirmed: " in report) is (reason is None)
+
+
+@pytest.mark.parametrize(
+    ("time_left", "waited"),
+    [(40.0, 40.0), (36_000.0, 600.0), (None, 600.0)],
+    ids=["deadline-near", "deadline-far", "no-deadline"],
+)
+def test_the_final_ci_wait_ends_at_the_deadline(
+    prepared: PipelineFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    time_left: float | None,
+    waited: float,
+) -> None:
+    deadline = prepared.state()["deadline_epoch"]
+    if time_left is None:
+        state = prepared.state() | {"deadline_epoch": None}
+        prepared.state_json.write_text(json.dumps(state))
+    now = [time.time()]
+    gate_clock = [0.0]
+    gh = FakeGh()
+    client = _client()
+
+    def leave_a_check_running(_worktree: Path, _text: str) -> None:
+        if time_left is not None:
+            now[0] = deadline - time_left
+        gh.checks = [_RUNNING_CHECK]
+
+    def pass_time(seconds: float) -> None:
+        gate_clock[0] += seconds
+
+    client.hooks[7] = leave_a_check_running
+    assert gates.run_ci_gate.__kwdefaults__ is not None
+    monkeypatch.setitem(gates.run_ci_gate.__kwdefaults__, "sleep", pass_time)
+    monkeypatch.setitem(
+        gates.run_ci_gate.__kwdefaults__, "clock", lambda: gate_clock[0]
+    )
+
+    outcome, _fake, _gh = _run(prepared, client=client, gh=gh, clock=lambda: now[0])
+
+    assert outcome.outcome == "ok", outcome
+    assert gate_clock[0] == waited
 
 
 def _resume_after(prepared: PipelineFixture, stage: int) -> None:

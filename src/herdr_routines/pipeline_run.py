@@ -59,6 +59,7 @@ from herdr_routines.auto_fix import (
 )
 from herdr_routines.config import DEFAULT_TRUSTED_REVIEW_AUTHORS
 from herdr_routines.gates import (
+    CI_POLL_TIMEOUT_S,
     GateVerdict,
     gate3_test_names,
     gate3_test_names_present,
@@ -833,10 +834,18 @@ def _failed_ci_checks(state: _State, *, gh: GhClient, owner: str, repo: str) -> 
 
 
 def _final_ci_gate(
-    state: _State, *, gh: GhClient, owner: str, repo: str, runner: Runner
+    state: _State,
+    *,
+    gh: GhClient,
+    owner: str,
+    repo: str,
+    runner: Runner,
+    clock: Callable[[], float],
 ) -> GateVerdict:
-    """Gate CI on the commit the run leaves on origin. Never raises: anything that
-    stops it from reaching an answer is an unconfirmed verdict."""
+    """Gate CI on the commit the run leaves on origin. It waits no longer than the run's
+    deadline, and past it reads GitHub once: the unit is killed not long after, which
+    would lose the report. Never raises: anything that stops it from reaching an answer
+    is an unconfirmed verdict."""
     ref = f"refs/heads/{state.branch}"
     code, stdout, stderr = runner(
         ["git", "-C", str(state.worktree), "ls-remote", "origin", ref],
@@ -848,6 +857,9 @@ def _final_ci_gate(
             reason=f"git ls-remote origin {ref}: {stderr.strip() or 'no such ref'}",
             confirmed=False,
         )
+    timeout_s = CI_POLL_TIMEOUT_S
+    if state.deadline_epoch is not None:
+        timeout_s = max(0.0, min(timeout_s, state.deadline_epoch - clock()))
     try:
         return run_stage_gate(
             "ci",
@@ -857,6 +869,7 @@ def _final_ci_gate(
             repo=repo,
             pr=state.pr_number,
             head_sha=stdout.split()[0],
+            ci_timeout_s=timeout_s,
         )
     except (RuntimeError, ValueError, OSError) as e:
         return GateVerdict(
@@ -2409,7 +2422,9 @@ def run_pipeline(
                 f"re-signed {resigned} unsigned commit(s) on {state.branch}"
             )
 
-    ci = _final_ci_gate(state, gh=gh_client, owner=owner, repo=repo, runner=run)
+    ci = _final_ci_gate(
+        state, gh=gh_client, owner=owner, repo=repo, runner=run, clock=clock
+    )
     if not ci.passed and ci.confirmed:
         notify(f"pipeline {run_id}: gate ci failed")
         return finish(
