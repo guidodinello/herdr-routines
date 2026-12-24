@@ -741,13 +741,11 @@ def test_review_flow_lets_the_others_go_before_a_walled_target(
     )
 
 
-def test_review_flow_forgets_a_wall_after_a_day(
+def test_review_flow_forgets_a_wall_only_after_another_target_has_had_a_turn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    walled = {"now": True}
-
     def on_prompt(text: str) -> None:
-        if walled["now"] and "acme/widgets#1" in text:
+        if "acme/widgets#1" in text:
             raise PromptWatchdogKilled(
                 "failure marker matched",
                 marker="Free usage exceeded",
@@ -764,20 +762,29 @@ def test_review_flow_forgets_a_wall_after_a_day(
         ),
         client=lambda _gh: ReviewHerdrClient(on_prompt=on_prompt),
         max_workers_per_tick=1,
+        # The healthy PR must still be in the queue on the third run.
+        max_attempts_per_target=3,
     )
+
+    def run_after(hours: int) -> None:
+        # As after new commits: the healthy PR is up for review again.
+        env.gh.posted.clear()
+        env.gh.posted_bodies.clear()
+        tick._process_job(
+            env.job,
+            env.history,
+            client=env.client,  # type: ignore[arg-type]
+            now=NOW + timedelta(hours=hours),
+        )
 
     env.run()
-    walled["now"] = False
-    tick._process_job(
-        env.job,
-        env.history,
-        client=env.client,  # type: ignore[arg-type]
-        now=NOW + timedelta(hours=25),
-    )
+    run_after(25)
+    run_after(50)
 
-    # The walled target is the oldest again, so it is first under the cap.
-    assert [r.extra["target_key"] for r in env.target_records()[1:] if r.extra] == [
-        "acme/widgets#1"
+    assert [r.extra["target_key"] for r in env.target_records() if r.extra] == [
+        "acme/widgets#1",
+        "acme/widgets#2",
+        "acme/widgets#1",
     ]
 
 

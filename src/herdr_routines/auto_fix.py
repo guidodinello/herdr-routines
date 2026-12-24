@@ -892,7 +892,8 @@ def is_eligible(
 
 _NEVER_WALLED = datetime.min.replace(tzinfo=UTC)
 # How long a quota wall is remembered. After it the wall is announced again, and the target
-# that hit it goes back to its place in the queue (issue 105).
+# that hit it may go back to its place in the queue, once a target has finished without a
+# wall since (issue 105).
 QUOTA_WALL_MEMORY = timedelta(hours=24)
 
 
@@ -904,22 +905,24 @@ def last_quota_walls(
     now: datetime,
 ) -> defaultdict[object, datetime]:
     """When each target last hit a model quota wall, keyed by the history field naming it;
-    a target with no wall in the last `QUOTA_WALL_MEMORY` reads as the earliest datetime.
-    Sorting a queue on this puts the walled targets last, the latest wall at the end.
+    a target with no remembered wall reads as the earliest datetime. Sorting a queue on
+    this puts the walled targets last, the latest wall at the end.
 
     A wall is a text match on the agent's screen and costs no attempt (issue 105), so
     without that order a target that keeps matching would hold back the others for good.
-    The order expires, so a walled target is behind the others for a day at most. A target
-    that keeps matching then holds the others back for one wait a day, or on every run of
-    a job that runs no more than once a day."""
+    A wall is forgotten once it is older than `QUOTA_WALL_MEMORY`, but not before a target
+    has finished without a wall since. So the others get a run in between however far
+    apart the runs are, and a walled target still comes back."""
     walls: defaultdict[object, datetime] = defaultdict(lambda: _NEVER_WALLED)
     for record in read_job(history_path, job_name):
         extra = record.extra or {}
-        if (
-            extra.get("reason") == "quota_exhausted"
-            and now - record.ts <= QUOTA_WALL_MEMORY
-        ):
+        if extra.get("reason") == "quota_exhausted":
             walls[extra.get(field)] = record.ts
+        elif record.state in ("done", "failed") and field in extra:
+            # A target had its turn without a wall: the walls old enough by now go.
+            for target, hit in list(walls.items()):
+                if now - hit > QUOTA_WALL_MEMORY:
+                    del walls[target]
     return walls
 
 

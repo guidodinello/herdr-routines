@@ -220,10 +220,10 @@ def cap_candidates(
 ) -> tuple[list[Candidate], list[Candidate]]:
     """Keep the first *max_workers* candidates; the rest are ``over_cap``.
 
-    Candidates arrive oldest-first, with those that hit a quota wall in the last day moved
-    back, so the cap starves the newest, never the backlog. A walled one is behind the
-    others for a day at most; one that keeps matching then holds them back for one wait a
-    day, or on every run of a job that runs no more than once a day."""
+    Candidates arrive oldest-first, with those that hit a remembered quota wall moved
+    back, so the cap starves the newest, never the backlog. A walled one comes back once
+    its wall is a day old and another target has finished without one since
+    (`auto_fix.last_quota_walls`), so it cannot hold the others back on every run."""
     kept = list(candidates[:max_workers])
     over = [replace(c, skip_reason="over_cap") for c in candidates[max_workers:]]
     return kept, over
