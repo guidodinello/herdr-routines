@@ -358,7 +358,7 @@ def run_agent_with_fallback(
 
     The second agent works in the same place, is told a first one ran, and gets what is left
     of `task.timeout_ms`, so both fit in the time limit of one. `already_done` is asked about
-    an agent that finished with the wall on its screen: it has perhaps done the work already,
+    any agent the wall stopped, killed or finished: it has perhaps done the work already,
     and a second agent would do it twice.
 
     Returns the second agent's end once it was prompted. Otherwise the first one stands, with
@@ -367,7 +367,7 @@ def run_agent_with_fallback(
     first = run_agent(client, task)
     if first.kind != "quota" or not has_fallback(task.job):
         return first
-    if first.finished and already_done is not None and already_done(first):
+    if already_done is not None and already_done(first):
         return first
 
     model = task.job.fallback_model

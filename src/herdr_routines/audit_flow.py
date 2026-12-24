@@ -9,7 +9,6 @@ import shutil
 import subprocess
 from dataclasses import dataclass, replace
 from datetime import datetime
-from functools import partial
 from pathlib import Path
 from typing import Final, Literal
 
@@ -419,11 +418,10 @@ def _run_audit(
         _cleanup_worktree(job.repo, wt_path)
 
 
-def _fix_pr_is_open(job: Job, branch: str, end: AgentEnd) -> bool:
-    """Whether the fix worker finished and `branch` has an open PR: it has then done its
-    work, whatever its screen shows. When GitHub cannot be read, nothing is proven."""
-    if not end.finished:
-        return False
+def _fix_pr_is_open(job: Job, branch: str) -> bool:
+    """Whether `branch` has an open PR. Opening it is the fix worker's last step before the
+    summary, so it has then done its work, even if the quota wall killed it right after.
+    When GitHub cannot be read, nothing is proven."""
     try:
         return has_open_pr(job.repo, branch)
     except GitHubError as e:
@@ -478,7 +476,7 @@ def _dispatch_audit_fix(
             findings_path=paths.manifest,
         )
         agent_name = build_gate_worker_agent_name(job.name, run_id)
-        work_done = partial(_fix_pr_is_open, job, build_branch_name(job.name, run_id))
+        branch = build_branch_name(job.name, run_id)
         end = run_agent_with_fallback(
             client,
             AgentTask(
@@ -490,9 +488,9 @@ def _dispatch_audit_fix(
                 tail_id=f"{run_id}-fix",
                 timeout_ms=job.timeout_ms,
             ),
-            already_done=work_done,
+            already_done=lambda _: _fix_pr_is_open(job, branch),
         )
-        if end.kind == "quota" and work_done(end):
+        if end.kind == "quota" and _fix_pr_is_open(job, branch):
             return replace(end, kind="settled", reason=None, error=None)
         return end
     finally:

@@ -360,8 +360,8 @@ and event fix workers, the `target: base` fix worker, the audit agent and the au
   so the run is no longer than before. With too little of it left, no second agent starts.
 - **Work already done:** a PR or event worker that finished with the wall on its screen has its
   settle gates run first, and gets no second agent when they all pass. An audit fix worker that
-  finished with it, and whose branch has an open PR, is `done`: no second agent, and its findings
-  are handed off. When GitHub cannot be read the wall stands. A base or audit agent that wrote its
+  the wall stopped, killed or finished, and whose branch has an open PR, is `done`: no second
+  agent, and its findings are handed off. When GitHub cannot be read the wall stands. A base or audit agent that wrote its
   report or manifest is not read as walled.
 - **No attempt spent:** an audit fix row that is `quota_exhausted` gives its findings their attempt
   back, so walls never suppress a finding (issue 105).

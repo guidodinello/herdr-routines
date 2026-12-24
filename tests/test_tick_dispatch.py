@@ -1557,6 +1557,7 @@ def test_a_fallback_audit_that_writes_no_manifest_still_names_its_model(
     [(False, 1, 1), (True, 1, 1), (True, 2, 2)],
     ids=["no_fallback", "first_agent_opened_it", "second_agent_opened_it"],
 )
+@pytest.mark.parametrize("status", ["idle", None], ids=["finished", "killed"])
 def test_a_walled_audit_fix_worker_whose_pr_is_open_has_done_its_work(
     audit_repo: Path,
     history: Path,
@@ -1564,6 +1565,7 @@ def test_a_walled_audit_fix_worker_whose_pr_is_open_has_done_its_work(
     with_fallback: bool,
     open_from: int,
     agents: int,
+    status: str | None,
 ) -> None:
     """Its findings are handed off: left queued, the next cycle would open a second PR.
     `open_from` is the first time of asking at which the branch has an open PR."""
@@ -1579,7 +1581,7 @@ def test_a_walled_audit_fix_worker_whose_pr_is_open_has_done_its_work(
         return len(asked) >= open_from
 
     patch_dispatch(monkeypatch, "has_open_pr", has_open_pr)
-    client = _Walled(FIX_AGENT, "idle")
+    client = _Walled(FIX_AGENT, status)
 
     _tick_audit(job, history, client)
 

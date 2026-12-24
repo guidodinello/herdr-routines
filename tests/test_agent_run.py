@@ -920,10 +920,11 @@ def test_both_agents_share_one_time_limit(
 
 
 @pytest.mark.parametrize(("done", "starts"), [(True, 1), (False, 2)])
-def test_a_finished_agent_that_already_did_the_work_gets_no_second_one(
-    tmp_path: Path, done: bool, starts: int
+@pytest.mark.parametrize("killed", [False, True], ids=["finished", "killed"])
+def test_a_walled_agent_that_already_did_the_work_gets_no_second_one(
+    tmp_path: Path, killed: bool, done: bool, starts: int
 ) -> None:
-    client = TwoRuns(_SETTLED_ON_WALL, _WORKED)
+    client = TwoRuns(_killed() if killed else _SETTLED_ON_WALL, _WORKED)
     asked: list[AgentEnd] = []
 
     def already_done(end: AgentEnd) -> bool:
@@ -935,14 +936,6 @@ def test_a_finished_agent_that_already_did_the_work_gets_no_second_one(
     assert len(client.started) == starts
     assert [e.kind for e in asked] == ["quota"]
     assert end.kind == ("quota" if done else "settled")
-
-
-def test_an_agent_the_wall_stopped_is_not_asked_about(tmp_path: Path) -> None:
-    client = TwoRuns(_killed(), _WORKED)
-
-    end = _fall_back(client, _two_models(tmp_path), lambda _end: pytest.fail("asked"))
-
-    assert end.fallback_model == "vendor/second"
 
 
 def test_the_first_agents_proof_file_is_removed(tmp_path: Path) -> None:
