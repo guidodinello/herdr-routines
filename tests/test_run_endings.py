@@ -117,7 +117,7 @@ def test_the_pipelines_own_reason_reaches_history_and_the_message(
     (tmp_path / "run").mkdir()
     records, client = _reconciled(tmp_path, monkeypatch, ran(tmp_path / "run"))
 
-    (failed,) = [r for r in records if r.state == "failed"]
+    (failed,) = (r for r in records if r.state == "failed")
     assert (failed.extra or {}).get("reason") == reason
     assert [body for _, body, _ in client.notifications] == [reason]
 
@@ -145,7 +145,7 @@ def test_a_reason_from_a_later_version_is_recorded_as_written(
         tmp_path, monkeypatch, "## Outcome: failed (Flux_Capacitor_Drained)\n"
     )
 
-    (failed,) = [r for r in records if r.state == "failed"]
+    (failed,) = (r for r in records if r.state == "failed")
     assert (failed.extra or {}).get("reason") == "Flux_Capacitor_Drained"
     assert _scheduled_retries(records) == []
 
@@ -205,7 +205,7 @@ def test_the_retry_of_an_event_run_still_names_the_event(
 
     records = read_job(history_path, job.name)
     (marker,) = _scheduled_retries(records)
-    first, retry = [r for r in records if r.state == "running"]
+    first, retry = (r for r in records if r.state == "running")
     for row in (marker, retry):
         extra = row.extra or {}
         assert (extra.get("event_id"), extra.get("event_number")) == (

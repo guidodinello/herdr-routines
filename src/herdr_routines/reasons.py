@@ -274,7 +274,7 @@ _RULES: Final[dict[Reason, Rule]] = {
     "outcome_marker_unrecognized": _DEFAULT,
 }
 
-_BY_TEXT: Final[dict[str, Rule]] = {name: found for name, found in _RULES.items()}
+_BY_TEXT: Final[dict[str, Rule]] = dict(_RULES.items())
 # Names built at run time whose rule is not the default one. The other families
 # (`verify_failed:`, `gate_<n>_failed`, `stage_sessions_invalid_<n>`) take the default.
 _FAMILIES: Final[tuple[tuple[str, Rule], ...]] = (("unsettled_status_", _REVIEWED),)
