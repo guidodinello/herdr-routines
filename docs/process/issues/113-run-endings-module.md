@@ -39,7 +39,8 @@ retry decision, whether an attempt was used up, and the summary line.
 - Edits a fix worker leaves are named whatever it ended as, and told again when a later worker
   dirties a tree somebody cleaned.
 - A pipeline run sends one message, from the tick.
-- A run that raises is told; one nobody asked for that keeps raising, once a day.
+- A run that raises is told. For a gated job, and for an error before any run, once while it
+  keeps happening, then daily.
 - Every row is written before its message, and an audit failure sounds like any other failure.
 - A run's final row names its trigger, and its report when it has one.
 

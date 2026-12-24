@@ -495,15 +495,11 @@ def _started(records: list[HistoryRecord]) -> set[str]:
 
 
 def _due_for_a_reminder(records: list[HistoryRecord], *, now: datetime) -> bool:
-    """Whether an error nobody asked about, outside any started run, should be told. It can
-    raise again on every tick, a polled event run with a run_id of its own each time, so
-    the first in a row tells, then once a day; a finished run in between starts a new
-    streak."""
-    started = _started(records)
+    """Whether an error that may raise again and again should be told: the first in a row
+    tells, then once a day. A finished run in between starts a new streak."""
     told: datetime | None = None
     for record in records:
-        unexpected = (record.extra or {}).get("reason") == "unexpected_error"
-        if unexpected and record.run_id not in started:
+        if (record.extra or {}).get("reason") == "unexpected_error":
             if told is None or record.ts - told >= QUOTA_WALL_MEMORY:
                 told = record.ts
         elif (
@@ -525,7 +521,8 @@ def _record_unexpected(
     holds_job_lock: bool,
 ) -> bool:
     """Write `end_unexpected`'s row, if one is due. Returns whether to tell: always for a
-    run a person asked for or one with a `running` row, else by `_due_for_a_reminder`."""
+    run a person asked for, and for one with a `running` row unless the job is gated, else
+    by `_due_for_a_reminder`."""
     records = read_job(history_path, job.name)
     run = open_run(records)
     own = None if occurrence is None else occurrence.run_id
@@ -548,9 +545,10 @@ def _record_unexpected(
     trigger = None if occurrence is None else occurrence.extra.get("trigger")
     if trigger is not None:
         extra["trigger"] = trigger
+    # A gated job runs every few minutes, so what keeps raising is told once a day.
     tell = (
         trigger in PERSON_TRIGGERS
-        or (held or own) in _started(records)
+        or (job.kind != "gated" and (held or own) in _started(records))
         or _due_for_a_reminder(records, now=now)
     )
     _write(

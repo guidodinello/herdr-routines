@@ -337,6 +337,65 @@ def test_an_error_before_any_run_is_told_once_a_day(
     assert told == [1, 1, 2]
 
 
+def test_a_gated_job_that_raises_on_every_run_is_told_once_a_day(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It runs every few minutes. A run that finishes in between starts over."""
+    monkeypatch.setenv("HERDR_PLUGIN_STATE_DIR", str(tmp_path / "state"))
+    history_path = tmp_path / "state" / "history.jsonl"
+    job = make_job(
+        tmp_path,
+        kind="gated",
+        target="base",
+        cron="*/5 * * * *",
+        checks=(GateCheck(kind="command", command="true"),),
+        max_attempts_per_target=3,
+    )
+    config = RoutinesConfig(jobs=(job,))
+    client = FakeClient()
+
+    def broken(job: Job) -> Path:
+        # Not one of the errors a flow expects from a sync, so it reaches the tick.
+        raise ValueError("boom")
+
+    run_tick(config, history_path, client=client, now=REGISTER_AT)  # type: ignore[arg-type]
+
+    told = []
+    for minutes, sync in (
+        (0, broken),
+        (5, broken),
+        (24 * 60, broken),
+        (24 * 60 + 5, lambda job: job.repo),
+        (24 * 60 + 10, broken),
+    ):
+        patch_dispatch(monkeypatch, "ensure_repo", sync)
+        at = CRON_AT + timedelta(minutes=minutes)
+        run_tick(config, history_path, client=client, now=at)  # type: ignore[arg-type]
+        told.append(sum(b == "unexpected_error" for _, b, _ in client.notifications))
+
+    assert told == [1, 1, 2, 2, 3]
+    raised = [r for r in read_job(history_path, job.name) if r.state == "failed"]
+    assert [(r.extra or {}).get("reason") for r in raised] == [
+        *["unexpected_error"] * 3,
+        # The run that finished: this repo is no git repo.
+        "worktree_creation_failed",
+        "unexpected_error",
+    ]
+
+
+def test_a_routine_that_raises_on_every_run_is_told_every_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config, history_path = _daily_routine(tmp_path, monkeypatch, cron="*/5 * * * *")
+    patch_dispatch(monkeypatch, "execute_run", _boom)
+    client = FakeClient()
+
+    for after in (timedelta(0), timedelta(minutes=5)):
+        run_tick(config, history_path, client=client, now=CRON_AT + after)  # type: ignore[arg-type]
+
+    assert [body for _, body, _ in client.notifications] == ["unexpected_error"] * 2
+
+
 def _fail_lock_releases(monkeypatch: pytest.MonkeyPatch) -> None:
     real = tick_module.job_lock
 
