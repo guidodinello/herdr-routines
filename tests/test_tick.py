@@ -3748,7 +3748,8 @@ def test_base_gate_exhausted_budget_skips_fix_agent_when_checks_fail(
 
 class _BaseWorkerClient:
     """A base-target fix worker that fails at `fail_at`, or ends as `ending`: `idle`,
-    `blocked`, or `quota` (the watchdog kills it on opencode's quota screen)."""
+    `blocked`, `quota` (the watchdog kills it on opencode's quota screen), or
+    `quota_settled` / `quota_blocked` (it settles with that screen showing)."""
 
     def __init__(self, *, fail_at: str | None = None, ending: str = "idle") -> None:
         self.fail_at = fail_at
@@ -3780,10 +3781,22 @@ class _BaseWorkerClient:
                 marker="Free usage exceeded",
                 screen_text="Error: Free usage exceeded",
             )
+        if self.ending.startswith("quota_"):
+            return "blocked" if self.ending == "quota_blocked" else "idle"
         return self.ending
 
     def agent_read_visible(self, target, *, lines=200):
-        return ""
+        screens = {
+            "quota_settled": "quota_shaped_settled_error",
+            "quota_blocked": "quota_zen_free_limit_modal_blocked",
+        }
+        if self.ending not in screens:
+            return ""
+        fixtures = Path(__file__).parent / "fixtures" / "opencode2_screens"
+        return (fixtures / f"{screens[self.ending]}.txt").read_text()
+
+    def agent_session_id(self, target):
+        return "ses-base"
 
     def pane_close(self, pane_id):
         pass
@@ -3901,7 +3914,7 @@ def test_base_quota_wall_is_not_an_attempt_and_starts_a_wait(
     assert len(client.notifications) == 1, "a second wall in a row is silent"
 
     green.write_text("")
-    assert world.tick(58) == "a: done (gate passed)"
+    assert world.tick(113) == "a: done (gate passed)"
     assert world.last()["gate"] == "passed"
 
 
@@ -3916,3 +3929,53 @@ def test_blocked_base_fix_worker_is_blocked_everywhere(
     assert summary == "a: failed (blocked)"
     assert world.last()["reason"] == "blocked"
     assert client.notifications == [("herdr-routines: a failed", "blocked", "request")]
+
+
+def test_a_retry_after_a_quota_wall_runs_once_the_wait_is_over(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = _BaseWorkerClient(ending="quota")
+    world = _BaseGateWorld(
+        tmp_path,
+        monkeypatch,
+        client,
+        agent_kind="opencode",
+        cron="0 6 * * *",
+        retry_attempts=1,
+        retry_on=("quota_exhausted",),
+    )
+    assert world.tick(61) == "a: failed (quota_exhausted)"  # 06:01
+
+    for minute in (70, 90, 110):
+        assert "quota_wait" in world.tick(minute)
+    waits = [
+        r
+        for r in read_job(world.history_path, "a")
+        if (r.extra or {}).get("reason") == "quota_wait"
+    ]
+    assert len(waits) == 1
+    world.tick(117)  # 06:57
+
+    assert len(client.started) == 2
+
+
+@pytest.mark.parametrize(
+    ("ending", "status"), [("quota_settled", "idle"), ("quota_blocked", "blocked")]
+)
+def test_base_quota_screen_keeps_the_full_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str, status: str
+) -> None:
+    client = _BaseWorkerClient(ending=ending)
+    world = _BaseGateWorld(tmp_path, monkeypatch, client, agent_kind="opencode")
+
+    assert world.tick(1) == "a: failed (quota_exhausted)"
+
+    extra = world.last()
+    assert extra["reason"] == "quota_exhausted"
+    assert "failure marker matched" in extra["error"]
+    assert extra["session_id"] == "ses-base"
+    assert extra["final_agent_status"] == status
+    assert extra["gate_output_path"]
+    assert "failed_checks" in extra
+    ((_, body, _),) = client.notifications
+    assert "failure marker matched" in (body or "")

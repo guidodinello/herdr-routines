@@ -19,7 +19,12 @@ from herdr_routines.auto_fix import attempt_count_for_pr
 from herdr_routines.config import GateCheck, Job, RoutinesConfig
 from herdr_routines.dispatch_common import Occurrence
 from herdr_routines.herdr import PromptWatchdogKilled
-from herdr_routines.history import HistoryExtra, HistoryRecord, read_job
+from herdr_routines.history import (
+    HistoryExtra,
+    HistoryRecord,
+    is_currently_running,
+    read_job,
+)
 from herdr_routines.runner import make_run_id
 from herdr_routines.tick import run_tick
 from tests.dispatch_modules import patch_dispatch
@@ -249,12 +254,12 @@ class World:
         self.summary = outcome.summaries[0]
         return now
 
-    def manual_run(self, at: datetime) -> None:
-        """What `herdr-routines run` does at `at`."""
+    def manual_run(self, at: datetime, *, trigger: str = "manual") -> None:
+        """What `herdr-routines run` does at `at`, or a `/job` message (`request`)."""
         tick.dispatch_manual_occurrence(
             self.job,
             self.history_path,
-            Occurrence(make_run_id(self.job.name, at), HistoryExtra(trigger="manual")),
+            Occurrence(make_run_id(self.job.name, at), HistoryExtra(trigger=trigger)),
             client=self.client,  # type: ignore[arg-type]
             now=at,
         )
@@ -662,8 +667,9 @@ def test_no_worker_and_no_message_while_waiting_after_a_quota_wall(
 
     assert world.client.prompts == 1
     assert len(world.client.notifications) == sent
+    # One row per wait, not one per tick.
     waits = world.rows("quota_wait")
-    assert [(r.state, _extra_of(r)["target"]) for r in waits] == [("skipped", "pr")] * 3
+    assert [(r.state, _extra_of(r)["trigger"]) for r in waits] == [("skipped", "cron")]
     until = (walled_at + timedelta(minutes=55)).isoformat()
     assert world.summary == f"babysit-prs: skipped (quota_wait until {until})"
 
@@ -881,3 +887,161 @@ def test_a_quota_streak_notifies_again_once_a_day(
     assert len(bodies) == 2
     for body in bodies:
         assert f"PR #{PR_NUMBER}: failure marker matched: 'Free usage exceeded'" in body
+
+
+@pytest.mark.parametrize("trigger", ["request", "manual"])
+def test_a_run_a_person_asked_for_ignores_the_wait_and_hears_about_the_wall(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trigger: str
+) -> None:
+    world = _opencode_world(tmp_path, monkeypatch)
+    world.client.ending = "quota_settled"
+    walled_at = world.tick()
+
+    world.manual_run(walled_at + timedelta(minutes=5), trigger=trigger)
+
+    assert world.client.prompts == 2
+    assert len(world.wall_notifications()) == 2
+
+
+def test_a_persons_wall_notification_starts_the_quiet_day_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _opencode_world(tmp_path, monkeypatch)
+    world.client.ending = "quota_settled"
+    world.tick()
+    world.manual_run(world.t0 + timedelta(hours=1))
+    assert len(world.wall_notifications()) == 2
+
+    world.tick(24 * 60 + 30)  # over a day after the first, under one after the manual
+
+    assert world.client.prompts == 3
+    assert len(world.wall_notifications()) == 2
+
+
+def test_a_wall_hit_by_hand_does_not_cost_the_scheduled_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = World(
+        tmp_path,
+        monkeypatch,
+        gh=FakeGh(),
+        client=FakeWorkerClient(),
+        t0=datetime(2026, 12, 1, 9, 0, tzinfo=UTC),
+        cron="0 10 * * *",
+        agent_kind="opencode",
+    )
+    world.client.ending = "quota_settled"
+    world.manual_run(world.t0 + timedelta(minutes=50))  # 09:50
+    world.client.ending = "idle"
+
+    world.tick(61)  # 10:01, inside the wait
+    assert world.client.prompts == 1
+    assert world.summary == (
+        "babysit-prs: skipped (quota_wait until 2026-12-01T10:45:00+00:00)"
+    )
+    world.tick(45)  # 10:46
+
+    assert world.client.prompts == 2
+    triggers = [
+        _extra_of(r).get("trigger") for r in world.records() if r.state == "running"
+    ]
+    assert triggers == ["manual", "cron"]
+
+
+def test_a_worker_that_pushed_is_done_whatever_its_screen_shows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _opencode_world(tmp_path, monkeypatch, numbers=(201, PR_NUMBER))
+    world.client.marker_on = {201}
+
+    def push_201(cwd: str) -> None:
+        if cwd.endswith("autofix-pr201"):
+            world.gh.pushed.add(201)
+
+    world.client.on_prompt = push_201
+
+    world.tick()
+
+    assert world.client.prompts == 2
+    record = world.last_pr_record(201)
+    assert record.state == "done"
+    assert "reason" not in _extra_of(record)
+    assert world.wall_notifications() == []
+
+
+def test_a_marker_explains_a_settled_worker_that_proved_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _opencode_world(tmp_path, monkeypatch)
+    world.client.ending = "quota_settled"
+
+    world.tick()
+
+    record = world.last_pr_record()
+    assert record.state == "failed"
+    extra = _extra_of(record)
+    assert extra["reason"] == "quota_exhausted"
+    assert "failure marker matched: 'Free usage exceeded'" in extra["error"]
+    assert extra["final_agent_status"] == "idle"
+    assert extra["worktree_path"] == str(world.retained)
+    assert _verify_by_gate(record)["pushed_or_replied"] == (
+        False,
+        "worker_pushed_nothing",
+    )
+
+
+def test_a_walled_worker_that_left_edits_still_has_them_named(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _opencode_world(tmp_path, monkeypatch)
+    world.client.ending = "quota_settled"
+    world.client.on_prompt = _dirty
+
+    world.tick()
+
+    assert _extra_of(world.last_pr_record())["reason"] == "quota_exhausted"
+    (note,) = world.wall_notifications()
+    assert f"uncommitted changes kept at {world.retained}" in (note[1] or "")
+
+
+@pytest.mark.parametrize(
+    "why", ["max_attempts_exceeded", "pr_head_unknown", "worktree_reuse_not_clean"]
+)
+def test_the_run_stays_open_while_a_worker_runs_after_a_pr_that_got_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, why: str
+) -> None:
+    world = _opencode_world(
+        tmp_path, monkeypatch, numbers=(201, PR_NUMBER), max_attempts_per_target=1
+    )
+    if why == "max_attempts_exceeded":
+        world.gh.numbers = (201,)
+        world.tick()  # spends 201's only attempt
+        world.gh.numbers = (201, PR_NUMBER)
+    elif why == "pr_head_unknown":
+        world.gh.unknown_head = {201}
+    else:
+        world.hold_dirty(201)
+    open_while_working: list[bool] = []
+    told_while_working: list[str] = []
+
+    def look(cwd: str) -> None:
+        told_while_working.extend(
+            t for t, _, _ in world.client.notifications if "PR #201" in t
+        )
+        open_while_working.append(
+            is_currently_running(
+                world.history_path,
+                world.job.name,
+                timeout_ms=world.job.timeout_ms,
+                now=world.t0 + timedelta(minutes=world.minutes),
+            )
+        )
+
+    world.client.on_prompt = look
+
+    world.tick()
+
+    assert open_while_working == [True]
+    # Its message waits for its row, so a run that dies here tells nobody twice.
+    assert told_while_working == []
+    assert [_extra_of(r)["pr_number"] for r in world.rows(why)] == [201]

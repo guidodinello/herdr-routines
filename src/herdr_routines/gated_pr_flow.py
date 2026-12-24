@@ -34,21 +34,19 @@ from herdr_routines.config import (
     VerifyGate,
 )
 from herdr_routines.dispatch_common import (
-    QUOTA_WAIT_REASON,
     _dirty_worktree_already_reported,
     _find_existing_worktree,
     _notify,
     _notify_gate,
     _pr_worker_is_live,
     _prompt_fix_worker,
+    _quota_verdict,
     _WorkerFailed,
     _WorkerResult,
     _WorkerSettled,
     _worktree_reuse_check,
     quota_already_reported,
     quota_note,
-    quota_wait_summary,
-    quota_wait_until,
 )
 from herdr_routines.herdr import (
     AgentStatus,
@@ -85,21 +83,6 @@ def _process_pr_target(
     Only PRs and review threads from trusted authors (``trusted_review_authors`` plus
     the authenticated gh user, `effective_trusted_authors`) are considered, so no other
     account's text can make a PR eligible or reach a fix worker's prompt."""
-    wait_until = quota_wait_until(history_path, job.name, now=now)
-    if wait_until is not None:
-        # The row closes the `running` one `_gated_cycle` wrote. No notification.
-        append(
-            history_path,
-            HistoryRecord.new(
-                ts=now,
-                job=job.name,
-                state="skipped",
-                run_id=run_id,
-                extra=HistoryExtra(reason=QUOTA_WAIT_REASON, target="pr"),
-            ),
-        )
-        return quota_wait_summary(job.name, wait_until), False
-
     gh = RealGhClient()
 
     # Ensure repo checkout before any git remote / worktree operations
@@ -214,6 +197,10 @@ def _process_pr_target(
         and r.extra.get("reason") == "max_attempts_exceeded"
     }
     unspent: list[tuple[EligiblePR, int]] = []
+    # Rows about PRs that get no worker, each with the (title, body) to send with it. They
+    # are written after the dispatching: a terminal row carrying the run_id would close the
+    # run while its first worker still runs.
+    no_worker: list[tuple[HistoryRecord, tuple[str, str] | None]] = []
     looked_at: list[EligiblePR] = []
     spent_count = 0
     for elig_pr in eligible:
@@ -225,28 +212,20 @@ def _process_pr_target(
         spent_count += 1
         if elig_pr.pr.number in reported_spent:
             continue
-        append(
-            history_path,
-            HistoryRecord.new(
-                ts=now,
-                job=job.name,
-                state="skipped",
-                run_id=run_id,
-                extra=HistoryExtra(
-                    reason="max_attempts_exceeded",
-                    pr_number=elig_pr.pr.number,
-                    attempt=attempt,
-                    target="pr",
-                ),
+        row = HistoryRecord.new(
+            ts=now,
+            job=job.name,
+            state="skipped",
+            run_id=run_id,
+            extra=HistoryExtra(
+                reason="max_attempts_exceeded",
+                pr_number=elig_pr.pr.number,
+                attempt=attempt,
+                target="pr",
             ),
         )
-        if _notify_gate(job, "failure"):
-            _notify(
-                client,
-                f"herdr-routines: {job.name} PR #{elig_pr.pr.number} skipped",
-                body="max_attempts_exceeded",
-                sound="request",
-            )
+        title = f"herdr-routines: {job.name} PR #{elig_pr.pr.number} skipped"
+        no_worker.append((row, (title, "max_attempts_exceeded")))
 
     # A walled PR goes to the back, so a false match cannot hold back the others.
     walls = last_quota_walls(history_path, job.name, field="pr_number")
@@ -288,23 +267,21 @@ def _process_pr_target(
                 job.name,
                 elig_pr.pr.number,
             )
-            append(
-                history_path,
-                HistoryRecord.new(
-                    ts=now,
-                    job=job.name,
-                    state="skipped",
-                    # The run_id links this row to the run's trigger, so a manual run
-                    # does not use up a cron occurrence.
-                    run_id=run_id,
-                    extra=HistoryExtra(
-                        reason="pr_head_unknown",
-                        pr_number=elig_pr.pr.number,
-                        attempt=attempt,
-                        target="pr",
-                    ),
+            row = HistoryRecord.new(
+                ts=now,
+                job=job.name,
+                state="skipped",
+                # The run_id links this row to the run's trigger, so a manual run does
+                # not use up a cron occurrence.
+                run_id=run_id,
+                extra=HistoryExtra(
+                    reason="pr_head_unknown",
+                    pr_number=elig_pr.pr.number,
+                    attempt=attempt,
+                    target="pr",
                 ),
             )
+            no_worker.append((row, None))
             skipped_other += 1
             continue
 
@@ -344,32 +321,29 @@ def _process_pr_target(
             first_detection = not _dirty_worktree_already_reported(
                 history_path, job.name, wt
             )
-            append(
-                history_path,
-                HistoryRecord.new(
-                    ts=now,
-                    job=job.name,
-                    state="skipped",
-                    run_id=run_id,
-                    extra=HistoryExtra(
-                        reason=worker_outcome.reason,
-                        error=worker_outcome.error,
-                        pr_number=elig_pr.pr.number,
-                        headRefName=elig_pr.pr.head_ref,
-                        attempt=attempt,
-                        target="pr",
-                        worktree_path=wt,
-                    ),
+            row = HistoryRecord.new(
+                ts=now,
+                job=job.name,
+                state="skipped",
+                run_id=run_id,
+                extra=HistoryExtra(
+                    reason=worker_outcome.reason,
+                    error=worker_outcome.error,
+                    pr_number=elig_pr.pr.number,
+                    headRefName=elig_pr.pr.head_ref,
+                    attempt=attempt,
+                    target="pr",
+                    worktree_path=wt,
                 ),
             )
-            dirty_worktrees.append((elig_pr.pr.number, wt, worker_outcome.reason))
-            if first_detection and _notify_gate(job, "failure"):
-                _notify(
-                    client,
+            notice = None
+            if first_detection:
+                notice = (
                     f"herdr-routines: {job.name} PR #{elig_pr.pr.number} blocked",
-                    body=f"uncommitted changes in {wt}; rescue or discard by hand",
-                    sound="request",
+                    f"uncommitted changes in {wt}; rescue or discard by hand",
                 )
+            no_worker.append((row, notice))
+            dirty_worktrees.append((elig_pr.pr.number, wt, worker_outcome.reason))
             skipped_other += 1
             continue
 
@@ -412,6 +386,9 @@ def _process_pr_target(
                                 outcome_reason,
                             )
                         )
+            if (marker := _quota_verdict(worker_outcome, verify_results)) is not None:
+                outcome_state = "failed"
+                outcome_reason, outcome_error = "quota_exhausted", marker
         else:
             outcome_reason = worker_outcome.reason
             outcome_error = worker_outcome.error
@@ -465,6 +442,10 @@ def _process_pr_target(
             wall = f"PR #{elig_pr.pr.number}: {outcome_error}"
         dispatched_count += 1
 
+    for row, notice in no_worker:
+        append(history_path, row)
+        if notice is not None and _notify_gate(job, "failure"):
+            _notify(client, notice[0], body=notice[1], sound="request")
     skipped_count = spent_count + skipped_other + skipped_over_cap + held_back
     state: HistoryState = "failed" if failed_count else "done"
 

@@ -42,9 +42,11 @@ DEFAULT_PR_BASE = "main"
 # appends each time a PR exceeds max_attempts must not increment the counter,
 # otherwise a fixed-then-broken PR is permanently abandoned (review finding F).
 _COUNTABLE_STATES = frozenset({"done", "failed"})
-# A `failed` record on which no agent did any work spent nothing: the refusal to reuse a
+# A `failed` record with one of these reasons spends no attempt: the refusal to reuse a
 # dirty worktree (issue 070) and a model quota wall (issue 105) must not walk a PR or an
-# event to max_attempts_exceeded. Legacy records written as `failed` stop counting too.
+# event to max_attempts_exceeded. A dirty-worktree refusal written as `failed` by older
+# code stops counting too. Walls from before issue 105 were not recorded as such, so the
+# attempts already spent on them stay spent.
 _UNCOUNTED_FAILURE_REASONS: frozenset[WorkerFailedReason] = frozenset(
     {"worktree_reuse_not_clean", "quota_exhausted"}
 )

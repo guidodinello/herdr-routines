@@ -147,6 +147,16 @@ report written during the scan still wins. Healthy runs — a settled run with a
 non-empty report — are never scanned: no polling and no extra reads on the success path, so a
 settle scan can never downgrade a `done` run.
 
+The PR and event fix workers need no report, so there the scan also reads workers that
+succeeded. A marker found on a finished worker's screen only explains a failure: the settle
+gates still run, and if all of them pass (`pushed_or_replied` or `commented_or_linked` reads
+GitHub) the run is `done`. Otherwise it is `quota_exhausted`, with the marker as `error`. The
+base flow has no settle gates, so there the marker wins.
+
+After a wall a gated job starts no worker for `dispatch_common.QUOTA_WAIT` (55 minutes). A
+scheduled run that falls inside it is skipped with `quota_wait` and stays owed, as a
+`checkout_busy` one does. A run a person asked for ignores the wait and always notifies.
+
 A match is only text on a screen, so it can be false: a worker reviewing a change to these
 markers shows them. In the gated flows a wall costs no attempt (issue 105), so two bounds hold
 a false one:

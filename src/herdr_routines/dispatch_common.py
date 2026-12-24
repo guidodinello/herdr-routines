@@ -9,7 +9,7 @@ import subprocess
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Literal, assert_never
+from typing import Final, Literal, assert_never
 
 from logger import get_logger
 
@@ -30,6 +30,7 @@ from herdr_routines.herdr import (
     HerdrCliError,
 )
 from herdr_routines.history import (
+    PERSON_TRIGGERS,
     HistoryExtra,
     HistoryRecord,
     WorkerFailedReason,
@@ -37,6 +38,7 @@ from herdr_routines.history import (
     read_job,
 )
 from herdr_routines.runner import (
+    SUCCESS_AGENT_STATUSES,
     default_reports_dir,
 )
 
@@ -49,7 +51,7 @@ NotifyKind = Literal["progress", "success", "failure", "finding"]
 # jitter would otherwise wait 90 minutes.
 QUOTA_WAIT = timedelta(minutes=55)
 # Not `quota_exhausted`, or each skipped run would renew the wait.
-QUOTA_WAIT_REASON = "quota_wait"
+QUOTA_WAIT_REASON: Final = "quota_wait"
 # How long a streak of quota walls stays quiet after it notified.
 QUOTA_RENOTIFY = timedelta(hours=24)
 
@@ -67,8 +69,9 @@ class _AgentRun:
 
 @dataclass(frozen=True, slots=True)
 class _WorkerFailed:
-    """A fix worker that never got an agent to settle: why, and the pane it had already
-    opened, if any."""
+    """A fix worker with no settled run to verify: none started, or its prompt failed or
+    met the quota wall before the agent finished (a blocked quota screen included). Why,
+    and the pane it had already opened, if any."""
 
     reason: WorkerFailedReason
     error: str | None
@@ -96,6 +99,18 @@ class _WorkerSettled:
     dispatch_head_sha: str | None = None
     # Why `state` is `failed` (`blocked`, `unsettled_status_*`); None when it is `done`.
     reason: str | None = None
+    # The quota marker on the settled screen of a `done` worker, for `_quota_verdict`.
+    quota_error: str | None = None
+
+
+def _quota_verdict(
+    worker: _WorkerSettled, verify_results: tuple[verify.VerifyResult, ...]
+) -> str | None:
+    """The quota marker that explains how `worker` ended, or None: it showed none, or its
+    settle gates all passed, which proves the work whatever is on screen."""
+    if verify_results and all(r.passed for r in verify_results):
+        return None
+    return worker.quota_error
 
 
 _WorkerResult = _WorkerFailed | _WorkerSettled
@@ -114,7 +129,9 @@ def _prompt_fix_worker(
     dispatch_head_sha: str | None = None,
 ) -> _WorkerResult:
     """Prompt a started PR or event fix worker, close its pane and say how it ended. A
-    quota wall or a rejected prompt is a `_WorkerFailed`; anything else settled."""
+    rejected prompt, or a quota wall that stopped the agent, is a `_WorkerFailed`; anything
+    else settled. A marker on the screen of a finished agent travels with it, so the settle
+    gates can overrule it."""
     from herdr_routines.runner import (
         _capture_visible_tail,
         _close_run_pane,
@@ -130,7 +147,8 @@ def _prompt_fix_worker(
         report_path=report_path,
         run_id=run_id,
     )
-    if end.kind == "quota" or end.kind == "prompt_error":
+    finished_on_quota = end.kind == "quota" and end.status in SUCCESS_AGENT_STATUSES
+    if end.kind == "prompt_error" or (end.kind == "quota" and not finished_on_quota):
         _close_run_pane(client, job_name=agent_name, pane_id=pane_id)
         return _WorkerFailed(
             reason="quota_exhausted" if end.kind == "quota" else "agent_prompt_failed",
@@ -152,8 +170,9 @@ def _prompt_fix_worker(
     _close_run_pane(client, job_name=agent_name, pane_id=pane_id)
 
     return _WorkerSettled(
-        state="done" if end.kind == "settled" else "failed",
-        reason=end.reason,
+        state="done" if end.kind == "settled" or finished_on_quota else "failed",
+        reason=None if finished_on_quota else end.reason,
+        quota_error=end.error if finished_on_quota else None,
         pane_id=pane_id,
         report_path=str(report_path) if report_written else None,
         report_bytes=report_bytes,
@@ -185,8 +204,16 @@ def quota_already_reported(
 
     Walls in consecutive finished runs are one streak: skips and waits do not break it,
     any other finished run does. Its first wall notifies, then the first one in each
-    following `QUOTA_RENOTIFY`, so a job that keeps matching does not go quiet."""
+    following `QUOTA_RENOTIFY`, so a job that keeps matching does not go quiet. A wall in
+    a run a person asked for always notifies, and the quiet time starts again from it."""
     records = read_job(history_path, job_name)
+    asked = {
+        r.run_id
+        for r in records
+        if r.state == "running" and (r.extra or {}).get("trigger") in PERSON_TRIGGERS
+    }
+    if run_id in asked:
+        return False
     walled = {
         r.run_id for r in records if (r.extra or {}).get("reason") == "quota_exhausted"
     }
@@ -196,7 +223,11 @@ def quota_already_reported(
             continue
         if record.run_id not in walled:
             notified = None
-        elif notified is None or record.ts - notified >= QUOTA_RENOTIFY:
+        elif (
+            notified is None
+            or record.run_id in asked
+            or record.ts - notified >= QUOTA_RENOTIFY
+        ):
             notified = record.ts
     return notified is not None and now - notified < QUOTA_RENOTIFY
 
@@ -476,9 +507,9 @@ def _notify_gate(job: Job, kind: NotifyKind) -> bool:
     - "success": a clean terminal outcome with nothing notable (checks passed on the
       first try, a plain routine finished with its primary model, a pr-target gate
       enumerated nothing eligible).
-    - "progress": a sub-step inside a still-in-progress job (e.g. a routine about to
-      retry on its `fallback_model`) — never the job's own once-per-tick terminal
-      notification. A spent PR is not one: it is a "failure", reported once (issue 105).
+    - "progress": news only "always" wants. Today that is one case, a routine whose
+      selector found no target (`no_target`). A spent PR is not one: it is a "failure",
+      reported once (issue 105).
 
     The four policy values form a strict hierarchy, each a subset of the last:
     "on-failure" (notify only on "failure") subset of "on-finding" (adds "finding")
