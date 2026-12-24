@@ -230,10 +230,11 @@ def test_prune_reports_survives_per_entry_error(
 # the new one. Anything else that shows up here is a new delete path that has not been
 # reviewed against the "only `prune` deletes" rule.
 #
-# pipeline_prepare.py (issue 054 phase A) is reviewed and allowed: its only unlink is the
-# `tempfile.mkstemp` scratch file it created itself in `_write_state_json`, removed only on
-# the failure path so a partial write never becomes `state.json`. It cannot name a report
-# or a history roll, and it deletes nothing on the success path.
+# pipeline_state.py (issue 111, moved from pipeline_prepare.py) is reviewed and allowed: its
+# only unlink is the `tempfile.mkstemp` scratch file it created itself in
+# `_atomic_write_text`, removed only on the failure path so a partial write never becomes
+# `state.json` or a report. It cannot name an existing report or a history roll, and it
+# deletes nothing on the success path.
 #
 # findings.py (issue 057 phase A) is reviewed and allowed on the same terms: its only
 # unlink is the `<job>.json.tmp` sibling `save_ledger` wrote itself, removed only when
@@ -257,7 +258,6 @@ _EXPECTED_DELETERS = {
     "claims.py",
     "findings.py",
     "gc.py",
-    "pipeline_prepare.py",
     "pipeline_run.py",
     "pipeline_state.py",
     "reports_prune.py",

@@ -15,10 +15,9 @@ claim older than `LEASE_HOURS` becomes reclaimable once neither an open PR nor a
 in-flight pipeline run still references it — see `reclaim_stale_claims`.
 """
 
-import json
 import re
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -34,6 +33,13 @@ from herdr_routines.claims import (
     locked_claims,
 )
 from herdr_routines.github import GitHubError, own_open_prs
+from herdr_routines.pipeline_state import (
+    default_worktrees_root,
+    read_run,
+    run_id_from_branch,
+    runs_in_flight,
+    state_path,
+)
 
 FRONTMATTER_DELIM = "---"
 OPEN_STATUS = "open"
@@ -47,8 +53,6 @@ PRIORITY_ORDER = {"high": 0, "medium": 1, "low": 2}
 # enough that a genuinely dead run does not orphan its issue for days.
 LEASE_HOURS = 12.0
 
-PIPELINE_WORKTREE_GLOB = "auto-pipeline-*"
-PIPELINE_STATE_JSON_NAME = "state.json"
 
 # PR titles/bodies in this repo carry the issue id verbatim, e.g. "(issue 041)"
 # (see PR #93, #92, #90) — this is the only correlation available between a claim
@@ -146,22 +150,6 @@ def render_feature_idea(issue: Issue) -> str:
     return f"{issue.title} (herdr-routines issue {issue.id}, {issue.path.as_posix()}).\n\n{issue.body}"
 
 
-def _default_pipeline_worktrees_root() -> Path:
-    return Path.home() / ".herdr" / "worktrees" / "herdr-routines"
-
-
-def _default_pipeline_reports_dir() -> Path:
-    import os
-
-    plugin_dir = os.environ.get("HERDR_PLUGIN_STATE_DIR")
-    base = (
-        Path(plugin_dir)
-        if plugin_dir
-        else Path.home() / ".local" / "state" / "herdr-routines"
-    )
-    return base / "reports"
-
-
 def open_pr_issue_ids(repo: Path) -> frozenset[int] | None:
     """Issue ids referenced by the title or body of a currently-open PR this account
     opened from a branch in this repository (see `github.own_open_prs`), via one batched
@@ -197,8 +185,8 @@ def pipeline_open_pr_issue_ids(
     and returns ``None`` so the caller can pick anyway, rather than bricking the
     nightly run on a transient GitHub outage.
 
-    Structural derivation is preferred where possible (``state.json`` already
-    records ``feature_source`` for the run id embedded in the branch name), with
+    Structural derivation is preferred where possible (the run's state already
+    records the issue for the run id embedded in the branch name), with
     PR title/body parsing as a fallback when no structural record exists — the
     PR body convention ("Closes issue NN — the `status: done` flip rides this PR")
     is prose and less reliable than the branch/run record, so it is only the
@@ -213,46 +201,20 @@ def pipeline_open_pr_issue_ids(
         print(f"warning: {exc}", file=sys.stderr)
         return None
 
-    resolved_worktrees_root = worktrees_root or _default_pipeline_worktrees_root()
+    resolved_worktrees_root = worktrees_root or default_worktrees_root()
 
     refs: set[int] = set()
-    pipeline_prefix = "auto/pipeline-"
     for pr in prs:
-        head = pr.head_ref
-        if not head.startswith(pipeline_prefix):
+        run_id = run_id_from_branch(pr.head_ref)
+        if run_id is None:
             continue  # non-pipeline open PR never excludes (028 criterion 3)
 
-        # Structural path: headRefName -> run_id -> state.json -> feature_source -> issue id
-        run_id = head.removeprefix(pipeline_prefix)
-        structural_id: str | None = None
-        # Try both case variants of the worktree dir (herdr lowercases the path)
-        for candidate in (
-            resolved_worktrees_root / f"auto-pipeline-{run_id.lower()}",
-            resolved_worktrees_root / f"auto-pipeline-{run_id}",
-        ):
-            state_path = candidate / PIPELINE_STATE_JSON_NAME
-            if not state_path.exists():
-                continue
-            try:
-                raw = json.loads(state_path.read_text())
-            except OSError, json.JSONDecodeError:
-                continue
-            if not isinstance(raw, dict):
-                continue
-            # If a terminal report already exists, the run is not in-flight and the
-            # branch is only retained because the PR is still open — but the PR itself
-            # is the signal we are already handling, so we still derive the id. The
-            # "no terminal report" check only matters for the inflight set, not here.
-            feature_source = raw.get("feature_source")
-            if isinstance(feature_source, str) and feature_source:
-                structural_id = _issue_id_from_feature_source(feature_source)
-                if structural_id is not None:
-                    break
-        if structural_id is not None:
-            try:
-                refs.add(int(structural_id))
-            except ValueError:
-                pass
+        # Structural path: headRefName -> run_id -> the run's state -> its issue. A
+        # finished run counts too: its open PR is why the issue is still taken.
+        path = state_path(resolved_worktrees_root, run_id)
+        run = read_run(path) if path is not None else None
+        if run is not None and run.issue_id is not None:
+            refs.add(int(run.issue_id))
             continue
 
         # Fallback: PR title/body prose convention — less reliable, so only when
@@ -260,62 +222,6 @@ def pipeline_open_pr_issue_ids(
         text = f"{pr.title}\n{pr.body}"
         refs.update(int(m.group(1)) for m in _ISSUE_REF_PATTERN.finditer(text))
     return frozenset(refs)
-
-
-def _issue_id_from_feature_source(feature_source: str) -> str | None:
-    """The `NNN` id prefix out of a `state.json` `feature_source` value like
-    `docs/process/issues/041-pick-flip-blocks-repo-sync.md` (orchestrator-prompt.md);
-    None if it doesn't look like one of ours."""
-    match = re.match(r"(\d+)-", Path(feature_source).name)
-    return match.group(1) if match else None
-
-
-def _has_terminal_report(
-    reports_dir: Path, run_id: str, raw_state: Mapping[str, object]
-) -> bool:
-    """Same three-candidate-path check as `pipeline_watchdog._has_terminal_report`
-    (duplicated, not imported — see gc.py's own `PIPELINE_WORKTREE_GLOB` comment for
-    why: a leaf module shouldn't pull in `herdr_routines.herdr` for a few lines of
-    filesystem convention). The repo's docs disagree on `<run_id>.md` vs
-    `pipeline-<run_id>.md`; checking only one would let a dead run whose report landed
-    at the other path read as "still in-flight" forever, defeating this issue's fix."""
-    paths = [reports_dir / f"pipeline-{run_id}.md", reports_dir / f"{run_id}.md"]
-    artifacts = raw_state.get("artifact_paths")
-    if isinstance(artifacts, dict):
-        report = artifacts.get("report")
-        if isinstance(report, str) and report:
-            paths.append(Path(report))
-    return any(p.exists() for p in paths)
-
-
-def inflight_issue_ids(worktrees_root: Path, reports_dir: Path) -> frozenset[str]:
-    """Issue ids with a currently in-flight pipeline run: a `state.json` under
-    `worktrees_root/auto-pipeline-*/` whose `feature_source` names this issue, with no
-    terminal report written yet."""
-    if not worktrees_root.exists():
-        return frozenset()
-    ids: set[str] = set()
-    for state_path in worktrees_root.glob(
-        f"{PIPELINE_WORKTREE_GLOB}/{PIPELINE_STATE_JSON_NAME}"
-    ):
-        try:
-            raw = json.loads(state_path.read_text())
-        except OSError, json.JSONDecodeError:
-            continue
-        if not isinstance(raw, dict):
-            continue
-        run_id = raw.get("run_id")
-        feature_source = raw.get("feature_source")
-        if not isinstance(run_id, str) or not run_id:
-            continue
-        if not isinstance(feature_source, str) or not feature_source:
-            continue
-        issue_id = _issue_id_from_feature_source(feature_source)
-        if issue_id is None:
-            continue
-        if not _has_terminal_report(reports_dir, run_id, raw):
-            ids.add(issue_id)
-    return frozenset(ids)
 
 
 @dataclass(frozen=True, slots=True)
@@ -350,8 +256,6 @@ def reclaim_stale_claims(
     isn't one.
     """
     resolved_now = now or datetime.now(UTC)
-    resolved_worktrees_root = worktrees_root or _default_pipeline_worktrees_root()
-    resolved_reports_dir = reports_dir or _default_pipeline_reports_dir()
     stale = {
         issue_id: claim
         for issue_id, claim in claims.items()
@@ -362,7 +266,7 @@ def reclaim_stale_claims(
     open_pr_ids = open_pr_issue_ids(repo)
     if open_pr_ids is None:
         return []
-    inflight_ids = inflight_issue_ids(resolved_worktrees_root, resolved_reports_dir)
+    inflight_ids = {run.issue_id for run in runs_in_flight(worktrees_root, reports_dir)}
     reclaimed: list[ReclaimedPick] = []
     for issue_id, claim in stale.items():
         if int(issue_id) in open_pr_ids or issue_id in inflight_ids:
@@ -399,7 +303,7 @@ def select_and_claim_feature(
 
     `run_pick_feature` is a thin printer over this (signature, stdout, stderr and exit
     codes unchanged); `pipeline_prepare` is the other caller, and it needs the `Issue`
-    itself so `state.json`'s `feature_source` is a return value rather than text
+    itself so the `feature_source` of the run's state is a return value rather than text
     recovered from a human-readable rendering.
 
     `on_reclaim` is called for every released stale claim as it happens — including on a

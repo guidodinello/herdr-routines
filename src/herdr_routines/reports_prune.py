@@ -25,10 +25,7 @@ from pathlib import Path
 from logger import get_logger
 
 from herdr_routines.history import rolled_history_paths
-from herdr_routines.pipeline_watchdog import (
-    default_worktrees_root,
-    pipeline_run_ids_with_state,
-)
+from herdr_routines.pipeline_state import default_worktrees_root, run_ids_with_state
 
 log = get_logger(__name__)
 
@@ -69,17 +66,17 @@ class PruneResult:
 
 
 def protected_paths(reports_dir: Path) -> set[Path]:
-    """Every entry of *reports_dir* named after a pipeline run whose worktree still holds a
-    `state.json`, which must survive a prune regardless of age.
+    """Every entry of *reports_dir* named after a pipeline run whose worktree still holds
+    its state, which must survive a prune regardless of age.
 
     Finished runs are included on purpose: with the report gone and the worktree still
     there, `find_inflight_runs` reads the run as unfinished, and the watchdog acts on it
-    again and writes a false "failed" report. An unfinished run keeps its `state.json`,
+    again and writes a false "failed" report. An unfinished run keeps its state,
     review file and logs outside this dir, so what it has here is all covered.
 
     An error while looking propagates, so the prune deletes nothing.
     """
-    run_ids = pipeline_run_ids_with_state(default_worktrees_root())
+    run_ids = run_ids_with_state(default_worktrees_root())
     return {
         entry
         for entry in reports_dir.iterdir()

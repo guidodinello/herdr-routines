@@ -76,10 +76,10 @@ from herdr_routines.pipeline_prepare import (
     render_prepared_values,
 )
 from herdr_routines.pipeline_run import EXIT_PARTIAL_OR_FAILED, run_pipeline
+from herdr_routines.pipeline_state import default_worktrees_root
 from herdr_routines.pipeline_watchdog import (
     PIPELINE_UNIT_PREFIX,
     default_heartbeat_dir,
-    default_worktrees_root,
     run_watchdog,
 )
 from herdr_routines.ps import collect_ps_rows, render_ps

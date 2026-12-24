@@ -11,7 +11,7 @@ from typing import Literal
 
 from logger import get_logger
 
-from herdr_routines import gc, verify
+from herdr_routines import verify
 from herdr_routines.auto_fix import (
     EligiblePR,
     attempt_count_for_pr,
@@ -62,6 +62,7 @@ from herdr_routines.history import (
     append,
     read_job,
 )
+from herdr_routines.pipeline_state import branch_in_flight
 from herdr_routines.repos import (
     CheckoutBusy,
     ensure_repo,
@@ -182,7 +183,7 @@ def _process_pr_target(
     eligible: list[EligiblePR] = []
     for pr_info in open_prs:
         # A fix worker would share the branch with the pipeline run still working on it.
-        if gc.check_inflight(pr_info.head_ref):
+        if branch_in_flight(pr_info.head_ref):
             log.info("%s: PR #%d left to its pipeline run", job.name, pr_info.number)
             continue
         elig = is_eligible(
