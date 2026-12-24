@@ -50,6 +50,21 @@ def wire_pr(number: int, **overrides: object) -> Json:
     return pr | overrides
 
 
+def wire_issue(number: int) -> Json:
+    """One open issue of `test/repo`, opened by the viewer."""
+    return {
+        "number": number,
+        "title": f"Issue {number}",
+        "author": {"__typename": "User", "login": "testuser"},
+        "labels": {"nodes": []},
+    }
+
+
+def newest_issues(*numbers: int) -> list[Json]:
+    """Open issues in the order the search answers them."""
+    return [wire_issue(n) for n in sorted(numbers, reverse=True)]
+
+
 def read_wire[T](wire: GhWire, read: Callable[[RealGhClient], T]) -> T:
     """What the real adapter makes of what `wire` answers."""
     with pytest.MonkeyPatch.context() as patch:

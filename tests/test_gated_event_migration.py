@@ -279,7 +279,7 @@ def test_gated_event_check_behaviour_unchanged_after_migration(
     assert rec4_extra["target"] == "issue"
     assert rec4_extra["fix_worker_agent"]
     assert rec4.run_id
-    assert _last_seen_event_ids(history_path, "issues-keep") == [
+    assert _last_seen_event_ids(history_path, "issues-keep", "issues:opened") == [
         _issue_event_id(3),
         _issue_event_id(4),
     ], "the baseline event stays seen alongside the one that fired"
@@ -301,7 +301,7 @@ def test_gated_event_check_behaviour_unchanged_after_migration(
     assert any("#7" in p for p in client.prompts), (
         "the worker prompt is seeded with the event payload"
     )
-    watermark = _last_seen_event_ids(history_path, "gate-fix")
+    watermark = _last_seen_event_ids(history_path, "gate-fix", "prs:labels")
     assert watermark is not None and _pr_event_id(7) in watermark, (
         "a fired event ends up in the job's watermark"
     )
@@ -320,12 +320,14 @@ def test_gated_event_check_behaviour_unchanged_after_migration(
     assert latest.run_id
     assert latest_extra["query"] == "prs:labels"
     assert latest_extra["target"] == "pr"
-    assert _pr_event_id(7) in (_last_seen_event_ids(history_path, "gate-fix") or [])
+    assert _pr_event_id(7) in (
+        _last_seen_event_ids(history_path, "gate-fix", "prs:labels") or []
+    )
 
     # -- the event clears and comes back: the watermark catches it again --------------
     gh.prs = []
     tick(6)
-    assert _last_seen_event_ids(history_path, "gate-fix") == [], (
+    assert _last_seen_event_ids(history_path, "gate-fix", "prs:labels") == [], (
         "a cleared poll drops the event from the watermark"
     )
     gh.prs = _golden_prs(7)
@@ -343,7 +345,9 @@ def test_gated_event_check_behaviour_unchanged_after_migration(
     assert numbers.count(8) == 1 and numbers.count(9) == 1, (
         f"both events fire exactly once, the second on a later tick: {numbers}"
     )
-    assert _pr_event_id(9) in (_last_seen_event_ids(history_path, "gate-fix") or [])
+    assert _pr_event_id(9) in (
+        _last_seen_event_ids(history_path, "gate-fix", "prs:labels") or []
+    )
 
     # -- per-event attempt budget: over-cap -> skipped + one notification ---------------
     gh.prs = _golden_prs(10)
@@ -378,7 +382,7 @@ def test_gated_event_check_behaviour_unchanged_after_migration(
         "budget exhaustion must notify"
     )
     assert _pr_event_id(10) not in (
-        _last_seen_event_ids(history_path, "gate-fix") or []
+        _last_seen_event_ids(history_path, "gate-fix", "prs:labels") or []
     ), "the exhausted event stays out of the watermark (issue 078)"
     tick(11)
     assert (
@@ -390,7 +394,7 @@ def test_gated_event_check_behaviour_unchanged_after_migration(
     # -- fail-closed poll errors --------------------------------------------------------
     gh.prs = _golden_prs(14)
     gh.fail = {"open_prs", "open_issues"}
-    watermark_before = _last_seen_event_ids(history_path, "gate-fix")
+    watermark_before = _last_seen_event_ids(history_path, "gate-fix", "prs:labels")
     assert watermark_before is not None
     tick(12)
     [fail_rec] = _records_with_reason(
@@ -406,9 +410,9 @@ def test_gated_event_check_behaviour_unchanged_after_migration(
         "failed" in title.lower() or "error" in title.lower()
         for title, _, _ in client.notifications
     ), "the gate error must be surfaced via notify"
-    assert _last_seen_event_ids(history_path, "gate-fix") == watermark_before, (
-        "a failed poll must carry no watermark"
-    )
+    assert (
+        _last_seen_event_ids(history_path, "gate-fix", "prs:labels") == watermark_before
+    ), "a failed poll must carry no watermark"
     gh.fail = set()
     tick(13)
     assert _dispatched_numbers(client).count(14) == 1, (
@@ -544,13 +548,13 @@ prompt: noop
     poll_returns([event("evt-1", 1)])
     run(vanilla_cfg, 1)
     assert len(run_ids) == 1, "the first new event fires once"
-    assert _last_seen_event_ids(history_path, "event-only") == ["evt-1"]
+    assert _last_seen_event_ids(history_path, "event-only", "prs:labels") == ["evt-1"]
 
     poll_returns([event("evt-1", 1)])
     run(vanilla_cfg, 2)
     assert len(run_ids) == 1, "re-polling the same event dispatches no more"
     # Exactly one writer: the dedup only holds because this job's one watermark is kept.
-    assert _last_seen_event_ids(history_path, "event-only") == ["evt-1"]
+    assert _last_seen_event_ids(history_path, "event-only", "prs:labels") == ["evt-1"]
 
     poll_returns([event("evt-1", 1), event("evt-2", 2)])
     run(vanilla_cfg, 3)
@@ -582,15 +586,17 @@ prompt: noop
     run(sugar_cfg, 0)
     poll_returns([event("evt-sugar-1", 1)])
     run(sugar_cfg, 1)
-    assert _last_seen_event_ids(history_path, "sugar") == ["evt-sugar-1"], (
+    assert _last_seen_event_ids(history_path, "sugar", "prs:labels") == [
+        "evt-sugar-1"
+    ], (
         "the sugar job's own poll must write the job's watermark through the single "
         "trigger path (it was a None-sugar no-op before the migration)"
     )
     poll_returns([event("evt-sugar-1", 1)])
     run(sugar_cfg, 2)
-    assert _last_seen_event_ids(history_path, "sugar") == ["evt-sugar-1"], (
-        "the dedup keeps the single watermark steady across polls"
-    )
+    assert _last_seen_event_ids(history_path, "sugar", "prs:labels") == [
+        "evt-sugar-1"
+    ], "the dedup keeps the single watermark steady across polls"
 
     # -- the dual form: a github_event check + trigger.event cannot coexist -------------
     dual_d = tmp_path / "dual.d"

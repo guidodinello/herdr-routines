@@ -31,6 +31,7 @@ from herdr_routines.history import (
 )
 from herdr_routines.runner import RunOutcome
 from tests.dispatch_modules import patch_dispatch
+from tests.gh_wire import GhWire, newest_issues
 from tests.test_schedule import counted_from
 
 # 10:20 on a day when the hourly cron last fired at 10:00.
@@ -276,6 +277,37 @@ def test_event_trigger_fires_once_per_event(
     _poll_returns(monkeypatch, [_event("evt-pr-2", number=2)])
     _tick(job, history, client, FROZEN_NOW + timedelta(minutes=25))
     assert len(runs) == 3
+
+
+def test_an_issues_opened_trigger_does_not_run_for_old_backlog(
+    tmp_path: Path,
+    history: Path,
+    client: _Client,
+    runs: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The tick's own poll reads the newest 50 open issues, as the gated one does."""
+    check = GateCheck(kind="github_event", query="issues:opened", repo="test/repo")
+    job = _job(tmp_path, cron=None, trigger_event=check)
+    _register(history, job, at=datetime(2026, 10, 19, tzinfo=UTC))
+    wire = GhWire(issues=newest_issues(*range(11, 61))).install(monkeypatch)
+    _tick(job, history, client, FROZEN_NOW)
+    still_open = [n for n in range(11, 61) if n != 40]
+
+    wire.issues = newest_issues(10, *still_open)
+    _tick(job, history, client, FROZEN_NOW + timedelta(minutes=5))
+
+    assert runs == []
+
+    wire.issues = newest_issues(61, *still_open)
+    _tick(job, history, client, FROZEN_NOW + timedelta(minutes=10))
+
+    fired = [
+        (r.extra or {}).get("event_id")
+        for r in read_job(history, "a")
+        if r.state == "running"
+    ]
+    assert fired == ["evt-issue-61"]
 
 
 def test_event_runs_do_not_consume_the_cron_occurrence(

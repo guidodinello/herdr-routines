@@ -39,6 +39,7 @@ from herdr_routines.gated_base_flow import (
     _process_base_target,
 )
 from herdr_routines.gated_event_flow import (
+    _backlog_ids,
     _event_target,
     _last_seen_event_ids,
     _process_event_target,
@@ -709,9 +710,10 @@ def _poll_event_trigger(
     event, through the same `dispatch_occurrence` a cron firing uses.
 
     Dedupe is issue 014's: the polled event ids minus `_last_seen_event_ids`, the latest
-    watermark, so an event that clears and comes back fires again. At most one event fires
-    per tick (the rest stay out of the watermark and fire on later ticks), which keeps a
-    tick's worst case at one run per job, as `validate`'s timeout budget assumes.
+    watermark, so an event that clears and comes back fires again (old `issues:opened`
+    backlog aside, see `_backlog_ids`). At most one event fires per tick (the rest stay
+    out of the watermark and fire on later ticks), which keeps a tick's worst case at one
+    run per job, as `validate`'s timeout budget assumes.
 
     The firing watermark is written once the dispatch has won the job lock and passed its
     guards, but *before* the run starts (issue 079): a skipped dispatch leaves the event to
@@ -815,7 +817,7 @@ def _poll_event_trigger(
     except Exception as e:  # noqa: BLE001
         return _poll_failed("github_event_poll_failed", str(e))
 
-    last_seen = _last_seen_event_ids(history_path, job.name)
+    last_seen = _last_seen_event_ids(history_path, job.name, check.query)
 
     def _poll_record(
         watermark: list[str], reason: str, *, new: int, dispatched: int
@@ -848,6 +850,7 @@ def _poll_event_trigger(
         return f"{job.name}: baseline ({len(events)} open issues adopted)", False
 
     seen = set(last_seen or [])
+    seen |= _backlog_ids(history_path, job.name, check.query, events, seen)
     new_events = [e for e in events if e.event_id not in seen]
     fired = new_events[:1]
     keep = seen | {e.event_id for e in fired}

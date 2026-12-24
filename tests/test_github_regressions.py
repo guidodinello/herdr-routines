@@ -14,11 +14,11 @@ from herdr_routines.auto_fix import poll_github_event
 from herdr_routines.config import GateCheck, GithubEventMatch
 from herdr_routines.gates import run_ci_gate
 from herdr_routines.github import RealGhClient
-from herdr_routines.history import read_job
+from herdr_routines.history import HistoryExtra, HistoryRecord, append, read_job
 from herdr_routines.self_update import commit_ci_state
 from herdr_routines.target_selectors import SelectorContext, select_target
 from tests.dispatch_modules import patch_dispatch
-from tests.gh_wire import GhWire, wire_check, wire_pr
+from tests.gh_wire import GhWire, newest_issues, wire_check, wire_pr
 from tests.test_github_event import (
     RecordingHerdrClient,
     _dispatched_numbers,
@@ -317,38 +317,25 @@ def test_a_full_list_of_open_prs_is_warned_about_once(
     assert "open PRs" in warnings[0]
 
 
-def _wire_issue(number: int) -> dict[str, object]:
-    return {
-        "number": number,
-        "title": f"Issue {number}",
-        "author": {"__typename": "User", "login": "testuser"},
-        "labels": {"nodes": []},
-    }
-
-
-def _newest_first(*numbers: int) -> list[dict[str, object]]:
-    return [_wire_issue(n) for n in sorted(numbers, reverse=True)]
-
-
 def test_an_old_issue_that_slides_into_the_window_is_not_news(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The read returns the newest 50 open issues, so closing one of them brings an
     older one, never seen, into the answer."""
     window = range(11, 61)
-    wire = GhWire(issues=_newest_first(*window)).install(monkeypatch)
+    wire = GhWire(issues=newest_issues(*window)).install(monkeypatch)
     job = _issue_job(_init_repo(tmp_path))
     client = RecordingHerdrClient()
     tick = _event_ticks(job, tmp_path, monkeypatch, RealGhClient(), client)  # type: ignore[arg-type]
     tick(1)
 
     still_open = [n for n in window if n != 40]
-    wire.issues = _newest_first(10, *still_open)
+    wire.issues = newest_issues(10, *still_open)
     tick(2)
 
     assert _dispatched_numbers(client) == []
 
-    wire.issues = _newest_first(61, *still_open)
+    wire.issues = newest_issues(61, *still_open)
     tick(3)
 
     assert _dispatched_numbers(client) == [61]
@@ -365,7 +352,7 @@ def test_a_new_issue_left_over_the_cap_is_not_taken_for_backlog(
     tick = _event_ticks(job, tmp_path, monkeypatch, RealGhClient(), client)  # type: ignore[arg-type]
     tick(1)
 
-    wire.issues = _newest_first(10, 11)
+    wire.issues = newest_issues(10, 11)
     tick(2)
     tick(3)
 
@@ -385,3 +372,62 @@ def test_a_bot_the_check_names_keeps_its_title(
     )
 
     assert "Title: Title of PR 7" in _lines(prompt)
+
+
+def test_the_backlog_rule_outlives_a_pruned_baseline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`prune history` deletes old rolls, and the baseline is written only once."""
+    wire = GhWire(issues=newest_issues(*range(11, 61))).install(monkeypatch)
+    job = _issue_job(_init_repo(tmp_path))
+    client = RecordingHerdrClient()
+    tick = _event_ticks(job, tmp_path, monkeypatch, RealGhClient(), client)  # type: ignore[arg-type]
+    tick(1)
+    wire.issues = newest_issues(*range(12, 62))
+    tick(2)
+    history = tmp_path / "state" / "history.jsonl"
+    rows = history.read_text().splitlines(keepends=True)
+    history.write_text("".join(r for r in rows if '"baseline"' not in r))
+
+    # Closing #40 brings #11 back into the answer.
+    wire.issues = newest_issues(*(n for n in range(11, 62) if n != 40))
+    tick(3)
+
+    assert _dispatched_numbers(client) == [61]
+
+
+def test_a_job_switched_to_issues_opened_takes_a_baseline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wire = GhWire(prs=[wire_pr(7)], issues=newest_issues(3, 4)).install(monkeypatch)
+    repo = _init_repo(tmp_path)
+    client = RecordingHerdrClient()
+    before = _make_event_job(repo)
+    _register_then_tick(before, tmp_path, monkeypatch, RealGhClient(), client, at=T0)  # type: ignore[arg-type]
+    switched = replace(_issue_job(repo), name=before.name)
+
+    tick = _event_ticks(switched, tmp_path, monkeypatch, RealGhClient(), client)  # type: ignore[arg-type]
+    tick(1)
+
+    assert _dispatched_numbers(client) == [7]
+    wire.issues = newest_issues(3, 4, 5)
+    tick(2)
+
+    assert _dispatched_numbers(client) == [7, 5]
+
+
+def test_ids_of_another_query_do_not_break_the_issues_poll(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A row that names no query counts, whatever ids it holds."""
+    GhWire(issues=newest_issues(3)).install(monkeypatch)
+    job = _issue_job(_init_repo(tmp_path))
+    old = HistoryExtra(last_seen_event_ids=["evt-pr-7-go", "evt-ci-900"])
+    history = tmp_path / "state" / "history.jsonl"
+    append(history, HistoryRecord.new(ts=T0, job=job.name, state="done", extra=old))
+    client = RecordingHerdrClient()
+
+    tick = _event_ticks(job, tmp_path, monkeypatch, RealGhClient(), client)  # type: ignore[arg-type]
+    tick(1)
+
+    assert _dispatched_numbers(client) == [3]
