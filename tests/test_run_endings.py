@@ -651,6 +651,76 @@ def test_a_run_served_again_and_then_killed_is_closed_and_told(
     assert [body for _, body, _ in client.notifications] == ["stale_running_record"]
 
 
+def test_a_killed_rerun_of_an_old_run_is_closed_as_what_started_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`run --run-id` can name a run that cron started and that has ended."""
+    config, history_path = _daily_routine(tmp_path, monkeypatch)
+    name = config.jobs[0].name
+    run_tick(config, history_path, client=FakeClient(), now=CRON_AT)  # type: ignore[arg-type]
+    rerun = HistoryRecord(
+        ts=CRON_AT + TICK_INTERVAL,
+        job=name,
+        state="running",
+        run_id=read_job(history_path, name)[-1].run_id,
+        extra=HistoryExtra(trigger="manual"),
+    )
+    append(history_path, rerun)
+
+    run_tick(config, history_path, client=FakeClient(), now=PAST_THE_DEADLINE)  # type: ignore[arg-type]
+
+    last = read_job(history_path, name)[-1]
+    assert (last.state, last.run_id) == ("interrupted_unknown", rerun.run_id)
+    assert (last.extra or {})["trigger"] == "manual"
+
+
+def test_a_fallback_that_finds_the_checkout_busy_ends_its_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first attempt has used up the occurrence, so the fallback is not put off: the
+    run failed on the quota wall."""
+    config, history_path = _daily_routine(
+        tmp_path,
+        monkeypatch,
+        agent_kind="opencode",
+        model="primary-model",
+        fallback_model="fallback-model",
+        retry_attempts=1,
+        retry_on=("quota_exhausted",),
+    )
+    name = config.jobs[0].name
+    syncs = iter([False, True])
+
+    def busy_the_second_time(job: Job) -> Path:
+        if next(syncs):
+            raise CheckoutBusy("held by another dispatch")
+        return job.repo
+
+    _patch_ensure_repo(monkeypatch, busy_the_second_time)
+    client = FakeClient(settle_status="idle", quota_exhausted_for_model="primary-model")
+
+    run_tick(config, history_path, client=client, now=CRON_AT)  # type: ignore[arg-type]
+
+    records = read_job(history_path, name)
+    assert _states(records) == [
+        "registered",
+        "running",
+        "failed",
+        "running",
+        "failed",
+        "scheduled",
+    ]
+    fallback = records[4]
+    assert open_run(records) is None
+    assert fallback.run_id == records[3].run_id
+    assert (fallback.extra or {})["reason"] == "quota_exhausted"
+    assert "held by another dispatch" in (fallback.extra or {})["error"]
+    assert (records[5].extra or {})["retry_of"] == fallback.run_id
+    assert client.notifications == [
+        (f"herdr-routines: {name} failed", "quota_exhausted", "request")
+    ]
+
+
 def test_a_disabled_job_whose_history_cannot_be_read_stops_no_other_job(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
