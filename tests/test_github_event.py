@@ -2284,3 +2284,40 @@ def test_event_refused_before_a_worker_starts_takes_no_worker_slot(
         aggregate["skipped"],
         aggregate["skipped_over_cap"],
     ) == (1, 2, 1)
+
+
+class MarkerOnScreenClient(QuotaWallClient):
+    """The workers for the PRs in `numbers` have a quota marker on screen whatever the
+    provider does."""
+
+    def __init__(self, numbers: set[int]) -> None:
+        super().__init__()
+        self.numbers = numbers
+
+    def agent_prompt_wait_with_watchdog(
+        self,
+        *,
+        target: str,
+        text: str,
+        timeout_ms: int,
+        poll_interval_s: float = 30.0,
+        on_poll: Any = None,
+    ) -> str:
+        self.walled = any(f"-pr{n}-" in target for n in self.numbers)
+        return super().agent_prompt_wait_with_watchdog(
+            target=target, text=text, timeout_ms=timeout_ms
+        )
+
+
+def test_a_walled_event_lets_the_next_one_go_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _init_repo(tmp_path)
+    job = _make_event_job(repo, agent_kind="opencode")
+    client = MarkerOnScreenClient({7})
+    tick = _event_ticks(job, tmp_path, monkeypatch, ScriptedEventGh([7, 8]), client)
+
+    tick(1)
+    tick(57)
+
+    assert _dispatched_numbers(client) == [7, 8]

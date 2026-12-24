@@ -50,6 +50,8 @@ NotifyKind = Literal["progress", "success", "failure", "finding"]
 QUOTA_WAIT = timedelta(minutes=55)
 # Not `quota_exhausted`, or each skipped run would renew the wait.
 QUOTA_WAIT_REASON = "quota_wait"
+# How long a streak of quota walls stays quiet after it notified.
+QUOTA_RENOTIFY = timedelta(hours=24)
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,18 +178,27 @@ def quota_wait_until(
     return None
 
 
-def quota_already_reported(history_path: Path, job_name: str, *, run_id: str) -> bool:
-    """Whether the last run that finished before `run_id` also hit a quota wall, so only
-    the first wall in a row notifies. Skips and waits do not break the streak; any other
-    finished run does."""
+def quota_already_reported(
+    history_path: Path, job_name: str, *, run_id: str, now: datetime
+) -> bool:
+    """Whether a quota wall hit by run `run_id` is already covered by a notification.
+
+    Walls in consecutive finished runs are one streak: skips and waits do not break it,
+    any other finished run does. Its first wall notifies, then the first one in each
+    following `QUOTA_RENOTIFY`, so a job that keeps matching does not go quiet."""
     records = read_job(history_path, job_name)
     walled = {
         r.run_id for r in records if (r.extra or {}).get("reason") == "quota_exhausted"
     }
-    for record in reversed(records):
-        if record.state in ("done", "failed") and record.run_id != run_id:
-            return record.run_id in walled
-    return False
+    notified: datetime | None = None
+    for record in records:
+        if record.state not in ("done", "failed") or record.run_id == run_id:
+            continue
+        if record.run_id not in walled:
+            notified = None
+        elif notified is None or record.ts - notified >= QUOTA_RENOTIFY:
+            notified = record.ts
+    return notified is not None and now - notified < QUOTA_RENOTIFY
 
 
 def quota_note(now: datetime) -> str:

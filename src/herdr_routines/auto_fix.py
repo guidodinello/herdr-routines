@@ -12,9 +12,10 @@ import re
 import shlex
 import subprocess
 import textwrap
+from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, Protocol, assert_never
 
@@ -885,6 +886,29 @@ def is_eligible(
     if has_threads:
         return EligiblePR(pr=pr, reason="unresolved_threads")
     return None
+
+
+_NEVER_WALLED = datetime.min.replace(tzinfo=UTC)
+
+
+def last_quota_walls(
+    history_path: Path,
+    job_name: str,
+    *,
+    field: Literal["pr_number", "event_id", "target_key"],
+) -> defaultdict[object, datetime]:
+    """When each target last hit a model quota wall, keyed by the history field naming it;
+    a target that never did reads as the earliest datetime. Sorting a queue on this puts
+    the walled targets last, the latest wall at the end.
+
+    A wall is a text match on the agent's screen and costs no attempt (issue 105), so
+    without that order a target that keeps matching would hold back the others for good."""
+    walls: defaultdict[object, datetime] = defaultdict(lambda: _NEVER_WALLED)
+    for record in read_job(history_path, job_name):
+        extra = record.extra or {}
+        if extra.get("reason") == "quota_exhausted":
+            walls[extra.get(field)] = record.ts
+    return walls
 
 
 def attempt_count_for_pr(history_path: Path, job_name: str, pr_number: int) -> int:

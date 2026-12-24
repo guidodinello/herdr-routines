@@ -674,11 +674,68 @@ def test_review_flow_starts_no_other_target_after_a_quota_wall(
         client=env.client,  # type: ignore[arg-type]
         now=NOW + timedelta(days=1),
     )
+    # The walled target now goes last.
     assert [r.extra["target_key"] for r in env.target_records()[1:] if r.extra] == [
-        "acme/gadgets#1",
         "acme/widgets#2",
         "acme/widgets#3",
+        "acme/gadgets#1",
     ]
+
+
+@pytest.mark.parametrize(
+    ("walled_repo", "cap"),
+    [
+        pytest.param("acme/widgets", 1, id="cap-of-one"),
+        pytest.param("acme/gadgets", 5, id="repo-that-sorts-first"),
+    ],
+)
+def test_review_flow_lets_the_others_go_before_a_walled_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, walled_repo: str, cap: int
+) -> None:
+    walled = f"{walled_repo}#1"
+
+    def on_prompt(text: str) -> None:
+        if walled in text:
+            raise PromptWatchdogKilled(
+                "failure marker matched",
+                marker="Free usage exceeded",
+                screen_text="Error: Free usage exceeded",
+            )
+        _mark_posted(env.gh)(text)
+
+    env = _review_env(
+        tmp_path,
+        monkeypatch,
+        prs=(
+            _pr(1, repo=walled_repo, created_at="2026-10-01T00:00:00Z"),
+            _pr(2, created_at="2026-10-02T00:00:00Z"),
+        ),
+        client=lambda _gh: ReviewHerdrClient(on_prompt=on_prompt),
+        max_workers_per_tick=cap,
+    )
+    if walled_repo != "acme/widgets":
+        origin, _ = _setup_repo(
+            tmp_path, "acme", "gadgets", "feature-x", tmp_path / "state" / "repos"
+        )
+        env.gh.repo_infos[("acme", "gadgets")] = {
+            "clone_url": str(origin),
+            "default_branch": "main",
+        }
+
+    env.run()
+    tick._process_job(
+        env.job,
+        env.history,
+        client=env.client,  # type: ignore[arg-type]
+        now=NOW + timedelta(days=1),
+    )
+
+    second_run_first = env.target_records()[1]
+    assert second_run_first.extra is not None
+    assert (second_run_first.state, second_run_first.extra["target_key"]) == (
+        "done",
+        "acme/widgets#2",
+    )
 
 
 def test_review_target_with_a_live_agent_is_skipped_not_redispatched(

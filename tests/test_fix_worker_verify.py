@@ -4,6 +4,7 @@ Every test here drives `run_tick` against a real git repo whose PR branch is alr
 checked out in a retained worktree (what the pipeline orchestrator leaves behind), with a
 fake gh whose PR head and review threads the fake worker can change while it "runs"."""
 
+import re
 import subprocess
 from collections.abc import Callable
 from dataclasses import replace
@@ -144,6 +145,8 @@ class FakeWorkerClient:
         self.on_prompt = on_prompt
         self.ending = "idle"
         self.endings: list[str] = []
+        # PRs whose worker has a quota marker on screen whatever the provider does.
+        self.marker_on: set[int] = set()
         self.cwd: str | None = None
         self.prompts = 0
         self.started: list[str] = []
@@ -170,7 +173,11 @@ class FakeWorkerClient:
         self, *, target, text, timeout_ms, poll_interval_s=30.0, on_poll=None
     ):
         self.prompts += 1
-        status, screen = _ENDINGS[self.endings.pop(0) if self.endings else self.ending]
+        ending = self.endings.pop(0) if self.endings else self.ending
+        number = re.search(r"-pr(\d+)", target)
+        if number is not None and int(number[1]) in self.marker_on:
+            ending = "quota_settled"
+        status, screen = _ENDINGS[ending]
         self._screen = (_SCREENS / f"{screen}.txt").read_text() if screen else ""
         if self.on_prompt is not None:
             assert self.cwd is not None
@@ -827,3 +834,50 @@ def test_blocked_fix_worker_is_recorded_as_blocked(
     assert record.state == "failed"
     assert _extra_of(record)["reason"] == "blocked"
     assert _extra_of(record)["final_agent_status"] == "blocked"
+
+
+def _pr_numbers(client: FakeWorkerClient) -> list[int]:
+    return [int(m[1]) for name in client.started if (m := re.search(r"-pr(\d+)", name))]
+
+
+def test_a_walled_pr_lets_the_next_one_go_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _opencode_world(tmp_path, monkeypatch, numbers=(201, 202))
+    world.client.marker_on = {201}
+
+    world.tick()
+    assert _pr_numbers(world.client) == [201]
+    world.tick(56)
+
+    assert _pr_numbers(world.client)[1] == 202
+
+
+def test_two_prs_that_always_match_do_not_starve_the_third(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _opencode_world(
+        tmp_path, monkeypatch, numbers=(201, 202, 203), max_workers_per_tick=1
+    )
+    world.client.marker_on = {201, 202}
+
+    for minutes in (1, 56, 56):
+        world.tick(minutes)
+
+    assert _pr_numbers(world.client) == [201, 202, 203]
+
+
+def test_a_quota_streak_notifies_again_once_a_day(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _opencode_world(tmp_path, monkeypatch)
+    world.client.ending = "quota_settled"
+
+    for _ in range(25):  # hours 0 to 24
+        world.tick(60)
+
+    assert world.client.prompts == 25
+    bodies = [body or "" for _, body, _ in world.wall_notifications()]
+    assert len(bodies) == 2
+    for body in bodies:
+        assert f"PR #{PR_NUMBER}: failure marker matched: 'Free usage exceeded'" in body

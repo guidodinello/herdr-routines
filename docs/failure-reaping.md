@@ -147,6 +147,17 @@ report written during the scan still wins. Healthy runs — a settled run with a
 non-empty report — are never scanned: no polling and no extra reads on the success path, so a
 settle scan can never downgrade a `done` run.
 
+A match is only text on a screen, so it can be false: a worker reviewing a change to these
+markers shows them. In the gated flows a wall costs no attempt (issue 105), so two bounds hold
+a false one:
+
+- A target that hit a wall goes to the back of the queue (`auto_fix.last_quota_walls`): PR
+  and event flows, and multi-target routines, where the order applies before
+  `max_targets_per_run`. The others get their turn on a later run.
+- A streak of walls notifies again every `dispatch_common.QUOTA_RENOTIFY` (24 hours), naming
+  the target and the marker that matched (PR, event and base jobs; multi-target routines
+  notify on every failed run).
+
 ### 3.3 Visible-screen reader + failure tails (G3)
 
 `herdr.HerdrClient.agent_read_visible(target, *, lines=200) -> str` — identical contract to

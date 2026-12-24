@@ -24,6 +24,7 @@ from herdr_routines.auto_fix import (
     fetch_failing_checks,
     fetch_fix_worker_threads,
     is_eligible,
+    last_quota_walls,
     list_open_prs,
     repo_owner_and_name,
 )
@@ -247,14 +248,19 @@ def _process_pr_target(
                 sound="request",
             )
 
+    # A walled PR goes to the back, so a false match cannot hold back the others.
+    walls = last_quota_walls(history_path, job.name, field="pr_number")
+    unspent.sort(key=lambda item: walls[item[0].pr.number])
+
     failed_count = 0
     dispatched_count = 0
     skipped_over_cap = 0
     # PRs left unvisited once a worker hit the model's quota wall.
     held_back = 0
-    quota_hit = False
+    # The PR and marker of the quota wall that ended the dispatching.
+    wall: str | None = None
     wall_already_reported = quota_already_reported(
-        history_path, job.name, run_id=run_id
+        history_path, job.name, run_id=run_id, now=now
     )
     # Skips that are neither the cap, the attempt budget nor the wall (issue 070): a PR
     # whose head could not be read, or whose worktree a human has to clean.
@@ -263,7 +269,7 @@ def _process_pr_target(
     dirty_worktrees: list[tuple[int, str, str]] = []
     # The cap counts workers started, not PRs looked at.
     for position, (elig_pr, attempt) in enumerate(unspent):
-        if quota_hit:
+        if wall is not None:
             held_back = len(unspent) - position
             break
         if dispatched_count >= job.max_workers_per_tick:
@@ -455,7 +461,8 @@ def _process_pr_target(
 
         if outcome_state == "failed":
             failed_count += 1
-        quota_hit = outcome_reason == "quota_exhausted"
+        if outcome_reason == "quota_exhausted":
+            wall = f"PR #{elig_pr.pr.number}: {outcome_error}"
         dispatched_count += 1
 
     skipped_count = spent_count + skipped_other + skipped_over_cap + held_back
@@ -523,7 +530,7 @@ def _process_pr_target(
 
     if failed_count:
         # A wall is the run's only quota failure, since it ends the dispatching.
-        repeated_wall = quota_hit and wall_already_reported and failed_count == 1
+        repeated_wall = wall and wall_already_reported and failed_count == 1
         if not repeated_wall and _notify_gate(job, "failure"):
             body = f"{dispatched_count} dispatched, {skipped_count} skipped"
             left = [
@@ -533,8 +540,8 @@ def _process_pr_target(
             ]
             if left:
                 body += f"; uncommitted changes kept at {', '.join(left)}"
-            if quota_hit:
-                body += f"; {quota_note(now)}"
+            if wall is not None:
+                body += f"; {wall}; {quota_note(now)}"
             _notify(
                 client,
                 f"herdr-routines: {job.name} failed",

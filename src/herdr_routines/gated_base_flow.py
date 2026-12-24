@@ -369,8 +369,10 @@ def _process_base_target(
             "quota_exhausted",
             error=end.error,
             pane_id=pane_id,
-            page=not quota_already_reported(history_path, job.name, run_id=run_id),
-            note=quota_note(now),
+            page=not quota_already_reported(
+                history_path, job.name, run_id=run_id, now=now
+            ),
+            note=f"{gate_branch}: {end.error}; {quota_note(now)}",
         )
 
     if not end.tail:

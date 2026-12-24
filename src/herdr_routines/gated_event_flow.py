@@ -21,6 +21,7 @@ from herdr_routines.auto_fix import (
     build_worker_agent_name,
     enrich_event_detail,
     event_worktree_slug,
+    last_quota_walls,
     poll_github_event,
     repo_owner_and_name,
 )
@@ -386,6 +387,10 @@ def _process_event_target(
             continue
         candidates.append(event)
 
+    # A walled event goes to the back, so a false match cannot hold back the others.
+    walls = last_quota_walls(history_path, job.name, field="event_id")
+    candidates.sort(key=lambda event: walls[event.event_id])
+
     wait_until = quota_wait_until(history_path, job.name, now=now)
     if wait_until is not None and candidates:
         # Start nothing and, normally, write nothing: there is no `running` row to close,
@@ -413,14 +418,15 @@ def _process_event_target(
         return quota_wait_summary(job.name, wait_until), False
 
     skipped_over_cap = 0
-    quota_hit = False
+    # The event and marker of the quota wall that ended the dispatching.
+    wall: str | None = None
     wall_already_reported = quota_already_reported(
-        history_path, job.name, run_id=run_id
+        history_path, job.name, run_id=run_id, now=now
     )
 
     # The cap counts workers started: an event refused before one starts takes no slot.
     for position, event in enumerate(candidates):
-        if quota_hit:
+        if wall is not None:
             skipped_count += len(candidates) - position
             break
         if dispatched_count >= job.max_workers_per_tick:
@@ -633,7 +639,8 @@ def _process_event_target(
             failed_count += 1
         else:
             handled.add(event.event_id)
-        quota_hit = outcome_reason == "quota_exhausted"
+        if outcome_reason == "quota_exhausted":
+            wall = f"event {event.event_id}: {outcome_error}"
         dispatched_count += 1
 
     state: HistoryState = "failed" if failed_count else "done"
@@ -665,11 +672,11 @@ def _process_event_target(
     )
     if failed_count:
         # A wall is the run's only quota failure, since it ends the dispatching.
-        repeated_wall = quota_hit and wall_already_reported and failed_count == 1
+        repeated_wall = wall and wall_already_reported and failed_count == 1
         if not repeated_wall and _notify_gate(job, "failure"):
             body = f"{dispatched_count} dispatched, {skipped_count} skipped"
-            if quota_hit:
-                body += f"; {quota_note(now)}"
+            if wall is not None:
+                body += f"; {wall}; {quota_note(now)}"
             _notify(
                 client,
                 f"herdr-routines: {job.name} failed",
