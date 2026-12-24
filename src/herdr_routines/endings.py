@@ -161,14 +161,23 @@ def _told_recently(
     }
     if run_id in asked:
         return False
-    met = {r.run_id for r in records if (r.extra or {}).get("reason") in group}
+    # What a run told is in the row that ended it. Its message also names the wall one of
+    # its workers hit, but no other reason of a single PR or event.
+    met = {
+        r.run_id
+        for r in records
+        if (reason := (r.extra or {}).get("reason")) in group
+        and (reason == "quota_exhausted" or not is_progress(r))
+    }
 
     def outcomes() -> Iterator[datetime | None]:
         for record in records:
-            # A row without a run_id is an event poll, not a run.
-            if record.state not in ("done", "failed") or record.run_id in (
-                None,
-                run_id,
+            # A row without a run_id is an event poll, not a run. A row about one PR or
+            # event ends none, so a run with nothing else told nobody of this.
+            if (
+                record.state not in ("done", "failed")
+                or record.run_id in (None, run_id)
+                or is_progress(record)
             ):
                 continue
             # A person was told whatever the streak, so it starts again from there.

@@ -9,6 +9,7 @@ import subprocess
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -1284,6 +1285,50 @@ def test_a_failed_sync_and_a_list_github_does_not_answer_are_one_outage(
         "repo_sync_failed",
     ]
     assert len(world.client.notifications) == 1
+
+
+def test_a_network_that_drops_between_two_prs_is_still_told_by_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR 202's row names the reason, the closing message of that run does not."""
+    world = World(
+        tmp_path,
+        monkeypatch,
+        gh=FakeGh(numbers=(201, 202)),
+        client=FakeWorkerClient(),
+        max_workers_per_tick=2,
+    )
+
+    def until_a_worker_ran(job: Job) -> Path:
+        return _no_network(job) if world.client.prompts else job.repo
+
+    patch_dispatch(monkeypatch, "ensure_repo", until_a_worker_ran)
+    world.tick()
+    patch_dispatch(monkeypatch, "ensure_repo", _no_network)
+    world.tick(30)
+    world.tick(30)
+
+    assert _extra_of(world.last_pr_record(202))["reason"] == "repo_sync_failed"
+    assert _told(world, "repo_sync_failed") == 1
+
+
+def test_a_wall_recorded_by_a_run_that_was_killed_is_still_told(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its only message is that it went stale."""
+    world = _opencode_world(tmp_path, monkeypatch, max_attempts_per_target=10)
+    at = world.t0 + timedelta(minutes=1)
+    row = partial(HistoryRecord, ts=at, job=world.job.name, run_id="killed")
+    wall = HistoryExtra(pr_number=299, reason="quota_exhausted", attempt=0)
+    append(world.history_path, row(state="running", extra={"trigger": "cron"}))
+    append(world.history_path, row(state="failed", extra=wall))
+    world.client.ending = "quota_settled"
+
+    world.tick(200)
+    world.tick(60)
+
+    assert len(world.rows("stale_running_record")) == 1
+    assert len(world.wall_notifications()) == 1
 
 
 def test_a_repeated_quota_wall_that_left_edits_still_names_the_tree(
