@@ -18,8 +18,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Final, Literal
 
-from herdr_routines.auto_fix import GhClient, ReviewRejectedError
 from herdr_routines.gates import BLOCKING_SUMMARY_RE
+from herdr_routines.github import GhClient, ReviewRejectedError
 from herdr_routines.verify import CODE_REVIEW_HEADER
 
 # The pipeline's stage-6 filename.  Routine runs derive their filename from the report

@@ -15,7 +15,7 @@ from typing import Any, cast
 
 import pytest
 
-from herdr_routines.auto_fix import GhClient, PostedBody, ReviewRejectedError
+from herdr_routines.github import GhClient, PostedBody, ReviewRejectedError
 
 # The publisher is imported lazily inside `_publish` (issue 102 is tests-first): until the
 # module exists each test fails on its own with the missing-module error, instead of a

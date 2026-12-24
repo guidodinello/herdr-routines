@@ -273,8 +273,7 @@ def refinement_open_pr_slugs(repo: Path) -> frozenset[str] | None:
 
     slugs: set[str] = set()
     for item in data:
-        # Same rule as `auto_fix.is_same_repo_pr` (mirrored, not imported, to keep
-        # this module off auto_fix's dependency graph): only an explicit
+        # Same rule as `github.is_same_repo_pr`, mirrored here: only an explicit
         # ``isCrossRepository: false`` counts, so a fork PR never covers a bullet.
         if not isinstance(item, dict) or item.get("isCrossRepository") is not False:
             continue

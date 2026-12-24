@@ -35,3 +35,8 @@ behind the seam, with a fake for tests. The rule for which authors are trusted l
 ## Log
 
 - **2026-12-24**: filed from the architecture review of `b774ebb`.
+- **2026-12-24**: first of three PRs. The `gh` client, its types and the readers of logins,
+  labels, checks and search results moved unchanged to the leaf module `github.py`, and the
+  review prompt to the leaf `review_prompt.py`. The import cycle is gone: `config` imports
+  neither `auto_fix` nor `repos`, and `tests/test_import_graph.py` keeps it that way. The
+  readers still return raw JSON.

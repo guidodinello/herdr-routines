@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from herdr_routines.auto_fix import (
+from herdr_routines.github import (
     GhClient,
     check_name,
     check_outcome,
@@ -44,7 +44,7 @@ CI_EMPTY_ROLLUP_GRACE_S = 60.0
 
 # The complement for a *commit* self-update is about to deploy (spec
 # 20260929T050000Z). `evaluate_ci_checks` below tolerates everything that is not a
-# failed outcome (`auto_fix.FAILING_CI_STATES`), which is right for a PR whose gate is
+# failed outcome (`github.FAILING_CI_STATES`), which is right for a PR whose gate is
 # about authoring a fix; it is wrong here, because a CANCELLED / TIMED_OUT /
 # ACTION_REQUIRED / STALE runner is not green, and an unrecognised conclusion string is
 # not evidence of anything. So this set is an allowlist, not a denylist.

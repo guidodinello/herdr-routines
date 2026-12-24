@@ -23,11 +23,6 @@ from logger import get_logger, init_logging
 
 import herdr_routines
 from herdr_routines import gc, reports_prune, tick
-from herdr_routines.auto_fix import (
-    REVIEW_SEARCH_MAX_RESULTS,
-    RealGhClient,
-    effective_trusted_authors,
-)
 from herdr_routines.config import (
     DEFAULT_REPORTS_MAX_AGE_DAYS,
     TINY_HISTORY_MAX_BYTES,
@@ -46,6 +41,11 @@ from herdr_routines.gates import (
     run_stage_gate,
 )
 from herdr_routines.gc import run_gc, run_gc_delete
+from herdr_routines.github import (
+    REVIEW_SEARCH_MAX_RESULTS,
+    RealGhClient,
+    effective_trusted_authors,
+)
 from herdr_routines.herdr import HerdrClient, HerdrCliError
 from herdr_routines.history import (
     TRIGGER_MANUAL,

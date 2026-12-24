@@ -23,7 +23,7 @@ from pathlib import Path
 
 from logger import get_logger
 
-from herdr_routines.config import Job
+from herdr_routines.config import Job, default_repos_dir
 
 log = get_logger(__name__)
 
@@ -41,19 +41,6 @@ CHECKOUT_LOCK_POLL_S = 0.5
 class CheckoutBusy(RuntimeError):
     """Another dispatch holds this checkout's lock (issue 079). A `RuntimeError`, so every
     caller that maps a clone/sync failure to a terminal outcome still handles it."""
-
-
-def default_repos_dir() -> Path:
-    """Resolve the managed repos base dir, following the same
-    ``HERDR_PLUGIN_STATE_DIR`` pattern as ``history.default_history_path`` and
-    ``runner.default_reports_dir``."""
-    plugin_dir = os.environ.get("HERDR_PLUGIN_STATE_DIR")
-    base = (
-        Path(plugin_dir)
-        if plugin_dir
-        else Path.home() / ".local" / "state" / "herdr-routines"
-    )
-    return base / "repos"
 
 
 def checkout_lock_path(checkout: Path) -> Path:

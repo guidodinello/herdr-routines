@@ -11,9 +11,6 @@ from pathlib import Path
 
 from logger import get_logger
 
-from herdr_routines.auto_fix import (
-    RealGhClient,
-)
 from herdr_routines.config import (
     MULTI_TARGET_SELECTORS,
     Job,
@@ -26,6 +23,7 @@ from herdr_routines.dispatch_common import (
     _occurrence_extra,
     _with_trigger,
 )
+from herdr_routines.github import RealGhClient
 from herdr_routines.herdr import (
     HerdrClient,
 )

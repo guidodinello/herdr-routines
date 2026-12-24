@@ -9,14 +9,9 @@ from typing import Any
 import pytest
 import yaml
 
-from herdr_routines.auto_fix import (
-    PRInfo,
-    ReviewPR,
-    _parse_review_node,
-    build_audit_prompt,
-    list_open_prs,
-)
+from herdr_routines.auto_fix import PRInfo, build_audit_prompt, list_open_prs
 from herdr_routines.config import ConfigError, load_config
+from herdr_routines.github import ReviewPR, _parse_review_node
 from herdr_routines.review_scan import _skip_reason
 
 

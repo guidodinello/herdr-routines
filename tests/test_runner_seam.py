@@ -79,8 +79,8 @@ def test_runner_seam_is_a_leaf_module_defining_both_protocols() -> None:
     tree = ast.parse(module_path.read_text(encoding="utf-8"))
 
     # Leaf: imports only subprocess, typing and collections.abc — nothing from
-    # herdr_routines, so gates (which imports auto_fix) and auto_fix (which cannot
-    # import gates) can both consume the one home without a cycle.
+    # herdr_routines, so gates and auto_fix can both consume the one home without
+    # importing each other.
     imported = _imports(tree)
     assert imported <= {
         "subprocess",

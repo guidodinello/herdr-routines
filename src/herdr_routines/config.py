@@ -25,6 +25,9 @@ import yaml
 from croniter import croniter
 from logger import get_logger
 
+from herdr_routines.github import ReviewSelectMode
+from herdr_routines.review_prompt import build_review_prompt
+
 log = get_logger(__name__)
 
 # Kinds documented by `herdr agent` --help on herdr 0.8.2 (see docs/plan-v1.md).
@@ -159,10 +162,6 @@ VALID_TARGET_SELECTORS: frozenset[TargetSelector] = frozenset(get_args(TargetSel
 # `max_targets_per_run` above 1, and `select:` / `include_auto_branches:` configure them.
 MULTI_TARGET_SELECTORS: frozenset[TargetSelector] = frozenset({"my_open_prs"})
 
-# Recognized values for a `my_open_prs` job's `select` list (issues 055, 076). "author" is the
-# default-worthy one; "review_requested" is opt-in because it puts the routine in someone
-# else's PR queue.
-ReviewSelectMode = Literal["author", "review_requested"]
 VALID_REVIEW_SELECT: frozenset[str] = frozenset(get_args(ReviewSelectMode))
 
 # Closed set of known terminal RunOutcome.reason values eligible for retry.
@@ -401,7 +400,7 @@ TINY_HISTORY_MAX_BYTES = 1_048_576  # 1 MiB
 # `trusted_review_authors:` is absent. Copilot's PR reviewer posts as this login (a `Bot`
 # whose `authorAssociation` is `NONE`, so the login is the only usable signal). The
 # authenticated `gh` user is always added on top at runtime
-# (`auto_fix.effective_trusted_authors`), so it is never listed here.
+# (`github.effective_trusted_authors`), so it is never listed here.
 DEFAULT_TRUSTED_REVIEW_AUTHORS: tuple[str, ...] = ("copilot-pull-request-reviewer",)
 
 
@@ -1367,8 +1366,6 @@ def _build_repo(
     repository = merged["repository"]
 
     if review_sugar:
-        from herdr_routines.repos import default_repos_dir
-
         for not_applicable in ("repo", "repository", "workspace", "checks"):
             if not_applicable in raw_job:
                 raise ConfigError(
@@ -1398,8 +1395,6 @@ def _build_repo(
 
         if repo_raw is None:
             # repository present, repo absent → derive deterministic path
-            from herdr_routines.repos import default_repos_dir
-
             repo = default_repos_dir() / name
         else:
             if not isinstance(repo_raw, str) or not repo_raw:
@@ -1459,9 +1454,6 @@ def _build_prompt(
     prompt = prompt or None
     if review_sugar and prompt is None:
         # The engine review prompt as a template: the run fills in the target it was handed.
-        # Imported here because auto_fix imports this module.
-        from herdr_routines.auto_fix import build_review_prompt
-
         prompt = build_review_prompt(
             job_name=name,
             target_key="$ROUTINE_TARGET",
@@ -1592,8 +1584,6 @@ def _resolve_trigger_event(
                 f"{label}: 'trigger.event' is not supported on kind: pipeline "
                 "(one open run at a time)"
             )
-        from herdr_routines.repos import default_repos_dir
-
         if repo == default_repos_dir():
             # No checkout to poll against: what `kind: review` loads with (`repo` is the
             # managed base dir), or a `repo:` someone pointed at it.

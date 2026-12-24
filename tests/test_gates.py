@@ -9,7 +9,6 @@ from collections.abc import Mapping, Sequence
 
 import pytest
 
-from herdr_routines.auto_fix import GhClient, PostedBody, RealGhClient, ReviewSearch
 from herdr_routines.gates import (
     BLOCKING_TAG,
     GATE_STAGE_CHOICES,
@@ -22,6 +21,7 @@ from herdr_routines.gates import (
     run_gate6,
     run_gate7,
 )
+from herdr_routines.github import GhClient, PostedBody, RealGhClient, ReviewSearch
 from tests.test_auto_fix import FakeGhClient as AutoFixFakeGhClient
 
 

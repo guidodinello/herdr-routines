@@ -22,15 +22,9 @@ import yaml
 
 from herdr_routines import dispatch_common, routine_targets_flow, runner, tick
 from herdr_routines.auto_fix import (
-    REVIEW_SEARCH_QUALIFIERS,
-    PostedBody,
-    ReviewPR,
-    ReviewSearch,
     attempt_count_for_target,
     build_review_agent_name,
     build_review_agent_prefix,
-    build_review_prompt,
-    review_marker,
 )
 from herdr_routines.config import (
     _DEFAULTS_ALLOWED_KEYS,
@@ -38,11 +32,18 @@ from herdr_routines.config import (
     VALID_JOB_KINDS,
     ConfigError,
     Job,
-    ReviewSelectMode,
     load_config,
     load_config_dir,
 )
+from herdr_routines.github import (
+    REVIEW_SEARCH_QUALIFIERS,
+    PostedBody,
+    ReviewPR,
+    ReviewSearch,
+    ReviewSelectMode,
+)
 from herdr_routines.history import HistoryExtra, HistoryRecord, append, read_job
+from herdr_routines.review_prompt import build_review_prompt, review_marker
 from herdr_routines.review_scan import (
     Candidate,
     apply_attempt_budget,
@@ -102,7 +103,7 @@ def _review_job(tmp_path: Path, **over: Any) -> Job:
     """A `kind: review` job as it loads (issue 076): a routine with `pick: my_open_prs`, the
     review gate and the engine review prompt as a template. `repo` is the managed base dir,
     which is where a target's checkout lands."""
-    from herdr_routines.repos import default_repos_dir
+    from herdr_routines.config import default_repos_dir
 
     job = Job(
         name="review-my-prs",
@@ -470,7 +471,7 @@ def test_review_job_config_validation(tmp_path: Path) -> None:
     assert job.target is None
     assert job.workspace == "worktree"
     assert job.prompt is not None and "$ROUTINE_TARGET_URL" in job.prompt
-    from herdr_routines.repos import default_repos_dir
+    from herdr_routines.config import default_repos_dir
 
     assert job.repo == default_repos_dir()
 
@@ -1500,7 +1501,7 @@ def test_real_pr_review_bodies_carry_their_authors(
     trusted. Empty bodies are dropped as before."""
     import json
 
-    from herdr_routines.auto_fix import RealGhClient
+    from herdr_routines.github import RealGhClient
 
     payload = {
         "reviews": [{"author": {"login": "me"}, "body": "review"}],
@@ -1766,7 +1767,7 @@ def test_review_scan_drift_tick_report_matches_classification(
     run with the same fake `GhClient` (`default_reports_dir` → `tmp_path`), produce the
     same pre-dispatch target lines in the same order — the tick's report rows are the
     shared helper's rows, then the post-dispatch appends."""
-    from herdr_routines.auto_fix import effective_trusted_authors
+    from herdr_routines.github import effective_trusted_authors
     from herdr_routines.review_scan import classify_review_candidates
 
     monkeypatch.setenv("HERDR_PLUGIN_STATE_DIR", str(tmp_path / "state"))

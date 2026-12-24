@@ -50,13 +50,6 @@ from typing import Final, Literal, TypedDict, Unpack
 
 from logger import get_logger
 
-from herdr_routines.auto_fix import (
-    GhClient,
-    RealGhClient,
-    effective_trusted_authors,
-    failed_checks,
-    is_trusted_author,
-)
 from herdr_routines.config import DEFAULT_TRUSTED_REVIEW_AUTHORS
 from herdr_routines.gates import (
     CI_POLL_TIMEOUT_S,
@@ -65,6 +58,13 @@ from herdr_routines.gates import (
     gate3_test_names_present,
     remote_owner_and_repo,
     run_stage_gate,
+)
+from herdr_routines.github import (
+    GhClient,
+    RealGhClient,
+    effective_trusted_authors,
+    failed_checks,
+    is_trusted_author,
 )
 from herdr_routines.herdr import (
     AGENT_STATUS_BLOCKED,

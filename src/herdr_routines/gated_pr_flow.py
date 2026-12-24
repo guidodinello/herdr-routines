@@ -14,19 +14,15 @@ from logger import get_logger
 from herdr_routines import gc, verify
 from herdr_routines.auto_fix import (
     EligiblePR,
-    GhClient,
     PRInfo,
-    RealGhClient,
     attempt_count_for_pr,
     build_fix_prompt,
     build_worker_agent_name,
-    effective_trusted_authors,
     fetch_failing_checks,
     fetch_fix_worker_threads,
     is_eligible,
     last_quota_walls,
     list_open_prs,
-    repo_owner_and_name,
 )
 from herdr_routines.config import (
     DEFAULT_TRUSTED_REVIEW_AUTHORS,
@@ -47,6 +43,12 @@ from herdr_routines.dispatch_common import (
     _worktree_reuse_check,
     quota_already_reported,
     quota_note,
+)
+from herdr_routines.github import (
+    GhClient,
+    RealGhClient,
+    effective_trusted_authors,
+    repo_owner_and_name,
 )
 from herdr_routines.herdr import (
     AgentStatus,

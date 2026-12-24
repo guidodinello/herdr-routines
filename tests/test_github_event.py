@@ -34,8 +34,6 @@ import yaml
 
 from herdr_routines.auto_fix import (
     GithubEvent,
-    PostedBody,
-    ReviewSearch,
     build_event_fix_prompt,
     enrich_event_detail,
     event_worktree_slug,
@@ -44,6 +42,7 @@ from herdr_routines.auto_fix import (
 from herdr_routines.config import ConfigError, GateCheck, Job, RoutinesConfig
 from herdr_routines.dispatch_common import _WorkerFailed, _WorkerResult, _WorkerSettled
 from herdr_routines.gated_event_flow import _verify_event_worker
+from herdr_routines.github import PostedBody, ReviewSearch
 from herdr_routines.herdr import HerdrCliError
 from herdr_routines.history import HistoryRecord, append, read_job
 from herdr_routines.tick import run_tick
@@ -1181,7 +1180,7 @@ def test_github_event_refires_after_it_clears(
 def test_real_pr_list_requests_labels(monkeypatch: pytest.MonkeyPatch) -> None:
     """`prs:labels` matches on `labels`, so the real `gh pr list` must ask for them
     (the fakes above always return labels, which hid their absence)."""
-    from herdr_routines.auto_fix import RealGhClient
+    from herdr_routines.github import RealGhClient
 
     seen: list[list[str]] = []
 

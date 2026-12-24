@@ -1,7 +1,7 @@
 """Pure selection behind the ``my_open_prs`` selector (issues 055, 076).
 
 No subprocess, no clock reads beyond the injected ``now``: everything is driven through
-an injected :class:`~herdr_routines.auto_fix.GhClient`, so the whole selector is
+an injected :class:`~herdr_routines.github.GhClient`, so the whole selector is
 unit-testable with a fake. The module turns one batched GraphQL search into a sorted,
 de-duplicated candidate list, drops the skip-reason PRs (author mismatch, ``auto/*``
 branches, forks), applies the two load-bearing re-review guards (content marker and
@@ -17,15 +17,18 @@ from pathlib import Path
 from logger import get_logger
 
 from herdr_routines.auto_fix import (
-    REVIEW_SEARCH_MAX_RESULTS,
-    GhClient,
-    ReviewPR,
     attempt_count_for_target,
     has_trusted_marker,
     last_quota_walls,
-    review_marker,
 )
-from herdr_routines.config import Job, ReviewSelectMode
+from herdr_routines.config import Job
+from herdr_routines.github import (
+    REVIEW_SEARCH_MAX_RESULTS,
+    GhClient,
+    ReviewPR,
+    ReviewSelectMode,
+)
+from herdr_routines.review_prompt import review_marker
 
 log = get_logger(__name__)
 

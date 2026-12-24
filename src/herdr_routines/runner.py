@@ -12,12 +12,12 @@ from functools import partial
 from pathlib import Path
 from typing import Final, Literal, NotRequired, TypedDict
 
-from herdr_routines.auto_fix import GhClient, RealGhClient
 from herdr_routines.config import (
     DEFAULT_TRUSTED_REVIEW_AUTHORS,
     OPENCODE_KIND,
     Job,
 )
+from herdr_routines.github import GhClient, RealGhClient
 from herdr_routines.herdr import (
     AGENT_STATUS_BLOCKED,
     AGENT_STATUS_UNKNOWN,
