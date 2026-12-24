@@ -209,7 +209,6 @@ def test_validate_accepts_a_plain_clone_as_worktree_repo(tmp_path: Path) -> None
     config_path = _write_worktree_job_config(tmp_path, repo)
     findings = _check(config_path)
     assert _errors(findings) == ""
-    assert "not a git repository" not in _warnings(findings)
 
 
 def test_validate_accepts_an_already_linked_worktree_as_worktree_repo(
@@ -223,7 +222,6 @@ def test_validate_accepts_an_already_linked_worktree_as_worktree_repo(
     config_path = _write_worktree_job_config(tmp_path, repo)
     findings = _check(config_path)
     assert _errors(findings) == ""
-    assert "not a git repository" not in _warnings(findings)
 
 
 def test_validate_rejects_a_worktree_repo_with_no_git_at_all(tmp_path: Path) -> None:

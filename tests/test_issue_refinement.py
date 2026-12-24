@@ -15,7 +15,7 @@ import pytest
 import yaml
 
 from herdr_routines import cli
-from herdr_routines.config_file import ConfigError, _build_job, load_config
+from herdr_routines.config_file import load_config
 from herdr_routines.issue_refinement import (
     ISSUE_REFINEMENT_CRON,
     MAX_ITERATIONS,
@@ -115,7 +115,7 @@ def test_issue_refinement_pr_contains_valid_issue_file() -> None:
     assert errs and all("open" in e for e in errs)
 
 
-def test_issue_refinement_job_is_opencode_only() -> None:
+def test_issue_refinement_job_is_opencode_only(tmp_path: Path) -> None:
     job_path = (
         Path(__file__).parent.parent / "deploy" / "jobs.d" / "issue-refinement.yaml"
     )
@@ -126,7 +126,12 @@ def test_issue_refinement_job_is_opencode_only() -> None:
     assert "claude" not in data["prompt"].lower()
 
     # The real config validator accepts the file (schema, cron, agent_kind, …).
-    job = _build_job({**data, "name": "issue-refinement"}, {}, index=0)
+    jobs_dir = tmp_path / "jobs.d"
+    jobs_dir.mkdir()
+    job_file = jobs_dir / "issue-refinement.yaml"
+    job_file.write_text(job_path.read_text())
+    job = load_config(jobs_dir).job("issue-refinement")
+    assert job is not None
     assert job.agent_kind == "opencode"
     assert job.kind == "routine"
     assert job.model is not None and "claude" not in job.model.lower()
@@ -148,10 +153,10 @@ def test_issue_refinement_job_is_opencode_only() -> None:
         )
         is False
     )
-    with pytest.raises(ConfigError):
-        _build_job(
-            {**data, "name": "issue-refinement", "cron": "not-a-cron"}, {}, index=0
-        )
+    job_file.write_text(yaml.safe_dump({**data, "cron": "not-a-cron"}))
+    broken = load_config(jobs_dir)
+    assert broken.jobs == ()
+    assert any("cron" in error for error in broken.errors)
 
 
 # ---------------------------------------------------------------------------

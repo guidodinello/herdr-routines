@@ -28,7 +28,6 @@ from herdr_routines.auto_fix import (
 )
 from herdr_routines.config import Job
 from herdr_routines.config_file import (
-    _DEFAULTS_ALLOWED_KEYS,
     ACCEPTED_KIND_VALUES,
     VALID_JOB_KINDS,
     ConfigError,
@@ -415,8 +414,10 @@ def test_review_job_config_validation(tmp_path: Path) -> None:
 
     assert "review" not in VALID_JOB_KINDS
     assert "review" in ACCEPTED_KIND_VALUES
-    assert "select" not in _DEFAULTS_ALLOWED_KEYS
-    assert "include_auto_branches" not in _DEFAULTS_ALLOWED_KEYS
+    for shared in ("select: [author]\n", "include_auto_branches: true\n"):
+        jobs_dir = _jobs_dir(tmp_path / "shared", {"defaults.yaml": shared})
+        with pytest.raises(ConfigError, match="unknown key"):
+            load_config_dir(jobs_dir)
 
     def _reject(over: dict[str, Any], match: str) -> None:
         job_dict = _base_review_job_dict()

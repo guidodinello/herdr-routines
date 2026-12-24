@@ -13,7 +13,6 @@ import pytest
 
 from herdr_routines.config import Job
 from herdr_routines.config_file import (
-    _DEFAULTS_ALLOWED_KEYS,
     VALID_JOB_KINDS,
     ConfigError,
     load_config,
@@ -385,7 +384,7 @@ def test_routine_and_gated_regression_unchanged(tmp_path: Path) -> None:
 
 def test_gated_job_jobs_d_roundtrip(tmp_path: Path) -> None:
     """AC 9: a kind: gated job in a jobs.d/<name>.yaml loads with non-empty checks,
-    and neither kind nor checks is in _DEFAULTS_ALLOWED_KEYS."""
+    and neither kind nor checks can be set in defaults.yaml."""
     jobs_dir = _make_jobs_d(
         tmp_path,
         {
@@ -410,9 +409,10 @@ def test_gated_job_jobs_d_roundtrip(tmp_path: Path) -> None:
     assert len(job.checks) == 1
     assert job.checks[0].kind == "pr_health"
 
-    # kind and checks must NOT be in _DEFAULTS_ALLOWED_KEYS
-    assert "kind" not in _DEFAULTS_ALLOWED_KEYS
-    assert "checks" not in _DEFAULTS_ALLOWED_KEYS
+    for shared in ("kind: gated\n", "checks:\n  - pr_health:\n"):
+        (jobs_dir / "defaults.yaml").write_text(shared)
+        with pytest.raises(ConfigError, match="unknown key"):
+            load_config(jobs_dir)
 
 
 # -- AC 10: status renders gated job -------------------------------------------
