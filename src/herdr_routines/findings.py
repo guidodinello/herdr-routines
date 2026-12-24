@@ -343,6 +343,17 @@ def mark_handed_off(ledger: Ledger, finding_ids: Iterable[str]) -> Ledger:
     return replace(ledger, entries=entries)
 
 
+def give_back_attempts(ledger: Ledger, finding_ids: Iterable[str]) -> Ledger:
+    """Undo the attempt `apply_diff` counted for these findings, for a dispatch that a
+    quota wall stopped: an outage is not an attempt (issue 105). It is counted before the
+    dispatch all the same, so that a crash still spends it."""
+    entries = dict(ledger.entries)
+    for fid in finding_ids:
+        if fid in entries:
+            entries[fid] = replace(entries[fid], attempts=entries[fid].attempts - 1)
+    return replace(ledger, entries=entries)
+
+
 def prune_ledger(ledger: Ledger, *, now: datetime, retention_days: int) -> Ledger:
     """Drop only ``state: resolved`` entries older than *retention_days*. Open
     entries are never pruned — pruning them destroys the regression signal."""

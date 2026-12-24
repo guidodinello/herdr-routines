@@ -11,7 +11,7 @@ from pathlib import Path
 
 from logger import get_logger
 
-from herdr_routines.agent_run import extract_prompt_excerpt
+from herdr_routines.agent_run import extract_prompt_excerpt, has_fallback
 from herdr_routines.config import (
     MULTI_TARGET_SELECTORS,
     Job,
@@ -19,6 +19,7 @@ from herdr_routines.config import (
 from herdr_routines.dispatch_common import (
     NotifyKind,
     Occurrence,
+    _fallback_note,
     _notify,
     _notify_gate,
     _occurrence_extra,
@@ -204,8 +205,7 @@ def _run_routine(
     if (
         outcome.state == "failed"
         and outcome.reason == "quota_exhausted"
-        and job.fallback_model
-        and job.fallback_model != job.model
+        and has_fallback(job)
     ):
         used_fallback = True
         append(
@@ -276,7 +276,7 @@ def _run_routine(
         #  - reaped_stale_agent ⇒ a prior run's blocked agent was force-closed (issue 051)
         notes = []
         if used_fallback:
-            notes.append(f"via fallback_model={job.fallback_model}")
+            notes.append(_fallback_note(job))
         if outcome.reaped_stale_agent:
             notes.append("force-closed a prior run's blocked agent (issue 051)")
         done_body = "; ".join(notes) or None

@@ -16,14 +16,13 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from herdr_routines.herdr import LIVE_AGENT_STATUSES, HerdrClient, HerdrCliError
-from herdr_routines.history import default_history_path
+from herdr_routines.history import default_history_path, default_reports_dir
 from herdr_routines.pipeline_stages import STAGES
 from herdr_routines.pipeline_state import default_worktrees_root, stage_from_agent_name
 from herdr_routines.pipeline_watchdog import (
     find_inflight_runs,
     recorded_pipeline_deadlines,
 )
-from herdr_routines.runner import default_reports_dir
 from herdr_routines.table import render_table
 
 # The pipeline workflow (docs/pipeline/design.md) runs every stage in `STAGES`, numbered

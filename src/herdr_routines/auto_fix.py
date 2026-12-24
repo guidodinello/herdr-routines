@@ -605,14 +605,19 @@ def build_base_fix_prompt(
     """)
 
 
-def build_gate_worker_agent_name(job_name: str, run_id: str) -> str:
-    """Build agent name for a gate fix worker: rt-<job>-gate-<run_id> truncated to
-    32 chars (NAME_RE cap). Use a short hash of run_id to avoid collision."""
-    import hashlib
+def gate_worker_name_prefix(job_name: str) -> str:
+    """A gate fix worker's name up to its hash: `rt-<job>-gate-`, or `rt-<job>-g` for a job
+    name so long that the first would leave under two characters of hash. The hash tells two
+    runs apart, and `dispatch_common._is_job_agent` needs one to know the name."""
+    prefix = f"rt-{job_name}-gate-"
+    return prefix if len(prefix) + 2 <= 32 else f"rt-{job_name}-g"
 
+
+def build_gate_worker_agent_name(job_name: str, run_id: str) -> str:
+    """Agent name for a gate fix worker: `gate_worker_name_prefix` and a hash of the run_id,
+    cut to 32 chars (NAME_RE cap)."""
     short_hash = hashlib.sha1(run_id.encode()).hexdigest()[:8]
-    raw = f"rt-{job_name}-gate-{short_hash}"
-    return raw[:32]
+    return f"{gate_worker_name_prefix(job_name)}{short_hash}"[:32]
 
 
 def build_audit_agent_name(job_name: str, run_id: str) -> str:

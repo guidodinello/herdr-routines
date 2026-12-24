@@ -5,11 +5,13 @@ send the prompt, work out how it ended, save the screen and close the pane. It r
 it saw (`AgentEnd`) and records nothing: worktrees, prompts, settle gates, history rows and
 notifications belong to the flows that call it. `start_agent` is its first half, for a
 caller that keeps the pane while it judges the work (the pipeline's stages).
+`run_agent_with_fallback` adds one more run on `fallback_model` after a quota wall.
 """
 
 import logging
 import subprocess
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -39,6 +41,19 @@ from herdr_routines.wait_loop import (
 )
 
 log = logging.getLogger(__name__)
+
+# A fallback is not started with less time left than the smaller of this and half the limit.
+MIN_FALLBACK_MS: Final = 300_000
+
+# Prepended to the prompt of a second agent run on another model. The failed one may have
+# left edits or commits in the worktree, which the second one starts from.
+FALLBACK_PREAMBLE: Final = (
+    "A previous attempt at this task, on a different model, failed with a provider "
+    "error or ran out of quota part-way through. It may have left work in this "
+    "worktree: check `git status`, `git diff` and `git log` first, keep what is "
+    "correct, and finish the task below exactly as instructed. It may also have pushed a "
+    "branch, opened a PR or replied on GitHub: look there before doing any of that again."
+)
 
 # How often _wait_for_agent_ready re-checks `agent get` while waiting for the agent's TUI to
 # accept typed input. Module-level so tests can zero it out.
@@ -220,6 +235,8 @@ class AgentEnd:
     reaped_stale_agent: bool = False
     # For `start_failed` and `not_ready`.
     tmp: TmpDiagnosis | None = None
+    # Set when this is the end of a second agent, on this model, after a quota wall.
+    fallback_model: str | None = None
 
     @property
     def finished(self) -> bool:
@@ -286,7 +303,7 @@ def run_agent(client: HerdrClient, task: AgentTask) -> AgentEnd:
     # prompt to the same still-open agent (issue 032), so it must run before the pane
     # closes. Not on a quota wall: the model cannot answer.
     nudged = False
-    if task.nudge and end.kind == "settled" and not _has_report(task.proof_path):
+    if task.nudge and end.kind == "settled" and not has_report(task.proof_path):
         nudged = True
         try:
             _attempt_report_nudge(
@@ -325,6 +342,94 @@ def run_agent(client: HerdrClient, task: AgentTask) -> AgentEnd:
         nudged=nudged,
         reaped_stale_agent=started.reaped_stale_agent,
     )
+
+
+def has_fallback(job: Job) -> bool:
+    """Whether a quota wall on `job.model` has another model to go to."""
+    return bool(job.fallback_model) and job.fallback_model != job.model
+
+
+def run_agent_with_fallback(
+    client: HerdrClient,
+    task: AgentTask,
+    *,
+    already_done: Callable[[AgentEnd], bool] | None = None,
+) -> AgentEnd:
+    """`run_agent`, and once more on `fallback_model` if the model hit its quota wall.
+
+    The second agent works in the same place, is told a first one ran, and gets what is left
+    of `task.timeout_ms`, so both fit in the time limit of one.
+
+    `already_done` is asked once about each agent the wall stopped, killed or finished, with
+    or without a `fallback_model`. One whose work it finds complete comes back `settled`, and
+    gets no second agent. What it cannot tell is left to the second agent, which is told to
+    look on GitHub first: a PR or event worker that was killed skips its gates, and a base
+    worker may have pushed without writing its report.
+
+    Returns the second agent's end once it was prompted. Otherwise the first one stands, with
+    why the second never got there added to its error."""
+    begun = time.monotonic()
+    first = _settled_if_done(run_agent(client, task), already_done)
+    if first.kind != "quota" or not has_fallback(task.job):
+        return first
+
+    model = task.job.fallback_model
+    left_ms = task.timeout_ms - int((time.monotonic() - begun) * 1000)
+    if left_ms < min(MIN_FALLBACK_MS, task.timeout_ms // 2):
+        log.warning(
+            "%s: quota wall with %dms left, not starting fallback_model=%r",
+            task.name,
+            left_ms,
+            model,
+        )
+        return first
+    # `already_done` did not accept the first agent's work, so its proof file proves
+    # nothing. Left in place it would hide a second wall, or be read as the second's work.
+    try:
+        task.proof_path.unlink(missing_ok=True)
+    except OSError as e:
+        log.warning(
+            "%s: could not remove %s, not starting fallback_model=%r: %s",
+            task.name,
+            task.proof_path,
+            model,
+            e,
+        )
+        return first
+
+    log.info("%s: quota wall, retrying once with fallback_model=%r", task.name, model)
+    second = run_agent(
+        client,
+        replace(
+            task,
+            job=replace(task.job, model=model),
+            prompt=f"{FALLBACK_PREAMBLE}\n\n{task.prompt}",
+            tail_id=f"{task.tail_id}-fallback",
+            timeout_ms=left_ms,
+        ),
+    )
+    second = _settled_if_done(second, already_done)
+    if second.kind in ("no_pane", "start_failed", "not_ready"):
+        why = f"fallback_model={model} did not start: {second.error or second.reason}"
+        return replace(first, error=_join_errors(first.error, why))
+    if second.error is not None:
+        second = replace(
+            second, error=_join_errors(second.error, f"before it: {first.error}")
+        )
+    return replace(second, fallback_model=model)
+
+
+def _settled_if_done(
+    end: AgentEnd, already_done: Callable[[AgentEnd], bool] | None
+) -> AgentEnd:
+    """`end`, as `settled` when a quota wall stopped an agent whose work was complete."""
+    if end.kind != "quota" or already_done is None or not already_done(end):
+        return end
+    return replace(end, kind="settled", reason=None, error=None)
+
+
+def _join_errors(error: str | None, more: str) -> str:
+    return more if error is None else f"{error}; {more}"
 
 
 def start_agent(
@@ -607,14 +712,14 @@ def _prompt_agent(client: HerdrClient, task: AgentTask, *, tail_path: Path) -> A
         # Issue 091: opencode 2's terminal quota screen exists only AFTER the wait returns.
         # Scanned only for a settle with no usable proof file; once it is written the screen
         # is never scanned. opencode only: that is the TUI the screens were captured from.
-        if job.agent_kind == OPENCODE_KIND and not _has_report(task.proof_path):
+        if job.agent_kind == OPENCODE_KIND and not has_report(task.proof_path):
             marker, screen = settled_screen_marker(
                 client, target=target, markers=markers, prompt_text=prompt
             )
             if marker is not None:
                 _save_tail(tail_path, screen)
                 # A report can land while the scan reads: it wins.
-                if not _has_report(task.proof_path):
+                if not has_report(task.proof_path):
                     return quota(
                         marker, status=status, tail=screen, seen=" (settled screen)"
                     )
@@ -632,7 +737,7 @@ def _prompt_agent(client: HerdrClient, task: AgentTask, *, tail_path: Path) -> A
     )
 
 
-def _has_report(report_path: Path) -> bool:
+def has_report(report_path: Path) -> bool:
     return report_path.exists() and report_path.stat().st_size > 0
 
 

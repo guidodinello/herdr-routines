@@ -9,13 +9,19 @@ import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from functools import partial
 from pathlib import Path
-from typing import Final, Literal, assert_never
+from typing import Final, Literal, Protocol, assert_never
 
 from logger import get_logger
 
 from herdr_routines import verify
-from herdr_routines.agent_run import AgentEnd, AgentEndKind
+from herdr_routines.agent_run import (
+    AgentEnd,
+    AgentEndKind,
+    AgentTask,
+    run_agent_with_fallback,
+)
 from herdr_routines.auto_fix import (
     QUOTA_WALL_MEMORY,
     build_audit_agent_name,
@@ -63,6 +69,8 @@ class _WorkerFailed:
     pane_id: str | None = None
     # Set for `worktree_reuse_not_clean` (issue 070): the dirty checkout the refusal names.
     worktree_path: str | None = None
+    # The model of the second agent, when a quota wall led to one.
+    fallback_model: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,6 +94,8 @@ class _WorkerSettled:
     reason: str | None = None
     # The quota marker on the settled screen of a `done` worker, for `_quota_verdict`.
     quota_error: str | None = None
+    # The model of the second agent, when a quota wall led to one.
+    fallback_model: str | None = None
 
 
 def _quota_verdict(
@@ -99,6 +109,14 @@ def _quota_verdict(
 
 
 _WorkerResult = _WorkerFailed | _WorkerSettled
+
+
+class _VerifyWorker(Protocol):
+    """The settle gates of one dispatched fix worker."""
+
+    def __call__(
+        self, *, worker: _WorkerSettled
+    ) -> tuple[verify.VerifyResult, ...]: ...
 
 
 # The reason recorded for an agent with no settled run to verify, by how it ended.
@@ -124,7 +142,12 @@ def _worker_result(
     gates can overrule it."""
     failed = _WORKER_FAILED_REASONS.get(end.kind)
     if failed is not None and not end.finished:
-        return _WorkerFailed(reason=failed, error=end.error, pane_id=end.pane_id)
+        return _WorkerFailed(
+            reason=failed,
+            error=end.error,
+            pane_id=end.pane_id,
+            fallback_model=end.fallback_model,
+        )
 
     report_written = report_path.exists()
     return _WorkerSettled(
@@ -138,7 +161,41 @@ def _worker_result(
         session_id=end.session_id,
         worktree_path=str(wt_path),
         dispatch_head_sha=dispatch_head_sha,
+        fallback_model=end.fallback_model,
     )
+
+
+def _run_fix_worker(
+    client: HerdrClient,
+    task: AgentTask,
+    *,
+    wt_path: Path,
+    verify_worker: _VerifyWorker | None,
+    dispatch_head_sha: str | None = None,
+) -> _WorkerResult:
+    """Run one PR or event fix worker, and a second on `fallback_model` if it met the
+    quota wall. A worker that finished with the wall on its screen and passes every gate of
+    `verify_worker` has done the work. A killed one skips the gates: the second agent is told
+    to look on GitHub instead."""
+    result = partial(
+        _worker_result,
+        report_path=task.proof_path,
+        wt_path=wt_path,
+        dispatch_head_sha=dispatch_head_sha,
+    )
+
+    def already_done(end: AgentEnd) -> bool:
+        worker = result(end)
+        if verify_worker is None or not isinstance(worker, _WorkerSettled):
+            return False
+        return _quota_verdict(worker, verify_worker(worker=worker)) is None
+
+    return result(run_agent_with_fallback(client, task, already_done=already_done))
+
+
+def _fallback_note(job: Job) -> str:
+    """What a notification adds when a second agent ran on `job.fallback_model`."""
+    return f"via fallback_model={job.fallback_model}"
 
 
 def quota_wait_until(
@@ -414,6 +471,9 @@ def _notify_gate(job: Job, kind: NotifyKind) -> bool:
 # What follows `rt-<job>` in a worker agent name: auto_fix's `build_worker_agent_name`
 # (`-pr<n>` or `-pr<n>-<tail>`) and `build_gate_worker_agent_name` (`-gate-<hash>`).
 _WORKER_NAME_SUFFIX_RE = re.compile(r"-pr\d+(?:-[0-9a-z]+)?|-gate-[0-9a-f]+")
+# The gate worker of a long job name (`gate_worker_name_prefix`). Such a name fills the
+# 32-char cap; a shorter match is another job, as `foo-gab` is to job `foo`.
+_SHORT_GATE_SUFFIX_RE = re.compile(r"-g[0-9a-f]+")
 
 
 def _is_job_agent(name: str, job: Job) -> bool:
@@ -423,8 +483,11 @@ def _is_job_agent(name: str, job: Job) -> bool:
     name, agent = name.lower(), job.agent_name.lower()
     if name == agent:
         return True
-    return name.startswith(agent) and bool(
-        _WORKER_NAME_SUFFIX_RE.fullmatch(name.removeprefix(agent))
+    if not name.startswith(agent):
+        return False
+    suffix = name.removeprefix(agent)
+    return bool(_WORKER_NAME_SUFFIX_RE.fullmatch(suffix)) or (
+        len(name) == 32 and bool(_SHORT_GATE_SUFFIX_RE.fullmatch(suffix))
     )
 
 

@@ -32,6 +32,7 @@ from herdr_routines.history import (
     HistoryRecord,
     HistoryState,
     append,
+    default_reports_dir,
 )
 from herdr_routines.pipeline_state import default_worktrees_root
 from herdr_routines.pipeline_watchdog import (
@@ -48,7 +49,6 @@ from herdr_routines.repos import (
     CheckoutBusy,
     ensure_repo,
 )
-from herdr_routines.runner import default_reports_dir
 
 log = get_logger(__name__)
 

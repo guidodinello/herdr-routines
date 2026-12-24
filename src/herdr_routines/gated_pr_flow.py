@@ -6,13 +6,14 @@ Split out of `tick.py` (issue 060).
 
 import subprocess
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from typing import Literal
 
 from logger import get_logger
 
 from herdr_routines import verify
-from herdr_routines.agent_run import AgentTask, NewTab, run_agent
+from herdr_routines.agent_run import AgentTask, NewTab
 from herdr_routines.auto_fix import (
     EligiblePR,
     attempt_count_for_pr,
@@ -31,12 +32,14 @@ from herdr_routines.config import (
 )
 from herdr_routines.dispatch_common import (
     _dirty_worktree_already_reported,
+    _fallback_note,
     _find_existing_worktree,
     _notify,
     _notify_gate,
     _pr_worker_is_live,
     _quota_verdict,
-    _worker_result,
+    _run_fix_worker,
+    _VerifyWorker,
     _WorkerFailed,
     _WorkerResult,
     _WorkerSettled,
@@ -44,12 +47,12 @@ from herdr_routines.dispatch_common import (
     quota_already_reported,
     quota_note,
 )
+from herdr_routines.gates import remote_owner_and_repo
 from herdr_routines.github import (
     GhClient,
     PullRequest,
     RealGhClient,
     TrustedAuthors,
-    repo_owner_and_name,
 )
 from herdr_routines.herdr import (
     AgentStatus,
@@ -60,6 +63,7 @@ from herdr_routines.history import (
     HistoryRecord,
     HistoryState,
     append,
+    default_reports_dir,
     read_job,
 )
 from herdr_routines.pipeline_state import branch_in_flight
@@ -119,16 +123,7 @@ def _process_pr_target(
         return f"{job.name}: failed ({reason})", True
 
     try:
-        proc = subprocess.run(
-            ["git", "-C", str(job.repo), "remote", "get-url", "origin"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-        if proc.returncode != 0:
-            raise RuntimeError(f"git remote failed: {proc.stderr.strip()}")
-        owner, repo_name = repo_owner_and_name(proc.stdout.strip())
+        owner, repo_name = remote_owner_and_repo(job.repo)
     except Exception as e:  # noqa: BLE001
         append(
             history_path,
@@ -238,6 +233,7 @@ def _process_pr_target(
 
     failed_count = 0
     dispatched_count = 0
+    used_fallback = False
     skipped_over_cap = 0
     # PRs left unvisited once a worker hit the model's quota wall.
     held_back = 0
@@ -301,6 +297,18 @@ def _process_pr_target(
             trusted_authors=trusted,
         )
 
+        verify_worker = partial(
+            _verify_fix_worker,
+            job,
+            gh=gh,
+            run_id=run_id,
+            now=now,
+            owner=owner,
+            repo=repo_name,
+            pr=elig_pr.pr,
+            given_thread_ids=given_thread_ids,
+            trusted=trusted,
+        )
         worker_outcome = _dispatch_fix_worker(
             job=job,
             pr=elig_pr.pr,
@@ -312,6 +320,7 @@ def _process_pr_target(
             client=client,
             failing_checks=failing_checks,
             thread_bodies=thread_bodies,
+            verify_worker=verify_worker,
         )
 
         # A refusal that never launched an agent (issue 070) spent no attempt and is not
@@ -367,18 +376,7 @@ def _process_pr_target(
             if outcome_state == "done":
                 # `done` is the agent's word (issue 070): prove the worktree is clean and
                 # the PR changed before keeping it.
-                verify_results = _verify_fix_worker(
-                    job,
-                    gh=gh,
-                    run_id=run_id,
-                    now=now,
-                    owner=owner,
-                    repo=repo_name,
-                    pr=elig_pr.pr,
-                    worker=worker_outcome,
-                    given_thread_ids=given_thread_ids,
-                    trusted=trusted,
-                )
+                verify_results = verify_worker(worker=worker_outcome)
                 failed_gate = next((r for r in verify_results if not r.passed), None)
                 if failed_gate is not None:
                     outcome_state = "failed"
@@ -410,6 +408,9 @@ def _process_pr_target(
             final_agent_status=outcome_agent_status,
             target="pr",
         )
+        if worker_outcome.fallback_model is not None:
+            extra_record["fallback_model"] = worker_outcome.fallback_model
+            used_fallback = True
         if outcome_reason is not None:
             extra_record["reason"] = outcome_reason
         if outcome_error is not None:
@@ -455,8 +456,6 @@ def _process_pr_target(
     state: HistoryState = "failed" if failed_count else "done"
 
     try:
-        from herdr_routines.runner import default_reports_dir
-
         reports_dir = default_reports_dir()
         reports_dir.mkdir(parents=True, exist_ok=True)
         report_path = reports_dir / f"{run_id}.md"
@@ -541,7 +540,12 @@ def _process_pr_target(
     # fail; a clean run with nothing eligible is "success"-tier (on-failure's default
     # silence is exactly the "nothing to report" case issue 009 wants suppressed).
     if _notify_gate(job, "finding" if dispatched_count > 0 else "success"):
-        _notify(client, f"herdr-routines: {job.name} done", sound="done")
+        _notify(
+            client,
+            f"herdr-routines: {job.name} done",
+            body=_fallback_note(job) if used_fallback else None,
+            sound="done",
+        )
     return summary, False
 
 
@@ -557,13 +561,13 @@ def _dispatch_fix_worker(
     client: HerdrClient,
     failing_checks: str,
     thread_bodies: str,
+    verify_worker: _VerifyWorker | None = None,
 ) -> _WorkerResult:
     """Dispatch a single fix worker for a PR. Uses git worktree add to checkout
     the PR head branch directly (review finding B), not build_branch_name which
     creates a new auto/* branch that the agent would push to instead of the PR
     branch."""
     from herdr_routines.runner import (
-        default_reports_dir,
         substitute_prompt,
     )
 
@@ -661,7 +665,7 @@ def _dispatch_fix_worker(
             return _WorkerFailed(reason="worktree_creation_failed", error=str(e))
 
     # Start agent in the worktree (review finding B)
-    end = run_agent(
+    return _run_fix_worker(
         client,
         AgentTask(
             job=job,
@@ -672,11 +676,8 @@ def _dispatch_fix_worker(
             tail_id=pr_run_id,
             timeout_ms=job.timeout_ms,
         ),
-    )
-    return _worker_result(
-        end,
-        report_path=report_path,
         wt_path=wt_path,
+        verify_worker=verify_worker,
     )
 
 

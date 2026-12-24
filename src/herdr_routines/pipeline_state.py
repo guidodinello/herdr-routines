@@ -24,7 +24,7 @@ from pathlib import Path
 
 from logger import get_logger
 
-from herdr_routines.history import default_history_path
+from herdr_routines.history import default_reports_dir
 from herdr_routines.pipeline_stages import STAGES
 
 log = get_logger(__name__)
@@ -63,12 +63,6 @@ def default_worktrees_root() -> Path:
     repo's registrations, reported every entry, a live one included, as an orphan (issue
     048)."""
     return Path.home() / ".herdr" / "worktrees" / "herdr-routines"
-
-
-def _default_reports_dir() -> Path:
-    # Beside the history file. Not `runner.default_reports_dir`: `runner` loads the herdr
-    # client.
-    return default_history_path().parent / "reports"
 
 
 def pipeline_branch(run_id: str) -> str:
@@ -120,6 +114,16 @@ def stage_from_agent_name(name: str, run_id: str) -> int | None:
         return None
     middle = lowered[len(prefix) : -len(suffix)]
     return int(middle) if middle.isdigit() else None
+
+
+def agents_of_run[Entry](agents: Mapping[str, Entry], run_id: str) -> dict[str, Entry]:
+    """The entries of `agents`, keyed by agent name, that are this run's stage agents. No
+    `rt-<job>` routine agent is one, so closing these never sweeps one up."""
+    return {
+        name: entry
+        for name, entry in agents.items()
+        if stage_from_agent_name(name, run_id) is not None
+    }
 
 
 # -- the keys ----------------------------------------------------------------------
@@ -308,7 +312,7 @@ def runs_in_flight(
     one bad file would be worse. A second path to a file already read (herdr can leave a
     link next to the real worktree, issue 045) is skipped, so no run is handled twice."""
     root = default_worktrees_root() if worktrees_root is None else worktrees_root
-    reports = _default_reports_dir() if reports_dir is None else reports_dir
+    reports = default_reports_dir() if reports_dir is None else reports_dir
     if not root.exists():
         return []
     runs = []
@@ -419,7 +423,7 @@ def create_state(
     """Write a new run's state file and return its path. First removes any report already
     at a path that would end this run (`reports_dir` left out means this host's own).
     Raises OSError; then no state file is written."""
-    reports = _default_reports_dir() if reports_dir is None else reports_dir
+    reports = default_reports_dir() if reports_dir is None else reports_dir
     _drop_earlier_reports(_report_paths(reports, run_id, report))
     path = worktree / _STATE_FILE
     _write_document(

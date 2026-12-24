@@ -24,6 +24,7 @@ HistoryExtra.trigger
 HistoryExtra.reaped_agents
 HistoryExtra.fix_worker_agent
 HistoryExtra.fix_report_path
+HistoryExtra.audit_fallback_model
 HistoryExtra.manifest_path
 HistoryExtra.audit_output_path
 HistoryExtra.failed_checks

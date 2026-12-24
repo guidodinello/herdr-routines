@@ -916,47 +916,6 @@ class HerdrClient:
                 return pane_id, status
         return None
 
-    def live_pipeline_agent_panes(self, run_id: str) -> dict[str, str]:
-        """Every registered `pl-<N>-<run_id>` agent still reporting a LIVE_AGENT_STATUSES
-        status (working), mapped to its pane_id — used by the pipeline stall watchdog
-        (issue 031) to find the worker an orchestrator that died silently left running.
-        Scoped to names starting with "pl-" so an unrelated `rt-<job>` routine agent can
-        never be swept up, and matched by `run_id` substring case-insensitively (herdr
-        lowercases agent names on registration — see `dispatch_common._is_job_agent`). Empty dict
-        when nothing matches; raises HerdrCliError on an unexpected response shape like
-        its settled_agent_* siblings."""
-        return {
-            name: pane_id
-            for name, (status, pane_id) in self.pipeline_agent_panes_by_status(
-                run_id
-            ).items()
-            if status in LIVE_AGENT_STATUSES
-        }
-
-    def pipeline_agent_panes(self, run_id: str) -> dict[str, str]:
-        """Every registered `pl-<N>-<run_id>` agent mapped to its pane_id, whatever its
-        status. For a run known to be dead because the host rebooted under it: herdr
-        restores a pane's agent at boot (reporting `blocked`), and those resurrected
-        agents hold memory forever unless closed — see `live_pipeline_agent_panes` for
-        the name scoping."""
-        return {
-            name: pane_id
-            for name, (_status, pane_id) in self.pipeline_agent_panes_by_status(
-                run_id
-            ).items()
-        }
-
-    def pipeline_agent_panes_by_status(
-        self, run_id: str
-    ) -> dict[str, tuple[AgentStatus | None, str]]:
-        """`pl-<N>-<run_id>` agent name -> (agent_status, pane_id)."""
-        lowered_run_id = run_id.lower()
-        return {
-            name: entry
-            for name, entry in self.agent_panes_by_status().items()
-            if name.lower().startswith("pl-") and lowered_run_id in name.lower()
-        }
-
     def agent_panes_by_status(self) -> dict[str, tuple[AgentStatus | None, str]]:
         """Every registered agent name -> (agent_status, pane_id). The status is None when
         herdr reported a value outside its schema: callers close these panes whatever the

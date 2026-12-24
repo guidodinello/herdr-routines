@@ -50,6 +50,7 @@ from herdr_routines.history import (
     TRIGGER_REQUEST,
     HistoryExtra,
     default_history_path,
+    default_reports_dir,
     last_terminal_run,
     read_job,
 )
@@ -96,7 +97,6 @@ from herdr_routines.review_scan import (
 )
 from herdr_routines.runner import (
     build_dry_run_argv,
-    default_reports_dir,
     make_run_id,
 )
 from herdr_routines.schedule import (

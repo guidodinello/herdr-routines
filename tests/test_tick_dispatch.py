@@ -11,7 +11,7 @@ reusing the fakes of `test_review_scan` and `test_audit_dispatch`.
 
 import json
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -26,10 +26,17 @@ from herdr_routines.auto_fix import (
     build_review_agent_prefix,
     review_target_hash,
 )
-from herdr_routines.config import Job, RoutinesConfig
+from herdr_routines.config import GateCheck, Job, RoutinesConfig
 from herdr_routines.findings import ledger_path, load_ledger
+from herdr_routines.github import GitHubError
 from herdr_routines.herdr import HerdrCliError, PromptWatchdogKilled
-from herdr_routines.history import STALE_MARGIN, HistoryRecord, append, read_job
+from herdr_routines.history import (
+    STALE_MARGIN,
+    HistoryRecord,
+    append,
+    default_reports_dir,
+    read_job,
+)
 from tests.dispatch_modules import patch_dispatch
 from tests.fake_github import FakeGitHub
 from tests.test_audit_dispatch import _FakeHerdr, _finding, _git
@@ -44,6 +51,7 @@ from tests.test_review_scan import (
     _review_job,
     _setup_repo,
 )
+from tests.test_tick import make_job
 
 NOW = datetime(2026, 10, 12, 9, 0, 0, tzinfo=UTC)
 # One cron fire (08:30 UTC) lies between REGISTERED and NOW, 30 minutes late.
@@ -543,7 +551,7 @@ def test_review_flow_dispatches_the_oldest_target_and_reports_every_skip_reason(
     )
     assert record.extra["pane_id"] == "w1:p1"
     assert record.extra["report_path"] == str(
-        runner.default_reports_dir() / f"auto-review-{run_id}-{h6}.md"
+        default_reports_dir() / f"auto-review-{run_id}-{h6}.md"
     )
     aggregate = read_job(env.history, env.job.name)[-1]
     assert aggregate.state == "done"
@@ -558,7 +566,7 @@ def test_review_flow_dispatches_the_oldest_target_and_reports_every_skip_reason(
         aggregate.extra["failed"],
         aggregate.extra["repos_failed"],
     ) == (4, 4, 1, 3, 0, 0)
-    report = (runner.default_reports_dir() / f"review-{run_id}.md").read_text()
+    report = (default_reports_dir() / f"review-{run_id}.md").read_text()
     for reason in ("max_attempts_exceeded", "review_already_posted", "over_cap"):
         assert reason in report
     assert env.client.started == [record.extra["agent"]]
@@ -616,7 +624,7 @@ def test_review_flow_isolates_a_repo_whose_info_cannot_be_read(
     assert aggregate.extra is not None
     assert aggregate.extra["gate"] == "failed"
     assert aggregate.extra["repos_failed"] == 1
-    report = (runner.default_reports_dir() / f"review-{env.run_id()}.md").read_text()
+    report = (default_reports_dir() / f"review-{env.run_id()}.md").read_text()
     assert "repo_info_failed" in report
     assert env.client.notifications == [
         (
@@ -670,7 +678,7 @@ def test_review_flow_starts_no_other_target_after_a_quota_wall(
     assert "dispatched=0, skipped=2, failed=1" in summary
     assert read_job(env.history, env.job.name)[-1].state == "failed"
     run_id = env.target_records()[0].run_id
-    report = (runner.default_reports_dir() / f"review-{run_id}.md").read_text()
+    report = (default_reports_dir() / f"review-{run_id}.md").read_text()
     assert report.count("quota_held_back") == 2
 
     walled["now"] = False
@@ -989,7 +997,7 @@ def test_review_job_prompt_replaces_the_engine_prompt_with_placeholders_resolved
     env.run()
 
     run_id = env.run_id()
-    report = runner.default_reports_dir() / (
+    report = default_reports_dir() / (
         f"auto-review-{run_id}-{review_target_hash(env.job.name, 'acme/widgets#1')}.md"
     )
     assert env.client.prompt_texts == [
@@ -1061,7 +1069,7 @@ def _auditor(
     def on_prompt(agent: Any) -> str:
         if agent.name != AUDIT_AGENT:
             return fix_status
-        manifest = runner.default_reports_dir() / f"{AUDIT_RUN_ID}-findings.json"
+        manifest = default_reports_dir() / f"{AUDIT_RUN_ID}-findings.json"
         manifest.parent.mkdir(parents=True, exist_ok=True)
         manifest.write_text(
             json.dumps({"version": 1, "check": "type-health", "findings": findings})
@@ -1127,9 +1135,7 @@ def test_audit_flow_runs_the_audit_then_one_fix_worker_in_their_own_worktrees(
     assert extra["agent_name"] == FIX_AGENT
     assert extra["final_agent_status"] == "idle"
     assert extra["session_id"] == f"ses-{FIX_AGENT}"
-    assert extra["report_path"] == str(
-        runner.default_reports_dir() / f"{AUDIT_RUN_ID}.md"
-    )
+    assert extra["report_path"] == str(default_reports_dir() / f"{AUDIT_RUN_ID}.md")
     # The audit and the fix worker each ran in a worktree of their own, both gone now.
     audit, fix = client.agents
     assert (audit.name, audit.cwd) == (AUDIT_AGENT, _worktree(audit_repo, "audit"))
@@ -1173,9 +1179,7 @@ def test_audit_repo_that_cannot_be_prepared_fails_before_any_agent_starts(
     assert extra["gate"] == "failed"
     assert extra["target"] == "base"
     assert extra["report_written"] is False
-    assert extra["report_path"] == str(
-        runner.default_reports_dir() / f"{AUDIT_RUN_ID}.md"
-    )
+    assert extra["report_path"] == str(default_reports_dir() / f"{AUDIT_RUN_ID}.md")
     assert client.agents == []
     assert client.notifications == ["herdr-routines: audit-type-health failed"]
 
@@ -1351,19 +1355,35 @@ def test_audit_fix_worker_that_does_not_settle_keeps_its_findings_queued(
 _WALL = "Free usage exceeded"
 
 
+@pytest.fixture(autouse=True)
+def _no_open_pr(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A walled fix worker is asked whether its PR is open; no test here may run `gh`."""
+    patch_dispatch(monkeypatch, "has_open_pr", lambda _repo, _branch: False)
+
+
 class _Walled(_FakeHerdr):
     """The agent `walled` runs into the quota wall: the watchdog kills its prompt
     (`status` None), or it ends `status` with the wall on its screen. The audit agent
-    otherwise writes its manifest."""
+    otherwise writes its manifest. Only its first `times` prompts hit the wall."""
 
-    def __init__(self, walled: str, status: str | None) -> None:
+    def __init__(self, walled: str, status: str | None, *, times: int = 99) -> None:
         super().__init__(self._settle)
         self._walled = walled
         self._status = status
+        self._times = times
+        self._on_wall = False
+        self.bodies: list[str | None] = []
+
+    def notification_show(
+        self, title: str, *, body: str | None = None, sound: str = "none"
+    ) -> None:
+        self.bodies.append(body)
 
     def _settle(self, agent: Any) -> str:
-        if agent.name != self._walled:
+        self._on_wall = agent.name == self._walled and self._times > 0
+        if not self._on_wall:
             return _auditor([_finding(1)])(agent)
+        self._times -= 1
         if self._status is None:
             raise PromptWatchdogKilled(
                 "failure marker matched", marker=_WALL, screen_text=_WALL
@@ -1371,7 +1391,7 @@ class _Walled(_FakeHerdr):
         return self._status
 
     def agent_read_visible(self, target: str, *, lines: int = 200) -> str:
-        return _WALL if target == self._walled else ""
+        return _WALL if self._on_wall else ""
 
 
 def _tick_audit(job: Job, history: Path, client: _FakeHerdr) -> None:
@@ -1416,12 +1436,13 @@ def test_audit_agent_stopped_by_the_quota_wall_is_recorded_as_quota_exhausted(
     assert _WALL in extra["error"]
     assert extra.get("phase") == phase
     tail = f"{AUDIT_RUN_ID}-{'audit' if walled == AUDIT_AGENT else 'fix'}.tail.txt"
-    assert _WALL in (runner.default_reports_dir() / tail).read_text()
+    assert _WALL in (default_reports_dir() / tail).read_text()
     if walled == FIX_AGENT:
         (fid,) = extra["dispatched_ids"]
         ledger = load_ledger(ledger_path(AUDIT_JOB))
         assert ledger is not None
-        assert ledger.entries[fid].queued
+        # An outage is not an attempt (issue 105), so walls never suppress a finding.
+        assert (ledger.entries[fid].attempts, ledger.entries[fid].queued) == (0, True)
     else:
         assert [a.name for a in client.agents] == [AUDIT_AGENT]
 
@@ -1441,3 +1462,214 @@ def test_audit_that_wrote_its_manifest_passes_with_the_wall_on_its_screen(
 
     record, extra = _last_audit(history)
     assert (record.state, extra["gate"]) == ("done", "passed")
+
+
+def _two_model_audit(repo: Path, history: Path) -> Job:
+    return replace(
+        _due_audit_job(repo, history),
+        agent_kind="opencode",
+        model="vendor/first",
+        fallback_model="vendor/second",
+    )
+
+
+@pytest.mark.parametrize(
+    "status",
+    [pytest.param(None, id="killed"), pytest.param("idle", id="settled")],
+)
+@pytest.mark.parametrize("walled", [AUDIT_AGENT, FIX_AGENT], ids=["audit", "fix"])
+def test_a_walled_audit_agent_is_followed_by_one_on_the_fallback_model(
+    audit_repo: Path, history: Path, walled: str, status: str | None
+) -> None:
+    job = _two_model_audit(audit_repo, history)
+    client = _Walled(walled, status, times=1)
+
+    _tick_audit(job, history, client)
+
+    record, extra = _last_audit(history)
+    assert (record.state, extra["gate"]) == ("done", "fix_dispatched")
+    # The row names the fix worker, so `fallback_model` is about that agent alone.
+    who, key, other = (
+        ("audit agent", "audit_fallback_model", "fallback_model")
+        if walled == AUDIT_AGENT
+        else ("fix worker", "fallback_model", "audit_fallback_model")
+    )
+    assert extra[key] == "vendor/second"
+    assert other not in extra
+    assert client.bodies == [
+        f"fix worker ran for 1 findings; {who} via fallback_model=vendor/second"
+    ]
+    assert [a.name for a in client.agents].count(walled) == 2
+
+
+@pytest.mark.parametrize("walled", [AUDIT_AGENT, FIX_AGENT], ids=["audit", "fix"])
+def test_two_walled_audit_agents_give_one_quota_row(
+    audit_repo: Path, history: Path, walled: str
+) -> None:
+    job = _two_model_audit(audit_repo, history)
+    client = _Walled(walled, None)
+
+    _tick_audit(job, history, client)
+
+    record, extra = _last_audit(history)
+    assert (record.state, extra["reason"]) == ("failed", "quota_exhausted")
+    assert extra["fallback_model"] == "vendor/second"
+    assert [a.name for a in client.agents].count(walled) == 2
+
+
+@pytest.mark.parametrize("name_length", [21, 22, 23, 24])
+def test_a_reboot_closes_the_gate_worker_of_a_long_named_job(
+    tmp_path: Path, history: Path, monkeypatch: pytest.MonkeyPatch, name_length: int
+) -> None:
+    """The 32-character cap left no hash in the name of a 23 or 24 character job's gate
+    worker, so the tick did not take the agent for the job's own after a reboot."""
+    name = "a" * name_length
+    job = make_job(
+        tmp_path,
+        name=name,
+        kind="gated",
+        target="base",
+        checks=(GateCheck(kind="command", command="true"),),
+        workspace="worktree",
+        cron="0 0 1 1 *",
+    )
+    run_id = f"{name}-20261001T070000Z"
+    _seed(
+        history, job, running_age_ms=job.timeout_ms + STALE_MARGIN_MS * 2, run_id=run_id
+    )
+    patch_dispatch(monkeypatch, "system_boot_epoch", lambda: NOW.timestamp())
+    worker = build_gate_worker_agent_name(name, run_id)
+    client = GuardClient(panes={worker: ("blocked", "w3:p1")})
+
+    _tick_audit(job, history, client)  # type: ignore[arg-type]
+
+    assert client.closed == ["w3:p1"]
+    assert worker != build_gate_worker_agent_name(name, f"{name}-20261008T070000Z")
+
+
+def test_a_fallback_audit_that_writes_no_manifest_still_names_its_model(
+    audit_repo: Path, history: Path
+) -> None:
+    job = _two_model_audit(audit_repo, history)
+
+    class _SecondWritesNothing(_Walled):
+        def _settle(self, agent: Any) -> str:
+            if self._times:
+                return super()._settle(agent)
+            self._on_wall = False
+            return "idle"
+
+    client = _SecondWritesNothing(AUDIT_AGENT, None, times=1)
+
+    _tick_audit(job, history, client)
+
+    record, extra = _last_audit(history)
+    assert (record.state, extra["reason"]) == ("failed", "findings_manifest_invalid")
+    assert extra["fallback_model"] == "vendor/second"
+
+
+@pytest.mark.parametrize(
+    ("with_fallback", "open_from", "agents"),
+    [(False, 1, 1), (True, 1, 1), (True, 2, 2)],
+    ids=["no_fallback", "first_agent_opened_it", "second_agent_opened_it"],
+)
+@pytest.mark.parametrize("status", ["idle", None], ids=["finished", "killed"])
+def test_a_walled_audit_fix_worker_whose_pr_is_open_has_done_its_work(
+    audit_repo: Path,
+    history: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    with_fallback: bool,
+    open_from: int,
+    agents: int,
+    status: str | None,
+) -> None:
+    """Its findings are handed off: left queued, the next cycle would open a second PR.
+    `open_from` is the first time of asking at which the branch has an open PR."""
+    job = (
+        _two_model_audit(audit_repo, history)
+        if with_fallback
+        else _due_audit_job(audit_repo, history, agent_kind="opencode")
+    )
+    asked: list[str] = []
+
+    def has_open_pr(_repo: Path, branch: str) -> bool:
+        asked.append(branch)
+        return len(asked) >= open_from
+
+    patch_dispatch(monkeypatch, "has_open_pr", has_open_pr)
+    client = _Walled(FIX_AGENT, status)
+
+    _tick_audit(job, history, client)
+
+    record, extra = _last_audit(history)
+    assert (record.state, extra.get("reason")) == ("done", None)
+    assert extra.get("error") is None
+    assert [a.name for a in client.agents].count(FIX_AGENT) == agents
+    assert ("fallback_model" in extra) == (agents == 2)
+    assert set(asked) == {runner.build_branch_name(AUDIT_JOB, AUDIT_RUN_ID)}
+    (fid,) = extra["dispatched_ids"]
+    ledger = load_ledger(ledger_path(AUDIT_JOB))
+    assert ledger is not None
+    assert not ledger.entries[fid].queued
+
+
+def test_the_wall_stands_when_github_cannot_say_whether_a_pr_is_open(
+    audit_repo: Path, history: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job = _due_audit_job(audit_repo, history, agent_kind="opencode")
+
+    def unreadable(_repo: Path, _branch: str) -> bool:
+        raise GitHubError("gh pr list failed")
+
+    patch_dispatch(monkeypatch, "has_open_pr", unreadable)
+
+    _tick_audit(job, history, _Walled(FIX_AGENT, "idle"))
+
+    record, extra = _last_audit(history)
+    assert (record.state, extra["reason"]) == ("failed", "quota_exhausted")
+
+
+@pytest.mark.parametrize("with_fallback", [False, True])
+def test_a_walled_audit_agent_that_wrote_its_manifest_has_done_its_work(
+    audit_repo: Path, history: Path, with_fallback: bool
+) -> None:
+    job = (
+        _two_model_audit(audit_repo, history)
+        if with_fallback
+        else _due_audit_job(audit_repo, history, agent_kind="opencode")
+    )
+
+    class _WroteThenWalled(_Walled):
+        def _settle(self, agent: Any) -> str:
+            if agent.name == AUDIT_AGENT:
+                _auditor([_finding(1)])(agent)
+            return super()._settle(agent)
+
+    client = _WroteThenWalled(AUDIT_AGENT, None)
+
+    _tick_audit(job, history, client)
+
+    record, extra = _last_audit(history)
+    assert (record.state, extra["gate"]) == ("done", "fix_dispatched")
+    assert [a.name for a in client.agents] == [AUDIT_AGENT, FIX_AGENT]
+
+
+def test_the_fix_pr_is_looked_for_once_for_each_agent(
+    audit_repo: Path, history: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A second read could fail and take back what the first one proved."""
+    job = _two_model_audit(audit_repo, history)
+    asked: list[str] = []
+
+    def answers_once(_repo: Path, branch: str) -> bool:
+        asked.append(branch)
+        if len(asked) > 1:
+            raise GitHubError("gh pr list failed")
+        return True
+
+    patch_dispatch(monkeypatch, "has_open_pr", answers_once)
+
+    _tick_audit(job, history, _Walled(FIX_AGENT, None))
+
+    record, _extra = _last_audit(history)
+    assert (record.state, len(asked)) == ("done", 1)

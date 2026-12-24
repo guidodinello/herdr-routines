@@ -31,6 +31,7 @@ from herdr_routines.herdr import (
     build_agent_start_args,
     opencode_session_create_args,
 )
+from herdr_routines.history import default_reports_dir
 from herdr_routines.repos import CheckoutBusy, ensure_repo
 from herdr_routines.review_post import (
     PENDING_REVIEW_LABEL,
@@ -46,18 +47,6 @@ from herdr_routines.verify import (
 )
 
 log = logging.getLogger(__name__)
-
-
-def default_reports_dir() -> Path:
-    import os
-
-    plugin_dir = os.environ.get("HERDR_PLUGIN_STATE_DIR")
-    base = (
-        Path(plugin_dir)
-        if plugin_dir
-        else Path.home() / ".local" / "state" / "herdr-routines"
-    )
-    return base / "reports"
 
 
 def make_run_id(job_name: str, scheduled_for: datetime) -> str:

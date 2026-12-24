@@ -4,6 +4,7 @@ TickOutcome.any_job_failed — what `_cmd_tick` (cli.py) maps to the process exi
 import json
 import os
 import subprocess
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -37,6 +38,7 @@ from herdr_routines.history import (
     HistoryExtra,
     HistoryRecord,
     append,
+    default_reports_dir,
     read_job,
     rolled_history_paths,
     rolled_path,
@@ -2191,10 +2193,7 @@ _REAL_STAGE_SESSIONS = {
 class RebootPipelineClient(FakePipelineClient):
     """Adds the pane lookups the watchdog makes; no agent survived the reboot."""
 
-    def pipeline_agent_panes(self, run_id: str) -> dict[str, str]:
-        return {}
-
-    def live_pipeline_agent_panes(self, run_id: str) -> dict[str, str]:
+    def agent_panes_by_status(self) -> dict[str, tuple[str, str]]:
         return {}
 
 
@@ -3658,6 +3657,10 @@ def test_is_job_agent_matches_own_and_worker_names_only(tmp_path: Path) -> None:
     assert not _is_job_agent("rt-babysit-prs-nightly", job)
     assert not _is_job_agent("rt-babysit", job)
     assert not _is_job_agent("pl-1-20261001t050000z", job)
+    # A job named `foo-gab` is not job `foo`'s gate worker in its short `-g<hash>` form,
+    # which is only ever as long as the cap.
+    foo = make_job(tmp_path, name="foo", workspace="worktree")
+    assert not _is_job_agent("rt-foo-gab", foo)
 
 
 def test_reap_closes_a_pre_boot_runs_agents(tmp_path: Path) -> None:
@@ -3963,10 +3966,16 @@ class _BaseWorkerClient:
     def __init__(self, *, fail_at: str | None = None, ending: str = "idle") -> None:
         self.fail_at = fail_at
         self.ending = ending
+        # Each prompt ends as the next of these, then as `ending`.
+        self.endings: list[str] = []
+        self.on_prompt: Callable[[str], object] | None = None
+        self.cwd: str | None = None
+        self.models: list[str | None] = []
         self.started: list[str] = []
         self.notifications: list[tuple[str, str | None, str]] = []
 
     def tab_create(self, *, cwd, label=None):
+        self.cwd = cwd
         return "w1:p1"
 
     def agent_start(
@@ -3975,6 +3984,7 @@ class _BaseWorkerClient:
         if self.fail_at == "start":
             raise HerdrCliError("agent start failed", exit_code=1)
         self.started.append(name)
+        self.models.append(model)
 
     def agent_interactive_ready(self, target):
         return self.fail_at != "ready"
@@ -3982,6 +3992,11 @@ class _BaseWorkerClient:
     def agent_prompt_wait_with_watchdog(
         self, *, target, text, timeout_ms, poll_interval_s=30.0, on_poll=None
     ):
+        if self.endings:
+            self.ending = self.endings.pop(0)
+        if self.on_prompt is not None:
+            assert self.cwd is not None
+            self.on_prompt(self.cwd)
         if self.fail_at == "prompt":
             raise HerdrCliError("prompt rejected", exit_code=1)
         if self.ending == "quota":
@@ -4224,3 +4239,96 @@ def test_base_quota_screen_keeps_the_full_row(
     assert "failed_checks" in extra
     ((_, body, _),) = client.notifications
     assert "failure marker matched" in (body or "")
+
+
+# -- issue 109: the fallback model after a quota wall ----------------------------------
+
+
+def _two_model_base(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, client: _BaseWorkerClient
+) -> _BaseGateWorld:
+    return _BaseGateWorld(
+        tmp_path,
+        monkeypatch,
+        client,
+        agent_kind="opencode",
+        model="vendor/first",
+        fallback_model="vendor/second",
+        notify_policy="always",
+    )
+
+
+@pytest.mark.parametrize("first", ["quota", "quota_settled", "quota_blocked"])
+def test_a_walled_base_fix_worker_is_followed_by_one_on_the_fallback_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: str
+) -> None:
+    client = _BaseWorkerClient()
+    client.endings = [first, "idle"]
+    client.on_prompt = lambda cwd: (Path(cwd) / "leftover.txt").write_text("x")
+    world = _two_model_base(tmp_path, monkeypatch, client)
+
+    assert world.tick(1) == "a: done"
+
+    assert world.last()["fallback_model"] == "vendor/second"
+    assert world.last()["reason"] == "gate_failed"
+    assert client.models == ["vendor/first", "vendor/second"]
+    assert [n[1] for n in client.notifications] == ["via fallback_model=vendor/second"]
+    assert "quota_wait" not in world.tick(2)
+
+
+@pytest.mark.parametrize("first", ["quota", "quota_blocked"])
+def test_a_walled_base_fix_worker_that_wrote_its_report_gets_no_second_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: str
+) -> None:
+    """The report is its last step, so the work is done."""
+    client = _BaseWorkerClient(ending=first)
+
+    def write_report(cwd: str) -> None:
+        run_id = Path(cwd).name.removeprefix("fix-")
+        report = default_reports_dir() / f"{run_id}.md"
+        report.parent.mkdir(parents=True, exist_ok=True)
+        report.write_text("fixed, pushed, opened the PR")
+
+    client.on_prompt = write_report
+    world = _two_model_base(tmp_path, monkeypatch, client)
+
+    assert world.tick(1) == "a: done"
+
+    assert client.models == ["vendor/first"]
+    assert world.last()["reason"] == "gate_failed"
+    assert "fallback_model" not in world.last()
+
+
+def test_two_walled_base_fix_workers_give_one_row_and_start_the_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = _BaseWorkerClient(ending="quota")
+    world = _two_model_base(tmp_path, monkeypatch, client)
+
+    assert world.tick(1) == "a: failed (quota_exhausted)"
+
+    assert world.last()["fallback_model"] == "vendor/second"
+    assert "quota_wait" in world.tick(2)
+    assert len(client.started) == 2
+    rows = read_job(world.history_path, world.job.name)
+    assert [r.extra["reason"] for r in rows if r.state == "failed" and r.extra] == [
+        "quota_exhausted"
+    ]
+
+
+def test_a_rejected_fallback_prompt_keeps_its_model_on_the_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = _BaseWorkerClient()
+    client.endings = ["quota", "idle"]
+
+    def reject_the_second(cwd: str) -> None:
+        if len(client.models) == 2:
+            client.fail_at = "prompt"
+
+    client.on_prompt = reject_the_second
+    world = _two_model_base(tmp_path, monkeypatch, client)
+
+    assert world.tick(1) == "a: failed (agent_prompt_failed)"
+
+    assert world.last()["fallback_model"] == "vendor/second"

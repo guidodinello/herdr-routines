@@ -310,8 +310,8 @@ def _sync_kind_job(kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
         )
 
         monkeypatch.setattr(
-            "herdr_routines.gated_pr_flow.repo_owner_and_name",
-            lambda _url: ("acme", "widgets"),
+            "herdr_routines.gated_pr_flow.remote_owner_and_repo",
+            lambda _repo: ("acme", "widgets"),
         )
         monkeypatch.setattr(
             "herdr_routines.gated_pr_flow.RealGhClient",

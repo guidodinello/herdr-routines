@@ -6,13 +6,14 @@ Split out of `tick.py` (issue 060).
 
 import subprocess
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from typing import Literal
 
 from logger import get_logger
 
 from herdr_routines import verify
-from herdr_routines.agent_run import AgentTask, NewTab, run_agent
+from herdr_routines.agent_run import AgentTask, NewTab
 from herdr_routines.auto_fix import (
     GithubEvent,
     attempt_count_for_event,
@@ -34,12 +35,14 @@ from herdr_routines.dispatch_common import (
     DIRTY_WORKTREE_REASONS,
     QUOTA_WAIT_REASON,
     _dirty_worktree_already_reported,
+    _fallback_note,
     _find_existing_worktree,
     _is_valid_branch_name,
     _notify,
     _notify_gate,
     _quota_verdict,
-    _worker_result,
+    _run_fix_worker,
+    _VerifyWorker,
     _WorkerFailed,
     _WorkerResult,
     _WorkerSettled,
@@ -52,6 +55,7 @@ from herdr_routines.dispatch_common import (
 from herdr_routines.gated_pr_flow import (
     _FIX_WORKER_GATES,
 )
+from herdr_routines.gates import remote_owner_and_repo
 from herdr_routines.github import GhClient, RealGhClient, repo_owner_and_name
 from herdr_routines.herdr import (
     AgentStatus,
@@ -62,6 +66,7 @@ from herdr_routines.history import (
     HistoryRecord,
     HistoryState,
     append,
+    default_reports_dir,
     read_job,
 )
 from herdr_routines.repos import (
@@ -124,20 +129,13 @@ def _resolve_event_owner_repo(job: Job, check: GateCheck) -> tuple[str, str]:
         return owner, repo_name
     if job.repository:
         return repo_owner_and_name(job.repository)
-    proc = subprocess.run(
-        ["git", "-C", str(job.repo), "remote", "get-url", "origin"],
-        capture_output=True,
-        text=True,
-        timeout=10,
-        check=False,
-    )
-    if proc.returncode != 0:
+    try:
+        return remote_owner_and_repo(job.repo)
+    except RuntimeError as e:
         raise RuntimeError(
             "cannot resolve owner/repo for github_event check: set the check's "
-            "'repo:', the job's 'repository:', or an 'origin' git remote "
-            f"(git remote failed: {proc.stderr.strip()})"
-        )
-    return repo_owner_and_name(proc.stdout.strip())
+            f"'repo:', the job's 'repository:', or an 'origin' git remote ({e})"
+        ) from e
 
 
 def _process_event_target(
@@ -335,6 +333,7 @@ def _process_event_target(
     dispatched_count = 0
     skipped_count = 0
     failed_count = 0
+    used_fallback = False
 
     # A budget-exhausted event is reported once and spends no dispatch slot (issue 078):
     # unlike before, the first exhaustion is never added to the watermark, so it must not
@@ -501,6 +500,18 @@ def _process_event_target(
             continue
 
         agent_name = build_worker_agent_name(job.name, event.number, run_id)
+        verify_worker = partial(
+            _verify_event_worker,
+            job,
+            gh=gh,
+            run_id=run_id,
+            now=now,
+            owner=owner,
+            repo=repo_name,
+            query=check.query,
+            event=detailed,
+            trusted_review_authors=trusted_review_authors,
+        )
         worker_outcome = _dispatch_event_worker(
             job=job,
             event=detailed,
@@ -511,6 +522,7 @@ def _process_event_target(
             gh=gh,
             match_author=(check.match or {}).get("author"),
             trusted_review_authors=trusted_review_authors,
+            verify_worker=verify_worker,
         )
 
         # Same refusal rule as the pr path (issue 070): no agent ran, so it is a `skipped`
@@ -564,18 +576,7 @@ def _process_event_target(
             if outcome_state == "done":
                 # `done` is the agent's word (issue 078, mirroring 070's PR path): prove
                 # the query's required action happened before keeping it.
-                verify_results = _verify_event_worker(
-                    job,
-                    gh=gh,
-                    run_id=run_id,
-                    now=now,
-                    owner=owner,
-                    repo=repo_name,
-                    query=check.query,
-                    event=detailed,
-                    worker=worker_outcome,
-                    trusted_review_authors=trusted_review_authors,
-                )
+                verify_results = verify_worker(worker=worker_outcome)
                 failed_gate = next((r for r in verify_results if not r.passed), None)
                 if failed_gate is not None:
                     outcome_state = "failed"
@@ -618,6 +619,9 @@ def _process_event_target(
             final_agent_status=outcome_agent_status,
             target=event_target,
         )
+        if worker_outcome.fallback_model is not None:
+            extra_record["fallback_model"] = worker_outcome.fallback_model
+            used_fallback = True
         if outcome_reason is not None:
             extra_record["reason"] = outcome_reason
         if outcome_error is not None:
@@ -703,7 +707,12 @@ def _process_event_target(
     if (dispatched_count or on_demand) and _notify_gate(
         job, "finding" if dispatched_count else "success"
     ):
-        _notify(client, f"herdr-routines: {job.name} done", sound="done")
+        _notify(
+            client,
+            f"herdr-routines: {job.name} done",
+            body=_fallback_note(job) if used_fallback else None,
+            sound="done",
+        )
     return summary, False
 
 
@@ -718,13 +727,13 @@ def _dispatch_event_worker(
     gh: GhClient,
     match_author: str | None,
     trusted_review_authors: tuple[str, ...],
+    verify_worker: _VerifyWorker | None = None,
 ) -> _WorkerResult:
     """Dispatch one fix worker for a new GitHub event. Mirrors `_dispatch_fix_worker`
     but seeds `build_event_fix_prompt` from the event payload instead of PR CI/threads.
     The worker checks out the event's head branch when the event carries one (a PR
     event), else a detached base checkout."""
     from herdr_routines.runner import (
-        default_reports_dir,
         substitute_prompt,
     )
 
@@ -849,7 +858,7 @@ def _dispatch_event_worker(
         except Exception as e:  # noqa: BLE001
             return _WorkerFailed(reason="worktree_creation_failed", error=str(e))
 
-    end = run_agent(
+    return _run_fix_worker(
         client,
         AgentTask(
             job=job,
@@ -860,11 +869,8 @@ def _dispatch_event_worker(
             tail_id=event_run_id,
             timeout_ms=job.timeout_ms,
         ),
-    )
-    return _worker_result(
-        end,
-        report_path=report_path,
         wt_path=wt_path,
+        verify_worker=verify_worker,
         dispatch_head_sha=event.head_sha,
     )
 
