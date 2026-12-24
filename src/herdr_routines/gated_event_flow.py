@@ -31,21 +31,26 @@ from herdr_routines.config import (
     VerifyGate,
 )
 from herdr_routines.dispatch_common import (
+    QUOTA_WAIT_REASON,
     _dirty_worktree_already_reported,
     _find_existing_worktree,
     _is_valid_branch_name,
     _notify,
     _notify_gate,
+    _prompt_fix_worker,
     _WorkerFailed,
     _WorkerResult,
     _WorkerSettled,
     _worktree_reuse_check,
+    quota_already_reported,
+    quota_note,
+    quota_wait_summary,
+    quota_wait_until,
 )
 from herdr_routines.gated_pr_flow import (
     _FIX_WORKER_GATES,
 )
 from herdr_routines.herdr import (
-    SETTLED_AGENT_STATUSES,
     AgentStatus,
     HerdrClient,
     HerdrCliError,
@@ -80,6 +85,19 @@ def _last_seen_event_ids(history_path: Path, job_name: str) -> list[str] | None:
         if isinstance(ids, list):
             return [e for e in ids if isinstance(e, str)]
     return None
+
+
+def _previous_poll_failed(history_path: Path, job_name: str) -> bool:
+    """Whether the job's last poll failed, so an outage pages once (the rule of
+    `tick._poll_event_trigger`). A poll that answered leaves a watermark; only the three
+    poll exits write a `failed` row with a `gate` and none."""
+    for record in reversed(read_job(history_path, job_name)):
+        extra = record.extra or {}
+        if isinstance(extra.get("last_seen_event_ids"), list):
+            return False
+        if record.state == "failed" and "gate" in extra:
+            return True
+    return False
 
 
 def _event_target(check: GateCheck) -> str:
@@ -149,6 +167,7 @@ def _process_event_target(
     to issues from trusted authors (`poll_github_event`)."""
     gh = RealGhClient()
     event_target = _event_target(check)
+    previous_poll_failed = _previous_poll_failed(history_path, job.name)
 
     try:
         ensure_repo(job)
@@ -172,7 +191,7 @@ def _process_event_target(
                 ),
             ),
         )
-        if _notify_gate(job, "failure"):
+        if not previous_poll_failed and _notify_gate(job, "failure"):
             _notify(
                 client,
                 f"herdr-routines: {job.name} failed",
@@ -199,7 +218,7 @@ def _process_event_target(
                 ),
             ),
         )
-        if _notify_gate(job, "failure"):
+        if not previous_poll_failed and _notify_gate(job, "failure"):
             _notify(
                 client,
                 f"herdr-routines: {job.name} failed",
@@ -235,7 +254,7 @@ def _process_event_target(
                 ),
             ),
         )
-        if _notify_gate(job, "failure"):
+        if not previous_poll_failed and _notify_gate(job, "failure"):
             _notify(
                 client,
                 f"herdr-routines: {job.name} failed",
@@ -308,7 +327,7 @@ def _process_event_target(
 
     dispatched_count = 0
     skipped_count = 0
-    any_failed = False
+    failed_count = 0
 
     # A budget-exhausted event is reported once and spends no dispatch slot (issue 078):
     # unlike before, the first exhaustion is never added to the watermark, so it must not
@@ -367,10 +386,46 @@ def _process_event_target(
             continue
         candidates.append(event)
 
-    dispatchable = candidates[: job.max_workers_per_tick]
-    skipped_over_cap = len(candidates) - len(dispatchable)
+    wait_until = quota_wait_until(history_path, job.name, now=now)
+    if wait_until is not None and candidates:
+        # Start nothing and, normally, write nothing: there is no `running` row to close,
+        # and the events stay unhandled. A changed watermark is still recorded, so an
+        # event that clears and returns during the wait fires afterwards, and so is a
+        # poll that answered again, so a second outage is not silent.
+        if set(_watermark()) != set(last_seen or []) or previous_poll_failed:
+            append(
+                history_path,
+                HistoryRecord.new(
+                    ts=now,
+                    job=job.name,
+                    state="skipped",
+                    run_id=run_id,
+                    extra=HistoryExtra(
+                        reason=QUOTA_WAIT_REASON,
+                        target=event_target,
+                        query=check.query,
+                        polled=len(events),
+                        new=len(new_events),
+                        last_seen_event_ids=_watermark(),
+                    ),
+                ),
+            )
+        return quota_wait_summary(job.name, wait_until), False
 
-    for event in dispatchable:
+    skipped_over_cap = 0
+    quota_hit = False
+    wall_already_reported = quota_already_reported(
+        history_path, job.name, run_id=run_id
+    )
+
+    # The cap counts workers started: an event refused before one starts takes no slot.
+    for position, event in enumerate(candidates):
+        if quota_hit:
+            skipped_count += len(candidates) - position
+            break
+        if dispatched_count >= job.max_workers_per_tick:
+            skipped_over_cap = len(candidates) - position
+            break
         attempt = attempts[event.event_id]
         detailed = enrich_event_detail(gh, event, owner=owner, repo=repo_name)
         # The head ref is GitHub data that becomes a `git worktree add` argument and a
@@ -397,7 +452,7 @@ def _process_event_target(
                     ),
                 ),
             )
-            any_failed = True
+            failed_count += 1
             continue
         # head_ref is necessarily truthy when ref_ok is False; the extra check exists
         # only to narrow the Optional for mypy.
@@ -486,6 +541,7 @@ def _process_event_target(
         verify_results: tuple[verify.VerifyResult, ...] = ()
         if isinstance(worker_outcome, _WorkerSettled):
             outcome_state = worker_outcome.state
+            outcome_reason = worker_outcome.reason
             outcome_report_path = worker_outcome.report_path
             outcome_agent_status = worker_outcome.final_agent_status
             if outcome_state == "done":
@@ -574,12 +630,13 @@ def _process_event_target(
         )
 
         if outcome_state == "failed":
-            any_failed = True
+            failed_count += 1
         else:
             handled.add(event.event_id)
+        quota_hit = outcome_reason == "quota_exhausted"
         dispatched_count += 1
 
-    state: HistoryState = "failed" if any_failed else "done"
+    state: HistoryState = "failed" if failed_count else "done"
     append(
         history_path,
         HistoryRecord.new(
@@ -588,7 +645,7 @@ def _process_event_target(
             state=state,
             run_id=run_id,
             extra=HistoryExtra(
-                gate="failed" if any_failed else "passed",
+                gate="failed" if failed_count else "passed",
                 target=event_target,
                 query=check.query,
                 polled=len(events),
@@ -606,12 +663,17 @@ def _process_event_target(
         f"(polled={len(events)}, new={len(new_events)}, "
         f"dispatched={dispatched_count}, skipped={skipped_count})"
     )
-    if any_failed:
-        if _notify_gate(job, "failure"):
+    if failed_count:
+        # A wall is the run's only quota failure, since it ends the dispatching.
+        repeated_wall = quota_hit and wall_already_reported and failed_count == 1
+        if not repeated_wall and _notify_gate(job, "failure"):
+            body = f"{dispatched_count} dispatched, {skipped_count} skipped"
+            if quota_hit:
+                body += f"; {quota_note(now)}"
             _notify(
                 client,
                 f"herdr-routines: {job.name} failed",
-                body=f"{dispatched_count} dispatched, {skipped_count} skipped",
+                body=body,
                 sound="request",
             )
         return summary, True
@@ -637,10 +699,8 @@ def _dispatch_event_worker(
     from herdr_routines.runner import (
         _capture_visible_tail,
         _close_run_pane,
-        _prompt_with_watchdog,
         _wait_for_agent_ready,
         default_reports_dir,
-        effective_failure_markers,
         substitute_prompt,
     )
 
@@ -789,46 +849,15 @@ def _dispatch_event_worker(
             reason="agent_not_interactive", error=last_error, pane_id=pane_id
         )
 
-    try:
-        settled_status = _prompt_with_watchdog(
-            client,
-            job_name=agent_name,
-            target=agent_name,
-            text=prompt_text,
-            timeout_ms=job.timeout_ms,
-            markers=effective_failure_markers(job.failure_markers),
-            prompt_text=prompt_text,
-            agent_kind=job.agent_kind,
-        )
-    except Exception as e:  # noqa: BLE001
-        _capture_visible_tail(
-            client, agent_name, reports_dir=report_path.parent, run_id=event_run_id
-        )
-        _close_run_pane(client, job_name=agent_name, pane_id=pane_id)
-        return _WorkerFailed(
-            reason="agent_prompt_failed", error=str(e), pane_id=pane_id
-        )
-
-    _capture_visible_tail(
-        client, agent_name, reports_dir=report_path.parent, run_id=event_run_id
-    )
-
-    report_written = report_path.exists()
-    session_id: str | None = None
-    try:
-        session_id = client.agent_session_id(agent_name)
-    except Exception as e:  # noqa: BLE001
-        log.debug("could not read session id for %s: %s", agent_name, e)
-
-    _close_run_pane(client, job_name=agent_name, pane_id=pane_id)
-
-    return _WorkerSettled(
-        state="done" if settled_status in SETTLED_AGENT_STATUSES else "failed",
+    return _prompt_fix_worker(
+        job,
+        client,
+        agent_name=agent_name,
+        prompt_text=prompt_text,
+        report_path=report_path,
+        run_id=event_run_id,
         pane_id=pane_id,
-        report_path=str(report_path) if report_written else None,
-        final_agent_status=settled_status,
-        session_id=session_id,
-        worktree_path=str(wt_path),
+        wt_path=wt_path,
         dispatch_head_sha=event.head_sha,
     )
 

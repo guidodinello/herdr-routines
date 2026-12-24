@@ -20,12 +20,16 @@ from herdr_routines.config import (
     Job,
 )
 from herdr_routines.dispatch_common import (
+    QUOTA_WAIT_REASON,
     _cleanup_worktree,
     _notify,
     _notify_gate,
+    quota_already_reported,
+    quota_note,
+    quota_wait_summary,
+    quota_wait_until,
 )
 from herdr_routines.herdr import (
-    SETTLED_AGENT_STATUSES,
     HerdrClient,
     HerdrCliError,
 )
@@ -50,11 +54,10 @@ def _process_base_target(
     from herdr_routines.runner import (
         _capture_visible_tail,
         _close_run_pane,
-        _prompt_with_watchdog,
         _wait_for_agent_ready,
         build_branch_name,
         default_reports_dir,
-        effective_failure_markers,
+        prompt_agent,
         substitute_prompt,
     )
 
@@ -207,6 +210,53 @@ def _process_base_target(
             )
         return f"{job.name}: skipped (max_attempts_exceeded)", False
 
+    wait_until = quota_wait_until(history_path, job.name, now=now)
+    if wait_until is not None:
+        append(
+            history_path,
+            HistoryRecord.new(
+                ts=now,
+                job=job.name,
+                state="skipped",
+                run_id=run_id,
+                extra=HistoryExtra(reason=QUOTA_WAIT_REASON, gate_branch=gate_branch),
+            ),
+        )
+        return quota_wait_summary(job.name, wait_until), False
+
+    def fail(
+        reason: str,
+        *,
+        error: str | None,
+        pane_id: str | None = None,
+        page: bool = True,
+        note: str | None = None,
+    ) -> tuple[str, bool]:
+        """Record and report a fix run that failed before its agent did any work."""
+        extra = HistoryExtra(
+            gate="failed",
+            reason=reason,
+            error=error,
+            target="base",
+            gate_branch=gate_branch,
+        )
+        if pane_id is not None:
+            extra["pane_id"] = pane_id
+        append(
+            history_path,
+            HistoryRecord.new(
+                ts=now, job=job.name, state="failed", run_id=run_id, extra=extra
+            ),
+        )
+        if page and _notify_gate(job, "failure"):
+            _notify(
+                client,
+                f"herdr-routines: {job.name} failed",
+                body=reason if note is None else f"{reason}; {note}",
+                sound="request",
+            )
+        return f"{job.name}: failed ({reason})", True
+
     gate_output_path = default_reports_dir() / f"{run_id}-gate-output.txt"
     try:
         gate_output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -220,23 +270,7 @@ def _process_base_target(
     try:
         report_path.parent.mkdir(parents=True, exist_ok=True)
     except OSError as e:
-        append(
-            history_path,
-            HistoryRecord.new(
-                ts=now,
-                job=job.name,
-                state="failed",
-                run_id=run_id,
-                extra=HistoryExtra(
-                    gate="failed",
-                    reason="report_dir_creation_failed",
-                    error=str(e),
-                    target="base",
-                    gate_branch=gate_branch,
-                ),
-            ),
-        )
-        return f"{job.name}: failed (report_dir_creation_failed)", True
+        return fail("report_dir_creation_failed", error=str(e))
 
     prompt_text = job.prompt or build_base_fix_prompt(
         job_name=job.name,
@@ -285,23 +319,7 @@ def _process_base_target(
         if proc.returncode != 0:
             raise RuntimeError(f"git worktree add failed: {proc.stderr.strip()}")
     except Exception as e:  # noqa: BLE001
-        append(
-            history_path,
-            HistoryRecord.new(
-                ts=now,
-                job=job.name,
-                state="failed",
-                run_id=run_id,
-                extra=HistoryExtra(
-                    gate="failed",
-                    reason="worktree_creation_failed",
-                    error=str(e),
-                    target="base",
-                    gate_branch=gate_branch,
-                ),
-            ),
-        )
-        return f"{job.name}: failed (worktree_creation_failed)", True
+        return fail("worktree_creation_failed", error=str(e))
 
     pane_id: str | None = None
     try:
@@ -320,24 +338,7 @@ def _process_base_target(
             except Exception:  # noqa: BLE001, S110
                 pass
         _cleanup_worktree(job.repo, fix_wt_path)
-        append(
-            history_path,
-            HistoryRecord.new(
-                ts=now,
-                job=job.name,
-                state="failed",
-                run_id=run_id,
-                extra=HistoryExtra(
-                    gate="failed",
-                    reason="agent_start_failed",
-                    error=str(e),
-                    pane_id=pane_id,
-                    target="base",
-                    gate_branch=gate_branch,
-                ),
-            ),
-        )
-        return f"{job.name}: failed (agent_start_failed)", True
+        return fail("agent_start_failed", error=str(e), pane_id=pane_id)
 
     ready, last_error = _wait_for_agent_ready(
         client, agent_name, timeout_s=job.start_timeout_ms / 1000
@@ -348,64 +349,34 @@ def _process_base_target(
         )
         _close_run_pane(client, job_name=agent_name, pane_id=pane_id)
         _cleanup_worktree(job.repo, fix_wt_path)
-        append(
-            history_path,
-            HistoryRecord.new(
-                ts=now,
-                job=job.name,
-                state="failed",
-                run_id=run_id,
-                extra=HistoryExtra(
-                    gate="failed",
-                    reason="agent_not_interactive",
-                    error=last_error,
-                    pane_id=pane_id,
-                    target="base",
-                    gate_branch=gate_branch,
-                ),
-            ),
-        )
-        return f"{job.name}: failed (agent_not_interactive)", True
+        return fail("agent_not_interactive", error=last_error, pane_id=pane_id)
 
-    try:
-        settled_status = _prompt_with_watchdog(
-            client,
-            job_name=agent_name,
-            target=agent_name,
-            text=prompt_text,
-            timeout_ms=job.timeout_ms,
-            markers=effective_failure_markers(job.failure_markers),
-            prompt_text=prompt_text,
-            agent_kind=job.agent_kind,
+    end = prompt_agent(
+        client,
+        job=job,
+        job_name=agent_name,
+        target=agent_name,
+        prompt=prompt_text,
+        report_path=report_path,
+        run_id=run_id,
+    )
+    if end.kind == "quota" or end.kind == "prompt_error":
+        _close_run_pane(client, job_name=agent_name, pane_id=pane_id)
+        _cleanup_worktree(job.repo, fix_wt_path)
+        if end.kind == "prompt_error":
+            return fail("agent_prompt_failed", error=end.error, pane_id=pane_id)
+        return fail(
+            "quota_exhausted",
+            error=end.error,
+            pane_id=pane_id,
+            page=not quota_already_reported(history_path, job.name, run_id=run_id),
+            note=quota_note(now),
         )
-    except Exception as e:  # noqa: BLE001
+
+    if not end.tail:
         _capture_visible_tail(
             client, agent_name, reports_dir=report_path.parent, run_id=run_id
         )
-        _close_run_pane(client, job_name=agent_name, pane_id=pane_id)
-        _cleanup_worktree(job.repo, fix_wt_path)
-        append(
-            history_path,
-            HistoryRecord.new(
-                ts=now,
-                job=job.name,
-                state="failed",
-                run_id=run_id,
-                extra=HistoryExtra(
-                    gate="failed",
-                    reason="agent_prompt_failed",
-                    error=str(e),
-                    pane_id=pane_id,
-                    target="base",
-                    gate_branch=gate_branch,
-                ),
-            ),
-        )
-        return f"{job.name}: failed (agent_prompt_failed)", True
-
-    _capture_visible_tail(
-        client, agent_name, reports_dir=report_path.parent, run_id=run_id
-    )
 
     report_written = report_path.exists()
     _report_bytes = report_path.stat().st_size if report_written else 0
@@ -419,9 +390,10 @@ def _process_base_target(
     _close_run_pane(client, job_name=agent_name, pane_id=pane_id)
     _cleanup_worktree(job.repo, fix_wt_path)
 
-    state: HistoryState = (
-        "done" if settled_status in SETTLED_AGENT_STATUSES else "failed"
-    )
+    state: HistoryState = "done" if end.kind == "settled" else "failed"
+    # `end.reason` is why the agent did not settle (`blocked`, `unsettled_status_*`); a
+    # settled agent's run is still the record of a failed gate.
+    reason = end.reason or "gate_failed"
     append(
         history_path,
         HistoryRecord.new(
@@ -433,7 +405,7 @@ def _process_base_target(
                 gate="failed",
                 target="base",
                 gate_branch=gate_branch,
-                reason="gate_failed",
+                reason=reason,
                 failed_checks=gate_outcome.combined_output,
                 gate_output_path=str(gate_output_path)
                 if gate_output_path.exists()
@@ -442,7 +414,7 @@ def _process_base_target(
                 pane_id=pane_id,
                 report_path=str(report_path) if report_written else None,
                 report_written=report_written,
-                final_agent_status=settled_status,
+                final_agent_status=end.status,
                 session_id=session_id,
             ),
         ),
@@ -453,10 +425,10 @@ def _process_base_target(
             _notify(
                 client,
                 f"herdr-routines: {job.name} failed",
-                body="agent_prompt_failed",
+                body=reason,
                 sound="request",
             )
-        return f"{job.name}: failed (agent_prompt_failed)", True
+        return f"{job.name}: failed ({reason})", True
 
     # Reaching here means the gate check failed above (gate_outcome.passed was False —
     # otherwise this function already returned at the "gate passed" branch) and the fix

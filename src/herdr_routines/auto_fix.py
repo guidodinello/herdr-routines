@@ -41,11 +41,11 @@ DEFAULT_PR_BASE = "main"
 # appends each time a PR exceeds max_attempts must not increment the counter,
 # otherwise a fixed-then-broken PR is permanently abandoned (review finding F).
 _COUNTABLE_STATES = frozenset({"done", "failed"})
-# A `failed` record that never launched an agent spent nothing (issue 070): the refusal
-# to reuse a dirty worktree must not walk a PR to max_attempts_exceeded. Legacy records
-# written as `failed` stop counting too.
+# A `failed` record on which no agent did any work spent nothing: the refusal to reuse a
+# dirty worktree (issue 070) and a model quota wall (issue 105) must not walk a PR or an
+# event to max_attempts_exceeded. Legacy records written as `failed` stop counting too.
 _UNCOUNTED_FAILURE_REASONS: frozenset[WorkerFailedReason] = frozenset(
-    {"worktree_reuse_not_clean"}
+    {"worktree_reuse_not_clean", "quota_exhausted"}
 )
 
 # GitHub's ceiling on search results. Defined here, next to the qualifiers, because the
@@ -1532,10 +1532,13 @@ def build_audit_fix_prompt(
 def consecutive_base_gate_failures(history_path: Path, job_name: str) -> int:
     """Base-target retry budget: failed gate attempts since the last passing run.
     Keyed on job_name only (stable across runs); a passing gate resets the count.
-    Reads `gate`, not `state`: a fix agent that settles `done` still left the gate failed."""
+    Reads `gate`, not `state`: a fix agent that settles `done` still left the gate failed.
+    A quota wall is not an attempt (issue 105)."""
     count = 0
     for r in read_job(history_path, job_name):
         if not r.extra or r.extra.get("target") != "base":
+            continue
+        if r.extra.get("reason") == "quota_exhausted":
             continue
         gate = r.extra.get("gate")
         if gate == "passed":

@@ -161,7 +161,12 @@ def _run_routine_targets(
     own_repo = _own_repo(job)
     repo_info_cache: dict[str, dict[str, object] | None] = {}
     repos_failed = 0
+    # A target hit the model's quota wall: the others use the same model, so they are left,
+    # unrecorded and with their attempts, for the next run.
+    quota_hit = False
     for repo, cands in sorted(by_repo.items()):
+        if quota_hit:
+            break
         owner, _, repo_name = repo.partition("/")
         try:
             if own_repo is not None and own_repo.casefold() == repo.casefold():
@@ -204,11 +209,23 @@ def _run_routine_targets(
                 trusted_review_authors=trusted_review_authors,
             )
             rows.append((cand, disposition))
+            if disposition == "quota_exhausted":
+                quota_hit = True
+                break
+
+    if quota_hit:
+        left = len(selected.dispatchable) - (len(rows) - len(selected.rows))
+        log.info(
+            "%s: model quota exhausted; %d targets left for the next run",
+            job.name,
+            left,
+        )
 
     dispatched_count = sum(1 for _, d in rows if d == DISPATCHED)
     failed_count = sum(1 for _, d in rows if is_failure_disposition(d))
     skipped_count = len(rows) - dispatched_count - failed_count
     any_failed = failed_count > 0
+    state: HistoryState = "failed" if any_failed else "done"
 
     try:
         reports_dir = default_reports_dir()
@@ -230,7 +247,7 @@ def _run_routine_targets(
         log.warning("%s: could not write review report: %s", job.name, e)
 
     summary = (
-        f"{job.name}: done (enumerated={selected.enumerated}, "
+        f"{job.name}: {state} (enumerated={selected.enumerated}, "
         f"candidates={selected.candidate_count}, dispatched={dispatched_count}, "
         f"skipped={skipped_count}, failed={failed_count}, "
         f"repos_failed={repos_failed})"
@@ -241,7 +258,7 @@ def _run_routine_targets(
         HistoryRecord.new(
             ts=now,
             job=job.name,
-            state="failed" if any_failed else "done",
+            state=state,
             run_id=run_id,
             extra=HistoryExtra(
                 gate="failed" if any_failed else "passed",

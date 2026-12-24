@@ -33,18 +33,23 @@ from herdr_routines.config import (
     VerifyGate,
 )
 from herdr_routines.dispatch_common import (
+    QUOTA_WAIT_REASON,
     _dirty_worktree_already_reported,
     _find_existing_worktree,
     _notify,
     _notify_gate,
     _pr_worker_is_live,
+    _prompt_fix_worker,
     _WorkerFailed,
     _WorkerResult,
     _WorkerSettled,
     _worktree_reuse_check,
+    quota_already_reported,
+    quota_note,
+    quota_wait_summary,
+    quota_wait_until,
 )
 from herdr_routines.herdr import (
-    SETTLED_AGENT_STATUSES,
     AgentStatus,
     HerdrClient,
     HerdrCliError,
@@ -52,7 +57,9 @@ from herdr_routines.herdr import (
 from herdr_routines.history import (
     HistoryExtra,
     HistoryRecord,
+    HistoryState,
     append,
+    read_job,
 )
 from herdr_routines.repos import (
     CheckoutBusy,
@@ -77,6 +84,21 @@ def _process_pr_target(
     Only PRs and review threads from trusted authors (``trusted_review_authors`` plus
     the authenticated gh user, `effective_trusted_authors`) are considered, so no other
     account's text can make a PR eligible or reach a fix worker's prompt."""
+    wait_until = quota_wait_until(history_path, job.name, now=now)
+    if wait_until is not None:
+        # The row closes the `running` one `_gated_cycle` wrote. No notification.
+        append(
+            history_path,
+            HistoryRecord.new(
+                ts=now,
+                job=job.name,
+                state="skipped",
+                run_id=run_id,
+                extra=HistoryExtra(reason=QUOTA_WAIT_REASON, target="pr"),
+            ),
+        )
+        return quota_wait_summary(job.name, wait_until), False
+
     gh = RealGhClient()
 
     # Ensure repo checkout before any git remote / worktree operations
@@ -181,45 +203,73 @@ def _process_pr_target(
             eligible.append(elig)
 
     eligible.sort(key=lambda e: e.pr.number)
-    dispatched = eligible[: job.max_workers_per_tick]
-    skipped_over_cap = len(eligible) - len(dispatched)
+    # PRs out of attempts are reported once and take no worker slot. Rows without a
+    # run_id predate that report (issue 105) and were never announced.
+    reported_spent = {
+        r.extra.get("pr_number")
+        for r in read_job(history_path, job.name)
+        if r.run_id is not None
+        and r.extra
+        and r.extra.get("reason") == "max_attempts_exceeded"
+    }
+    unspent: list[tuple[EligiblePR, int]] = []
+    looked_at: list[EligiblePR] = []
+    spent_count = 0
+    for elig_pr in eligible:
+        attempt = attempt_count_for_pr(history_path, job.name, elig_pr.pr.number)
+        if attempt < job.max_attempts_per_target:
+            unspent.append((elig_pr, attempt))
+            continue
+        looked_at.append(elig_pr)
+        spent_count += 1
+        if elig_pr.pr.number in reported_spent:
+            continue
+        append(
+            history_path,
+            HistoryRecord.new(
+                ts=now,
+                job=job.name,
+                state="skipped",
+                run_id=run_id,
+                extra=HistoryExtra(
+                    reason="max_attempts_exceeded",
+                    pr_number=elig_pr.pr.number,
+                    attempt=attempt,
+                    target="pr",
+                ),
+            ),
+        )
+        if _notify_gate(job, "failure"):
+            _notify(
+                client,
+                f"herdr-routines: {job.name} PR #{elig_pr.pr.number} skipped",
+                body="max_attempts_exceeded",
+                sound="request",
+            )
 
-    any_failed = False
+    failed_count = 0
     dispatched_count = 0
-    skipped_count = skipped_over_cap
-    # Skips that are neither the cap nor the attempt budget (issue 070): a PR whose head
-    # could not be read, or whose worktree a human has to clean.
+    skipped_over_cap = 0
+    # PRs left unvisited once a worker hit the model's quota wall.
+    held_back = 0
+    quota_hit = False
+    wall_already_reported = quota_already_reported(
+        history_path, job.name, run_id=run_id
+    )
+    # Skips that are neither the cap, the attempt budget nor the wall (issue 070): a PR
+    # whose head could not be read, or whose worktree a human has to clean.
     skipped_other = 0
     # (PR number, worktree path, reason) of every dirty worktree left for a human.
     dirty_worktrees: list[tuple[int, str, str]] = []
-    for elig_pr in dispatched:
-        attempt = attempt_count_for_pr(history_path, job.name, elig_pr.pr.number)
-        if attempt >= job.max_attempts_per_target:
-            append(
-                history_path,
-                HistoryRecord.new(
-                    ts=now,
-                    job=job.name,
-                    state="skipped",
-                    extra=HistoryExtra(
-                        reason="max_attempts_exceeded",
-                        pr_number=elig_pr.pr.number,
-                        attempt=attempt,
-                    ),
-                ),
-            )
-            # Per-PR mid-loop skip, not the job's own once-per-tick terminal notify (that
-            # follows below, at the aggregate done/failed notify) — "progress" kind, only
-            # surfaced under notify_policy: always.
-            if _notify_gate(job, "progress"):
-                _notify(
-                    client,
-                    f"herdr-routines: {job.name} PR #{elig_pr.pr.number} skipped",
-                    body="max_attempts_exceeded",
-                    sound="request",
-                )
-            skipped_count += 1
-            continue
+    # The cap counts workers started, not PRs looked at.
+    for position, (elig_pr, attempt) in enumerate(unspent):
+        if quota_hit:
+            held_back = len(unspent) - position
+            break
+        if dispatched_count >= job.max_workers_per_tick:
+            skipped_over_cap = len(unspent) - position
+            break
+        looked_at.append(elig_pr)
 
         if _pr_worker_is_live(client, job.name, elig_pr.pr.number):
             continue
@@ -238,15 +288,18 @@ def _process_pr_target(
                     ts=now,
                     job=job.name,
                     state="skipped",
+                    # The run_id links this row to the run's trigger, so a manual run
+                    # does not use up a cron occurrence.
+                    run_id=run_id,
                     extra=HistoryExtra(
                         reason="pr_head_unknown",
                         pr_number=elig_pr.pr.number,
                         attempt=attempt,
+                        target="pr",
                     ),
                 ),
             )
             skipped_other += 1
-            skipped_count += 1
             continue
 
         failing_checks = fetch_failing_checks(
@@ -312,7 +365,6 @@ def _process_pr_target(
                     sound="request",
                 )
             skipped_other += 1
-            skipped_count += 1
             continue
 
         agent_name = build_worker_agent_name(job.name, elig_pr.pr.number, run_id)
@@ -324,6 +376,7 @@ def _process_pr_target(
         verify_results: tuple[verify.VerifyResult, ...] = ()
         if isinstance(worker_outcome, _WorkerSettled):
             outcome_state = worker_outcome.state
+            outcome_reason = worker_outcome.reason
             outcome_report_path = worker_outcome.report_path
             outcome_agent_status = worker_outcome.final_agent_status
             if outcome_state == "done":
@@ -401,8 +454,12 @@ def _process_pr_target(
         )
 
         if outcome_state == "failed":
-            any_failed = True
+            failed_count += 1
+        quota_hit = outcome_reason == "quota_exhausted"
         dispatched_count += 1
+
+    skipped_count = spent_count + skipped_other + skipped_over_cap + held_back
+    state: HistoryState = "failed" if failed_count else "done"
 
     try:
         from herdr_routines.runner import default_reports_dir
@@ -419,11 +476,13 @@ def _process_pr_target(
             f"- **Enumerated**: {len(open_prs)} open PRs",
             f"- **Eligible**: {len(eligible)}",
             f"- **Dispatched**: {dispatched_count}",
+            f"- **Failed**: {failed_count}",
             f"- **Skipped (cap)**: {skipped_over_cap}",
-            f"- **Skipped (attempts)**: {skipped_count - skipped_over_cap - skipped_other}",
+            f"- **Skipped (attempts)**: {spent_count}",
+            f"- **Held back (quota)**: {held_back}",
             "",
         ]
-        for elig_pr in dispatched:
+        for elig_pr in sorted(looked_at, key=lambda e: e.pr.number):
             report_lines.append(f"- PR #{elig_pr.pr.number}: {elig_pr.reason}")
         if dirty_worktrees:
             report_lines += ["", "## Uncommitted changes kept for a human"]
@@ -437,9 +496,10 @@ def _process_pr_target(
         log.warning("%s: could not write aggregate report: %s", job.name, e)
 
     summary = (
-        f"{job.name}: done "
+        f"{job.name}: {state} "
         f"(enumerated={len(open_prs)}, eligible={len(eligible)}, "
-        f"dispatched={dispatched_count}, skipped={skipped_count})"
+        f"dispatched={dispatched_count}, skipped={skipped_count}, "
+        f"failed={failed_count})"
     )
 
     append(
@@ -447,21 +507,24 @@ def _process_pr_target(
         HistoryRecord.new(
             ts=now,
             job=job.name,
-            state="done" if not any_failed else "failed",
+            state=state,
             run_id=run_id,
             extra=HistoryExtra(
-                gate="passed" if not any_failed else "failed",
+                gate="failed" if failed_count else "passed",
                 target="pr",
                 enumerated=len(open_prs),
                 eligible=len(eligible),
                 dispatched=dispatched_count,
                 skipped=skipped_count,
+                failed=failed_count,
             ),
         ),
     )
 
-    if any_failed:
-        if _notify_gate(job, "failure"):
+    if failed_count:
+        # A wall is the run's only quota failure, since it ends the dispatching.
+        repeated_wall = quota_hit and wall_already_reported and failed_count == 1
+        if not repeated_wall and _notify_gate(job, "failure"):
             body = f"{dispatched_count} dispatched, {skipped_count} skipped"
             left = [
                 wt_path
@@ -470,6 +533,8 @@ def _process_pr_target(
             ]
             if left:
                 body += f"; uncommitted changes kept at {', '.join(left)}"
+            if quota_hit:
+                body += f"; {quota_note(now)}"
             _notify(
                 client,
                 f"herdr-routines: {job.name} failed",
@@ -507,10 +572,8 @@ def _dispatch_fix_worker(
     from herdr_routines.runner import (
         _capture_visible_tail,
         _close_run_pane,
-        _prompt_with_watchdog,
         _wait_for_agent_ready,
         default_reports_dir,
-        effective_failure_markers,
         substitute_prompt,
     )
 
@@ -639,51 +702,15 @@ def _dispatch_fix_worker(
             reason="agent_not_interactive", error=last_error, pane_id=pane_id
         )
 
-    # Deliver prompt with watchdog
-    try:
-        settled_status = _prompt_with_watchdog(
-            client,
-            job_name=agent_name,
-            target=agent_name,
-            text=prompt_text,
-            timeout_ms=job.timeout_ms,
-            markers=effective_failure_markers(job.failure_markers),
-            prompt_text=prompt_text,
-            agent_kind=job.agent_kind,
-        )
-    except Exception as e:  # noqa: BLE001  # noqa: BLE001 — any prompt failure marks the PR failed
-        _capture_visible_tail(
-            client, agent_name, reports_dir=report_path.parent, run_id=pr_run_id
-        )
-        _close_run_pane(client, job_name=agent_name, pane_id=pane_id)
-        return _WorkerFailed(
-            reason="agent_prompt_failed", error=str(e), pane_id=pane_id
-        )
-
-    # Capture tail and close pane
-    _capture_visible_tail(
-        client, agent_name, reports_dir=report_path.parent, run_id=pr_run_id
-    )
-
-    report_written = report_path.exists()
-    report_bytes = report_path.stat().st_size if report_written else 0
-
-    session_id: str | None = None
-    try:
-        session_id = client.agent_session_id(agent_name)
-    except Exception as e:  # noqa: BLE001  # noqa: BLE001 — session id is best-effort reporting data
-        log.debug("could not read session id for %s: %s", agent_name, e)
-
-    _close_run_pane(client, job_name=agent_name, pane_id=pane_id)
-
-    return _WorkerSettled(
-        state="done" if settled_status in SETTLED_AGENT_STATUSES else "failed",
+    return _prompt_fix_worker(
+        job,
+        client,
+        agent_name=agent_name,
+        prompt_text=prompt_text,
+        report_path=report_path,
+        run_id=pr_run_id,
         pane_id=pane_id,
-        report_path=str(report_path) if report_written else None,
-        report_bytes=report_bytes,
-        final_agent_status=settled_status,
-        session_id=session_id,
-        worktree_path=str(wt_path),
+        wt_path=wt_path,
     )
 
 

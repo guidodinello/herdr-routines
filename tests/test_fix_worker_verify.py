@@ -6,15 +6,20 @@ fake gh whose PR head and review threads the fake worker can change while it "ru
 
 import subprocess
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from herdr_routines import tick
 from herdr_routines.auto_fix import attempt_count_for_pr
 from herdr_routines.config import GateCheck, Job, RoutinesConfig
-from herdr_routines.history import HistoryRecord, read_job
+from herdr_routines.dispatch_common import Occurrence
+from herdr_routines.herdr import PromptWatchdogKilled
+from herdr_routines.history import HistoryExtra, HistoryRecord, read_job
+from herdr_routines.runner import make_run_id
 from herdr_routines.tick import run_tick
 from tests.dispatch_modules import patch_dispatch
 
@@ -22,6 +27,20 @@ BRANCH = "auto/pipeline-20261021T050000Z"
 SHA_BEFORE = "sha-before"
 SHA_AFTER = "sha-after"
 PR_NUMBER = 211
+WALL_BODY = "model quota exhausted"
+_SCREENS = Path(__file__).parent / "fixtures" / "opencode2_screens"
+# How one prompted worker ends: (settled status, screen it leaves behind).
+_ENDINGS: dict[str, tuple[str, str | None]] = {
+    "idle": ("idle", None),
+    "blocked": ("blocked", None),
+    "quota_during_wait": ("killed", "quota_shaped_retry"),
+    "quota_blocked": ("blocked", "quota_zen_free_limit_modal_blocked"),
+    "quota_settled": ("idle", "quota_shaped_settled_error"),
+}
+
+
+def _branch_of(number: int) -> str:
+    return BRANCH if number == PR_NUMBER else f"auto/pr-{number}"
 
 
 def _git(*args: str, cwd: Path) -> None:
@@ -47,11 +66,20 @@ def _init_repo(tmp_path: Path) -> tuple[Path, Path]:
 
 
 class FakeGh:
-    """gh for one PR: failing CI (so it is eligible), a movable head, and review threads
-    kept as plain dicts so a worker can reply to them mid-run."""
+    """gh for the PRs in `numbers` (by default one): failing CI (so each is eligible), a
+    movable head, and review threads kept as plain dicts so a worker can reply to them
+    mid-run."""
 
-    def __init__(self, *, thread_ids: tuple[str, ...] = ()) -> None:
+    def __init__(
+        self,
+        *,
+        thread_ids: tuple[str, ...] = (),
+        numbers: tuple[int, ...] = (PR_NUMBER,),
+    ) -> None:
         self.head = SHA_BEFORE
+        self.numbers = numbers
+        self.pushed: set[int] = set()
+        self.unknown_head: set[int] = set()
         self.threads: dict[str, list[dict[str, Any]]] = {
             tid: [_comment("testuser", "please fix", "2026-10-21T04:00:00Z")]
             for tid in thread_ids
@@ -68,20 +96,24 @@ class FakeGh:
     def pr_list(self, *, owner, repo, state, limit):
         return [
             {
-                "number": PR_NUMBER,
-                "headRefName": BRANCH,
-                "headRefOid": self.head,
+                "number": n,
+                "headRefName": _branch_of(n),
+                "headRefOid": None if n in self.unknown_head else self._head_of(n),
                 "author": {"login": "testuser", "is_bot": False},
                 "isCrossRepository": False,
-                "url": f"https://github.com/acme/widgets/pull/{PR_NUMBER}",
+                "url": f"https://github.com/acme/widgets/pull/{n}",
             }
+            for n in self.numbers
         ]
 
     def pr_view(self, *, owner, repo, number):
         return {
             "statusCheckRollup": [{"name": "ci", "state": "FAILURE"}],
-            "headRefOid": self.head,
+            "headRefOid": self._head_of(number),
         }
+
+    def _head_of(self, number: int) -> str:
+        return SHA_AFTER if number in self.pushed else self.head
 
     def graphql(self, query, **variables):
         nodes = [
@@ -104,23 +136,31 @@ def _comment(login: str, body: str, created_at: str) -> dict[str, Any]:
 
 
 class FakeWorkerClient:
-    """Enough of HerdrClient to settle a fix worker "idle". `on_prompt(cwd)` is what the
-    worker does to the world while it runs."""
+    """Enough of HerdrClient to end a fix worker. `on_prompt(cwd)` is what the worker does
+    to the world while it runs. Each prompt ends as the next of `endings` (a key of
+    `_ENDINGS`), then as `ending`."""
 
     def __init__(self, on_prompt: Callable[[str], None] | None = None) -> None:
         self.on_prompt = on_prompt
+        self.ending = "idle"
+        self.endings: list[str] = []
         self.cwd: str | None = None
         self.prompts = 0
+        self.started: list[str] = []
         self.notifications: list[tuple[str, str | None, str]] = []
         self._registered: dict[str, str] = {}
+        self._panes: dict[str, str] = {}
+        self._screen = ""
 
     def tab_create(self, *, cwd, label=None):
         self.cwd = cwd
-        return "w1:p1"
+        return f"w{len(self.started) + 1}:p1"
 
     def agent_start(
         self, *, name, kind, pane_id, start_timeout_ms, model=None, session_id=None
     ):
+        self.started.append(name)
+        self._panes[pane_id] = name
         self._registered[name] = "working"
 
     def agent_interactive_ready(self, target):
@@ -130,17 +170,25 @@ class FakeWorkerClient:
         self, *, target, text, timeout_ms, poll_interval_s=30.0, on_poll=None
     ):
         self.prompts += 1
+        status, screen = _ENDINGS[self.endings.pop(0) if self.endings else self.ending]
+        self._screen = (_SCREENS / f"{screen}.txt").read_text() if screen else ""
         if self.on_prompt is not None:
             assert self.cwd is not None
             self.on_prompt(self.cwd)
-        self._registered[target] = "idle"
-        return "idle"
+        if status == "killed":
+            raise PromptWatchdogKilled(
+                "failure marker matched",
+                marker="Free usage exceeded",
+                screen_text=self._screen,
+            )
+        self._registered[target] = status
+        return status
 
     def agent_read_visible(self, target, *, lines=200):
-        return ""
+        return self._screen
 
     def pane_close(self, pane_id):
-        pass
+        self._registered.pop(self._panes.pop(pane_id, ""), None)
 
     def agent_statuses(self) -> dict[str, str]:
         return dict(self._registered)
@@ -153,7 +201,7 @@ class FakeWorkerClient:
 
 
 class World:
-    """One job, one repo, one fake gh, ticked a minute at a time."""
+    """One job, one repo, one fake gh, ticked a minute (or more) at a time."""
 
     def __init__(
         self,
@@ -162,35 +210,72 @@ class World:
         *,
         gh: FakeGh,
         client: FakeWorkerClient,
+        t0: datetime | None = None,
+        **job_overrides: Any,
     ) -> None:
         self.repo, self.retained = _init_repo(tmp_path)
+        self.tmp_path = tmp_path
+        for number in range(200, 210):
+            _git("branch", _branch_of(number), cwd=self.repo)
         self.gh = gh
         self.client = client
         monkeypatch.setenv("HERDR_PLUGIN_STATE_DIR", str(tmp_path / "state"))
         self.history_path = tmp_path / "state" / "history.jsonl"
         patch_dispatch(monkeypatch, "RealGhClient", lambda: gh)
         patch_dispatch(monkeypatch, "ensure_repo", lambda job: job.repo)
-        self.job = _job(self.repo)
+        self.job = replace(_job(self.repo), **job_overrides)
         self.config = RoutinesConfig(jobs=(self.job,))
-        self.t0 = datetime.now(UTC).replace(microsecond=0)
+        self.t0 = t0 or datetime.now(UTC).replace(microsecond=0)
         run_tick(self.config, self.history_path, client=client, now=self.t0)  # type: ignore[arg-type] # registers
-        self.ticks = 0
+        self.minutes = 0
+        self.summary = ""
 
-    def tick(self) -> datetime:
-        self.ticks += 1
-        now = self.t0 + timedelta(minutes=self.ticks)
-        run_tick(self.config, self.history_path, client=self.client, now=now)  # type: ignore[arg-type]
+    def tick(self, after_minutes: int = 1) -> datetime:
+        self.minutes += after_minutes
+        now = self.t0 + timedelta(minutes=self.minutes)
+        outcome = run_tick(
+            self.config,
+            self.history_path,
+            client=self.client,  # type: ignore[arg-type]
+            now=now,
+        )
+        self.summary = outcome.summaries[0]
         return now
 
-    def pr_records(self) -> list[HistoryRecord]:
+    def manual_run(self, at: datetime) -> None:
+        """What `herdr-routines run` does at `at`."""
+        tick.dispatch_manual_occurrence(
+            self.job,
+            self.history_path,
+            Occurrence(make_run_id(self.job.name, at), HistoryExtra(trigger="manual")),
+            client=self.client,  # type: ignore[arg-type]
+            now=at,
+        )
+
+    def hold_dirty(self, number: int) -> None:
+        """Leave PR `number`'s branch in a worktree with uncommitted changes."""
+        held = self.tmp_path / f"dirty-{number}"
+        _git("worktree", "add", str(held), _branch_of(number), cwd=self.repo)
+        _dirty(str(held))
+
+    def records(self) -> list[HistoryRecord]:
+        return read_job(self.history_path, self.job.name)
+
+    def rows(self, reason: str) -> list[HistoryRecord]:
         return [
-            r
-            for r in read_job(self.history_path, self.job.name)
-            if r.extra and r.extra.get("pr_number") == PR_NUMBER
+            r for r in self.records() if r.extra and r.extra.get("reason") == reason
         ]
 
-    def last_pr_record(self) -> HistoryRecord:
-        return self.pr_records()[-1]
+    def wall_notifications(self) -> list[tuple[str, str | None, str]]:
+        return [n for n in self.client.notifications if WALL_BODY in (n[1] or "")]
+
+    def pr_records(self, number: int = PR_NUMBER) -> list[HistoryRecord]:
+        return [
+            r for r in self.records() if r.extra and r.extra.get("pr_number") == number
+        ]
+
+    def last_pr_record(self, number: int = PR_NUMBER) -> HistoryRecord:
+        return self.pr_records(number)[-1]
 
     def tick_report(self, record: HistoryRecord) -> str:
         return (tmp_reports(self.history_path) / f"{record.run_id}.md").read_text()
@@ -493,3 +578,252 @@ def test_pr_without_head_commit_is_skipped_not_dispatched(
     assert record.extra["reason"] == "pr_head_unknown"
     assert client.prompts == 0
     assert attempt_count_for_pr(world.history_path, world.job.name, PR_NUMBER) == 0
+
+
+# -- issue 105: a quota wall, the attempt budget and the recorded outcome ----------------
+
+
+def _opencode_world(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    numbers: tuple[int, ...] = (PR_NUMBER,),
+    **job_overrides: Any,
+) -> World:
+    return World(
+        tmp_path,
+        monkeypatch,
+        gh=FakeGh(numbers=numbers),
+        client=FakeWorkerClient(),
+        agent_kind="opencode",
+        **job_overrides,
+    )
+
+
+def _extra_of(record: HistoryRecord) -> dict[str, Any]:
+    return dict(record.extra or {})
+
+
+@pytest.mark.parametrize(
+    "ending", ["quota_during_wait", "quota_blocked", "quota_settled"]
+)
+def test_quota_wall_is_recorded_as_quota_exhausted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str
+) -> None:
+    """Wherever opencode shows the wall (while it works, on a blocked screen, or only after
+    the prompt returns), the PR's row names it and the summary says the run failed."""
+    world = _opencode_world(tmp_path, monkeypatch)
+    world.client.ending = ending
+
+    world.tick()
+
+    record = world.last_pr_record()
+    assert record.state == "failed"
+    assert _extra_of(record)["reason"] == "quota_exhausted"
+    assert "failure marker matched" in _extra_of(record)["error"]
+    assert world.summary.startswith("babysit-prs: failed (")
+    tail = tmp_reports(world.history_path) / f"{record.run_id}-pr{PR_NUMBER}.tail.txt"
+    assert "Free" in tail.read_text()
+
+
+def test_quota_walls_do_not_use_up_the_attempt_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _opencode_world(tmp_path, monkeypatch)
+    world.client.ending = "quota_settled"
+
+    for _ in range(4):
+        world.tick(56)
+    world.client.ending = "idle"
+    world.tick(56)
+
+    assert world.client.prompts == 5
+    assert _extra_of(world.last_pr_record())["attempt"] == 0
+    assert world.rows("max_attempts_exceeded") == []
+
+
+def test_no_worker_and_no_message_while_waiting_after_a_quota_wall(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _opencode_world(tmp_path, monkeypatch)
+    world.client.ending = "quota_settled"
+    walled_at = world.tick()
+    sent = len(world.client.notifications)
+
+    for _ in range(3):
+        world.tick()
+
+    assert world.client.prompts == 1
+    assert len(world.client.notifications) == sent
+    waits = world.rows("quota_wait")
+    assert [(r.state, _extra_of(r)["target"]) for r in waits] == [("skipped", "pr")] * 3
+    until = (walled_at + timedelta(minutes=55)).isoformat()
+    assert world.summary == f"babysit-prs: skipped (quota_wait until {until})"
+
+    world.tick(56)
+    assert world.client.prompts == 2
+
+
+def test_only_the_first_quota_wall_in_a_row_notifies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _opencode_world(tmp_path, monkeypatch, max_attempts_per_target=10)
+    world.client.ending = "quota_settled"
+
+    walled_at = world.tick()
+    world.tick(56)
+
+    (first,) = world.wall_notifications()
+    until = (walled_at + timedelta(minutes=55)).isoformat()
+    assert f"next worker after {until}" in (first[1] or "")
+
+    world.client.ending = "idle"
+    world.tick(56)  # a finished run: the outage is over
+    world.client.ending = "quota_settled"
+    world.tick()
+
+    assert len(world.wall_notifications()) == 2
+
+
+def test_repeated_quota_wall_with_another_failure_still_notifies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _opencode_world(tmp_path, monkeypatch, numbers=(201, PR_NUMBER))
+    world.client.ending = "quota_settled"
+    world.tick()
+    world.client.endings = ["idle", "quota_settled"]  # 201 pushes nothing, 211 walls
+
+    world.tick(56)
+
+    assert len(world.wall_notifications()) == 2
+
+
+def test_quota_wall_starts_no_other_worker_in_the_same_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _opencode_world(tmp_path, monkeypatch, numbers=(201, 202, PR_NUMBER))
+    world.client.ending = "quota_settled"
+
+    world.tick()
+
+    assert world.client.prompts == 1
+    assert world.pr_records(202) == []
+    assert world.pr_records(PR_NUMBER) == []
+    assert world.summary == (
+        "babysit-prs: failed "
+        "(enumerated=3, eligible=3, dispatched=1, skipped=2, failed=1)"
+    )
+    report = world.tick_report(world.last_pr_record(201))
+    assert "- **Failed**: 1" in report
+    assert "- **Held back (quota)**: 2" in report
+    assert "- **Skipped (cap)**: 0" in report
+
+
+def test_spent_prs_take_no_worker_slot_and_are_reported_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spent = (201, 202, 203)
+    world = _opencode_world(tmp_path, monkeypatch, numbers=spent)
+    for _ in range(3):
+        world.tick()
+    assert world.client.prompts == 9
+    world.gh.numbers = (*spent, PR_NUMBER)
+
+    for _ in range(3):
+        world.tick()
+
+    assert [_extra_of(r)["attempt"] for r in world.pr_records()] == [0, 1, 2]
+    for number in spent:
+        rows = [
+            r
+            for r in world.pr_records(number)
+            if _extra_of(r).get("reason") == "max_attempts_exceeded"
+        ]
+        assert [(r.state, _extra_of(r)["target"]) for r in rows] == [("skipped", "pr")]
+        title = f"herdr-routines: babysit-prs PR #{number} skipped"
+        assert [n for n in world.client.notifications if n[0] == title] == [
+            (title, "max_attempts_exceeded", "request")
+        ]
+
+
+def test_the_cap_counts_workers_started_not_prs_looked_at(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _opencode_world(
+        tmp_path, monkeypatch, numbers=(201, 202, 203, 204), max_workers_per_tick=1
+    )
+    world.gh.unknown_head = {201}
+    world.hold_dirty(202)
+
+    world.tick()
+
+    (agent,) = world.client.started
+    assert "-pr203" in agent
+    assert world.pr_records(204) == []
+    assert "dispatched=1, skipped=3" in world.summary
+
+
+@pytest.mark.parametrize("why", ["max_attempts_exceeded", "pr_head_unknown"])
+def test_manual_run_skip_leaves_the_cron_occurrence_due(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, why: str
+) -> None:
+    world = World(
+        tmp_path,
+        monkeypatch,
+        gh=FakeGh(),
+        client=FakeWorkerClient(),
+        t0=datetime(2026, 12, 1, 9, 30, tzinfo=UTC),
+        cron="0 * * * *",
+        max_attempts_per_target=1,
+    )
+    if why == "max_attempts_exceeded":
+        world.manual_run(world.t0 + timedelta(minutes=1))  # spends the only attempt
+    else:
+        world.gh.unknown_head = {PR_NUMBER}
+    world.manual_run(world.t0 + timedelta(minutes=31))  # 10:01
+    assert _extra_of(world.last_pr_record())["reason"] == why
+
+    world.tick(32)  # 10:02
+
+    triggers = [
+        _extra_of(r).get("trigger") for r in world.records() if r.state == "running"
+    ]
+    assert triggers[-1] == "cron"
+
+
+def test_summary_and_record_both_say_failed_when_one_worker_of_two_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gh = FakeGh(numbers=(201, PR_NUMBER))
+
+    def push_201(cwd: str) -> None:
+        if cwd.endswith("autofix-pr201"):
+            gh.pushed.add(201)
+
+    world = World(
+        tmp_path, monkeypatch, gh=gh, client=FakeWorkerClient(on_prompt=push_201)
+    )
+
+    world.tick()
+
+    assert world.summary == (
+        "babysit-prs: failed "
+        "(enumerated=2, eligible=2, dispatched=2, skipped=0, failed=1)"
+    )
+    aggregate = world.records()[-1]
+    assert aggregate.state == "failed"
+    assert _extra_of(aggregate)["failed"] == 1
+
+
+def test_blocked_fix_worker_is_recorded_as_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _opencode_world(tmp_path, monkeypatch)
+    world.client.ending = "blocked"
+
+    world.tick()
+
+    record = world.last_pr_record()
+    assert record.state == "failed"
+    assert _extra_of(record)["reason"] == "blocked"
+    assert _extra_of(record)["final_agent_status"] == "blocked"

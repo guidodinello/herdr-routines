@@ -1,7 +1,7 @@
 ---
 id: "105"
 title: "Gated jobs misreport outcomes, and a quota outage uses up a PR's fix attempts"
-status: in-progress
+status: done
 priority: high
 area: runner
 ---
@@ -44,3 +44,4 @@ workers and record how those runs ended differently from `runner`.
 ## Log
 
 - **2026-12-24**: filed from the architecture review of `b774ebb`.
+- **2026-12-24**: done. `runner.prompt_agent` classifies for all four callers. A quota wall costs no attempt (PR, event and base jobs) and the job starts no worker for 55 minutes, so a `*/30` cron does not wait 90; a manual run respects the wait. The per-tick cap counts workers started. Item 7 confirmed (a manual run that skipped a spent PR, or one with an unknown head, used up the cron occurrence) and fixed.

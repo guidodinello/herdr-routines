@@ -28,7 +28,7 @@ from herdr_routines.auto_fix import (
 )
 from herdr_routines.config import Job
 from herdr_routines.findings import ledger_path, load_ledger
-from herdr_routines.herdr import HerdrCliError
+from herdr_routines.herdr import HerdrCliError, PromptWatchdogKilled
 from herdr_routines.history import STALE_MARGIN, HistoryRecord, append, read_job
 from tests.dispatch_modules import patch_dispatch
 from tests.test_audit_dispatch import _FakeHerdr, _finding, _git
@@ -601,7 +601,7 @@ def test_review_flow_isolates_a_repo_whose_info_cannot_be_read(
 
     assert failed is True
     assert summary == (
-        "review-my-prs: done (enumerated=2, candidates=2, dispatched=1, "
+        "review-my-prs: failed (enumerated=2, candidates=2, dispatched=1, "
         "skipped=0, failed=1, repos_failed=1)"
     )
     # Only the readable repo's target got a per-target record.
@@ -621,6 +621,63 @@ def test_review_flow_isolates_a_repo_whose_info_cannot_be_read(
             "1 dispatched, 1 failed, 0 skipped",
             "request",
         )
+    ]
+
+
+def test_review_flow_starts_no_other_target_after_a_quota_wall(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    walled = {"now": True}
+
+    def on_prompt(text: str) -> None:
+        if walled["now"]:
+            raise PromptWatchdogKilled(
+                "failure marker matched",
+                marker="Free usage exceeded",
+                screen_text="Error: Free usage exceeded",
+            )
+        _mark_posted(env.gh)(text)
+
+    env = _review_env(
+        tmp_path,
+        monkeypatch,
+        prs=(
+            _pr(1, repo="acme/gadgets", created_at="2026-10-01T00:00:00Z"),
+            _pr(2, created_at="2026-10-02T00:00:00Z"),
+            _pr(3, created_at="2026-10-03T00:00:00Z"),
+        ),
+        client=lambda _gh: ReviewHerdrClient(on_prompt=on_prompt),
+    )
+    origin, _ = _setup_repo(
+        tmp_path, "acme", "gadgets", "feature-x", tmp_path / "state" / "repos"
+    )
+    env.gh.repo_infos[("acme", "gadgets")] = {
+        "clone_url": str(origin),
+        "default_branch": "main",
+    }
+
+    summary, failed = env.run()
+
+    assert failed is True
+    assert len(env.client.started) == 1
+    assert [
+        (r.state, r.extra["target_key"]) for r in env.target_records() if r.extra
+    ] == [("failed", "acme/gadgets#1")]
+    assert summary.startswith("review-my-prs: failed (")
+    assert "dispatched=0, skipped=0, failed=1" in summary
+    assert read_job(env.history, env.job.name)[-1].state == "failed"
+
+    walled["now"] = False
+    tick._process_job(
+        env.job,
+        env.history,
+        client=env.client,  # type: ignore[arg-type]
+        now=NOW + timedelta(days=1),
+    )
+    assert [r.extra["target_key"] for r in env.target_records()[1:] if r.extra] == [
+        "acme/gadgets#1",
+        "acme/widgets#2",
+        "acme/widgets#3",
     ]
 
 

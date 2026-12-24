@@ -2202,10 +2202,15 @@ def test_failure_markers_have_one_source_of_truth(
         "gated_event_flow.py",
         "pipeline_flow.py",
     )
+    # The gated flows prompt through `runner.prompt_agent`, which resolves the markers for
+    # them (issue 105).
+    delegating = {"gated_base_flow.py", "gated_pr_flow.py", "gated_event_flow.py"}
     helper_call = re.compile(r"effective_failure_markers\(\s*job\.failure_markers\s*\)")
     for name in call_sites:
         source = (SRC_ROOT / name).read_text()
-        assert helper_call.search(source), f"{name} does not use the shared helper"
+        assert name in delegating or helper_call.search(source), (
+            f"{name} does not use the shared helper"
+        )
         assert "job.failure_markers or" not in source, (
             f"{name} still has an `or` fallback"
         )

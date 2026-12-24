@@ -94,8 +94,8 @@ class VerifyRecord(TypedDict):
     reason: str | None
 
 
-# `WorkerFailedReason`: the closed set of `reason` values a fix worker writes when it
-# never gets an agent to settle (issue 084). Defined here, not in tick.py, because tick
+# `WorkerFailedReason`: the closed set of `reason` values a fix worker writes when no
+# agent of its own did any work: none started, or the model refused it (issue 084). Defined here, not in tick.py, because tick
 # imports auto_fix and auto_fix must be able to type its consumer set without a cycle;
 # history.py is the write-side schema home for `extra` keys.
 #
@@ -115,6 +115,7 @@ WorkerFailedReason = Literal[
     "agent_start_failed",
     "agent_not_interactive",
     "agent_prompt_failed",
+    "quota_exhausted",
 ]
 
 

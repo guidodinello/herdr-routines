@@ -1113,13 +1113,13 @@ def _event_ticks(
     t0 = datetime(2026, 10, 13, 5, 0, 0, tzinfo=UTC)
     run_tick(config, history_path, client=client, now=t0)  # type: ignore[arg-type]
 
-    def tick(minute: int) -> None:
-        run_tick(
+    def tick(minute: int) -> str:
+        return run_tick(
             config,
             history_path,
             client=client,  # type: ignore[arg-type]
             now=t0 + timedelta(minutes=minute),
-        )
+        ).summaries[0]
 
     return tick
 
@@ -2081,3 +2081,206 @@ def test_verify_event_worker_rejects_unmapped_query(tmp_path: Path) -> None:
             worker=worker,
             trusted_review_authors=(),
         )
+
+
+# -- issue 105: quota walls, the wait after one, and outages -------------------------------
+
+
+class QuotaWallClient(RecordingHerdrClient):
+    """While `walled`, every prompt ends on opencode 2's quota screen, reported as
+    `status`: `idle` once it gives up, `blocked` on the modal."""
+
+    def __init__(self, status: str = "idle") -> None:
+        super().__init__()
+        self.walled = False
+        self.status = status
+
+    def agent_prompt_wait_with_watchdog(
+        self,
+        *,
+        target: str,
+        text: str,
+        timeout_ms: int,
+        poll_interval_s: float = 30.0,
+        on_poll: Any = None,
+    ) -> str:
+        self.prompts.append(text)
+        return self.status if self.walled else "idle"
+
+    def agent_read_visible(self, target: str, *, lines: int = 200) -> str:
+        if not self.walled:
+            return ""
+        screen = (
+            "quota_zen_free_limit_modal_blocked"
+            if self.status == "blocked"
+            else "quota_shaped_settled_error"
+        )
+        path = (
+            Path(__file__).parent / "fixtures" / "opencode2_screens" / f"{screen}.txt"
+        )
+        return path.read_text()
+
+
+def _failure_notifications(client: RecordingHerdrClient) -> list[str | None]:
+    return [body for title, body, _ in client.notifications if title.endswith("failed")]
+
+
+@pytest.mark.parametrize("status", ["idle", "blocked"])
+def test_event_quota_wall_is_not_an_attempt_and_the_event_fires_after_the_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: str
+) -> None:
+    repo = _init_repo(tmp_path)
+    job = _make_event_job(repo, agent_kind="opencode", max_attempts_per_target=1)
+    client = QuotaWallClient(status)
+    tick = _event_ticks(job, tmp_path, monkeypatch, ScriptedEventGh([7]), client)
+    history_path = tmp_path / "state" / "history.jsonl"
+
+    client.walled = True
+    tick(1)
+    rows = read_job(history_path, job.name)
+    sent = len(client.notifications)
+    assert [_extra(r).get("reason") for r in rows if "event_id" in _extra(r)] == [
+        "quota_exhausted"
+    ]
+
+    for minute in (2, 3, 4):
+        assert "quota_wait" in tick(minute)
+
+    assert len(client.prompts) == 1
+    assert read_job(history_path, job.name) == rows
+    assert len(client.notifications) == sent
+
+    client.walled = False
+    tick(57)
+    assert _dispatched_numbers(client) == [7, 7]
+
+
+def test_event_that_clears_and_returns_during_the_wait_fires_afterwards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _init_repo(tmp_path)
+    job = _make_event_job(repo, agent_kind="opencode", max_workers_per_tick=2)
+    gh = ScriptedEventGh([7])
+    client = QuotaWallClient()
+    tick = _event_ticks(job, tmp_path, monkeypatch, gh, client)
+
+    tick(1)  # 7 is handled
+    client.walled = True
+    gh.numbers = [7, 8]
+    tick(2)  # 8 hits the wall
+    client.walled = False
+    gh.numbers = [8]
+    tick(3)  # 7 clears
+    gh.numbers = [7, 8]
+    tick(4)  # 7 is back
+    assert _dispatched_numbers(client) == [7, 8]
+
+    tick(58)
+    assert _dispatched_numbers(client) == [7, 8, 7, 8]
+
+
+@pytest.mark.parametrize("outage", ["gh", "repo_sync"])
+def test_event_poll_outage_notifies_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outage: str
+) -> None:
+    repo = _init_repo(tmp_path)
+    job = _make_event_job(repo)
+    gh = ScriptedEventGh([])
+    client = RecordingHerdrClient()
+    tick = _event_ticks(job, tmp_path, monkeypatch, gh, client)
+    history_path = tmp_path / "state" / "history.jsonl"
+    down = {"now": False}
+
+    def ensure(job: Job) -> Path:
+        if down["now"]:
+            raise RuntimeError("could not resolve host: github.com")
+        return job.repo
+
+    patch_dispatch(monkeypatch, "ensure_repo", ensure)
+
+    def set_outage(value: bool) -> None:
+        if outage == "gh":
+            gh.raise_on = {"pr_list"} if value else set()
+        else:
+            down["now"] = value
+
+    set_outage(True)
+    for minute in (1, 2, 3):
+        assert "failed" in tick(minute)
+
+    reason = "github_event_poll_failed" if outage == "gh" else "repo_sync_failed"
+    assert _failure_notifications(client) == [reason]
+    failed = [r for r in read_job(history_path, job.name) if r.state == "failed"]
+    assert [_extra(r)["reason"] for r in failed] == [reason] * 3
+
+    set_outage(False)
+    tick(4)
+    set_outage(True)
+    tick(5)
+    assert _failure_notifications(client) == [reason, reason]
+
+
+def test_event_poll_outage_during_a_quota_wait_is_not_silent_the_second_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _init_repo(tmp_path)
+    job = _make_event_job(repo, agent_kind="opencode")
+    gh = ScriptedEventGh([7])
+    client = QuotaWallClient()
+    tick = _event_ticks(job, tmp_path, monkeypatch, gh, client)
+
+    client.walled = True
+    tick(1)
+    before = len(_failure_notifications(client))
+    gh.raise_on = {"pr_list"}
+    tick(2)
+    gh.raise_on = set()
+    assert "quota_wait" in tick(3)
+    gh.raise_on = {"pr_list"}
+    tick(4)
+
+    assert _failure_notifications(client)[before:] == ["github_event_poll_failed"] * 2
+
+
+def test_event_refused_before_a_worker_starts_takes_no_worker_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With a cap of 1: an invalid head ref and a dirty worktree come first, and the third
+    event still gets its worker; the fourth is left for a later tick."""
+
+    class BadRefGh(ScriptedEventGh):
+        def pr_list(
+            self, *, owner: str, repo: str, state: str, limit: int
+        ) -> list[dict[str, object]]:
+            prs = super().pr_list(owner=owner, repo=repo, state=state, limit=limit)
+            return [
+                {**pr, "headRefName": "-bad"} if pr["number"] == 7 else pr for pr in prs
+            ]
+
+    repo = _init_repo(tmp_path)
+    for number in (8, 9, 10):
+        _git("branch", f"feature-{number}", cwd=repo)
+    held = tmp_path / "held-8"
+    _git("worktree", "add", str(held), "feature-8", cwd=repo)
+    (held / "leftover.txt").write_text("edited, never committed\n")
+    job = _make_event_job(repo)
+    client = RecordingHerdrClient()
+    history_path, tick = _gated_ticks(
+        job, tmp_path, monkeypatch, BadRefGh([7, 8, 9, 10]), client
+    )
+
+    tick(1)
+
+    (agent,) = client.agent_starts
+    assert "-pr9" in agent
+    records = read_job(history_path, job.name)
+    assert [_extra(r)["reason"] for r in records if r.state == "skipped"] == [
+        "invalid_head_ref",
+        "worktree_reuse_not_clean",
+    ]
+    aggregate = _extra(records[-1])
+    assert (
+        aggregate["dispatched"],
+        aggregate["skipped"],
+        aggregate["skipped_over_cap"],
+    ) == (1, 2, 1)

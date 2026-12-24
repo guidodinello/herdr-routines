@@ -262,6 +262,138 @@ def _capture_visible_tail(
     return tail
 
 
+PromptEndKind = Literal["settled", "blocked", "unsettled", "quota", "prompt_error"]
+
+
+@dataclass(frozen=True, slots=True)
+class PromptEnd:
+    """How one prompted agent ended. `reason` is the history reason, None only for
+    `settled`. `tail` is non-empty only when the screen was already read and saved to
+    `{run_id}.tail.txt`, so a caller need not read it again."""
+
+    kind: PromptEndKind
+    status: AgentStatus | None = None  # None if the prompt never settled
+    reason: str | None = None
+    error: str | None = None
+    tail: str = ""
+
+
+def _save_tail(reports_dir: Path, run_id: str, tail: str) -> None:
+    try:
+        if tail:
+            (reports_dir / f"{run_id}.tail.txt").write_text(tail)
+    except OSError:
+        pass
+
+
+def _has_report(report_path: Path) -> bool:
+    return report_path.exists() and report_path.stat().st_size > 0
+
+
+def prompt_agent(
+    client: HerdrClient,
+    *,
+    job: Job,
+    job_name: str,
+    target: str,
+    prompt: str,
+    report_path: Path,
+    run_id: str,
+) -> PromptEnd:
+    """Prompt a started agent, wait for it and say how it ended: the one classifier for
+    `execute_run` and the gated flows. It reads the screen where the verdict needs it and
+    saves it next to `report_path`; it never closes a pane, nudges or reads a session id.
+    `job_name` only labels log lines. Never raises."""
+    markers = effective_failure_markers(job.failure_markers)
+    reports_dir = report_path.parent
+
+    def quota(
+        marker: str, *, status: AgentStatus | None, tail: str, seen: str = ""
+    ) -> PromptEnd:
+        return PromptEnd(
+            "quota",
+            status=status,
+            reason="quota_exhausted",
+            error=f"failure marker matched: {marker!r}{seen}",
+            tail=tail,
+        )
+
+    try:
+        status = _prompt_with_watchdog(
+            client,
+            job_name=job_name,
+            target=target,
+            text=prompt,
+            timeout_ms=job.timeout_ms,
+            markers=markers,
+            prompt_text=prompt,
+            agent_kind=job.agent_kind,
+        )
+    except PromptWatchdogKilled as e:
+        # The watchdog saw the marker on two consecutive polls; its own screen text is
+        # the tail, so the pane is not read again (failure-reaping §8).
+        _save_tail(reports_dir, run_id, e.screen_text)
+        return quota(e.marker, status=None, tail=e.screen_text)
+    except Exception as e:
+        if not isinstance(e, HerdrCliError | OSError):
+            log.exception("%s: prompt failed unexpectedly", job_name)
+        # The wedge case: the prompt was delivered but the agent never settled (e.g. an
+        # OpenCode quota modal retry-looping forever), so classify from the screen.
+        tail = _capture_visible_tail(
+            client, target, reports_dir=reports_dir, run_id=run_id
+        )
+        marker = _matched_failure_marker(tail, markers, prompt)
+        if marker is not None:
+            return quota(marker, status=None, tail=tail)
+        return PromptEnd(
+            "prompt_error", reason="agent_prompt_failed", error=str(e), tail=tail
+        )
+
+    if status == AGENT_STATUS_BLOCKED:
+        # Capture a diagnostic tail, since the pane may not survive until a human looks
+        # (manual close, host reboot). Uses agent_read_visible (visible source), which
+        # succeeds while unsettled/blocked — one read, reused for the scan below.
+        tail = _capture_visible_tail(
+            client, target, reports_dir=reports_dir, run_id=run_id
+        )
+        # A quota wall is not an approval prompt: the agent cannot be unblocked by a
+        # human. Only the opencode corpus is known; a marker in our own prompt is inert
+        # (the screen echoes it).
+        if job.agent_kind == OPENCODE_KIND:
+            marker = _matched_failure_marker(tail, markers, prompt)
+            if marker is not None:
+                return quota(marker, status=status, tail=tail, seen=" (blocked screen)")
+        return PromptEnd("blocked", status=status, reason="blocked", tail=tail)
+
+    if status in SUCCESS_AGENT_STATUSES:
+        # Issue 091: opencode 2's terminal quota screen exists only AFTER the wait returns.
+        # Scanned only for a settle with no usable report; a written report is never
+        # scanned. opencode only: that is the TUI the screens were captured from.
+        if job.agent_kind == OPENCODE_KIND and not _has_report(report_path):
+            marker, screen = settled_screen_marker(
+                client, target=target, markers=markers, prompt_text=prompt
+            )
+            if marker is not None:
+                _save_tail(reports_dir, run_id, screen)
+                # A report can land while the scan reads: it wins.
+                if not _has_report(report_path):
+                    return quota(
+                        marker, status=status, tail=screen, seen=" (settled screen)"
+                    )
+                return PromptEnd("settled", status=status, tail=screen)
+        return PromptEnd("settled", status=status)
+
+    # None is a status outside herdr's schema (the raw value went to the boundary warning
+    # log in herdr._extract_status).
+    return PromptEnd(
+        "unsettled",
+        status=status,
+        reason="unsettled_status_unrecognized"
+        if status is None
+        else f"unsettled_status_{status}",
+    )
+
+
 def extract_prompt_excerpt(tail: str, *, max_chars: int = 300) -> str:
     """Best-effort extraction of a permission-prompt excerpt from an agent's visible
     screen tail for the blocked-notification body (issue 007). Agent-agnostic: scans
@@ -847,66 +979,31 @@ def execute_run(
             reaped_stale_agent=reaped_stale_agent,
         )
 
-    # `effective_failure_markers` keeps the explicit empty-list opt-out intact (PR #25 review).
-    effective_markers = effective_failure_markers(job.failure_markers)
-
-    try:
-        settled_status = _prompt_with_watchdog(
-            client,
-            job_name=job.name,
-            target=agent_name,
-            text=prompt,
-            timeout_ms=job.timeout_ms,
-            markers=effective_markers,
-            prompt_text=prompt,
-            agent_kind=job.agent_kind,
-        )
-    except PromptWatchdogKilled as e:
-        # Phase-2 fast-fail (failure-reaping §8 / the run's spec): the quota modal sat
-        # through two consecutive visible-screen polls while the delivered prompt was
-        # wedged. Persist the detection poll's own screen text as the tail — no second read
-        # of a pane we're about to close — then reap immediately so the next tick's
-        # settled_agent_pane / _live_agent_exists check sees nothing live, instead of this
-        # job blocking its full timeout_ms and every later tick skipping it.
-        try:
-            if e.screen_text:
-                (report_path.parent / f"{run_id}.tail.txt").write_text(e.screen_text)
-        except OSError:
-            pass
+    end = prompt_agent(
+        client,
+        job=job,
+        job_name=job.name,
+        target=agent_name,
+        prompt=prompt,
+        report_path=report_path,
+        run_id=run_id,
+    )
+    if end.status is None and end.kind != "unsettled":
+        # The prompt never settled: close our pane now, or every later tick skips this job
+        # while herdr still reports the agent live (docs/failure-reaping.md §1).
         _close_run_pane(client, job_name=job.name, pane_id=pane_id)
         return RunOutcome(
             state="failed",
             run_id=run_id,
-            reason="quota_exhausted",
-            error=f"failure marker matched: {e.marker!r}",
-            agent_name=agent_name,
-            pane_id=pane_id,
-            branch=branch,
-            reaped_stale_agent=reaped_stale_agent,
-        )
-    except (HerdrCliError, OSError) as e:
-        # The wedge case: the prompt was delivered but the agent never settled (e.g. an
-        # OpenCode quota modal retry-looping forever). Capture what's on screen, classify
-        # quota exhaustion from it, then close our pane — otherwise every future tick skips
-        # this job forever (docs/failure-reaping.md §1).
-        screen_tail = _capture_visible_tail(
-            client, agent_name, reports_dir=report_path.parent, run_id=run_id
-        )
-        marker = _matched_failure_marker(screen_tail, effective_markers, prompt)
-        reason = "quota_exhausted" if marker else "agent_prompt_failed"
-        error = f"failure marker matched: {marker!r}" if marker else str(e)
-        _close_run_pane(client, job_name=job.name, pane_id=pane_id)
-        return RunOutcome(
-            state="failed",
-            run_id=run_id,
-            reason=reason,
-            error=error,
+            reason=end.reason,
+            error=end.error,
             agent_name=agent_name,
             pane_id=pane_id,
             branch=branch,
             reaped_stale_agent=reaped_stale_agent,
         )
 
+    settled_status = end.status
     report_written = report_path.exists()
     report_bytes = report_path.stat().st_size if report_written else 0
 
@@ -924,20 +1021,9 @@ def execute_run(
     }
 
     if settled_status == AGENT_STATUS_BLOCKED:
-        # Capture a diagnostic tail, since the pane may not survive until a human looks
-        # (manual close, host reboot). Uses agent_read_visible (visible source), which
-        # succeeds while unsettled/blocked — one read, reused for the scan below.
-        tail = _capture_visible_tail(
-            client, agent_name, reports_dir=report_path.parent, run_id=run_id
-        )
-        # A quota wall is not an approval prompt: the agent cannot be unblocked by a human,
-        # so classify it like the settled no-report path and let routine_flow's same-tick
-        # fallback fire. Only the opencode corpus is known; a marker in our own prompt is
-        # inert (the screen echoes it). Without a marker the pane stays open for inspection.
-        blocked_marker = None
-        if job.agent_kind == OPENCODE_KIND:
-            blocked_marker = _matched_failure_marker(tail, effective_markers, prompt)
-        if blocked_marker is not None:
+        # A quota wall lets routine_flow's same-tick fallback fire. Without a marker the
+        # pane stays open for inspection.
+        if end.kind == "quota":
             blocked_session_id = None
             if owns_pane:
                 # Root-mode panes are never auto-closed; for our own pane capture the resume
@@ -946,23 +1032,23 @@ def execute_run(
                 _close_run_pane(client, job_name=job.name, pane_id=pane_id)
             return RunOutcome(
                 state="failed",
-                reason="quota_exhausted",
-                error=f"failure marker matched: {blocked_marker!r} (blocked screen)",
-                visible_tail=tail,
+                reason=end.reason,
+                error=end.error,
+                visible_tail=end.tail,
                 session_id=blocked_session_id,
                 **common,
             )
-        return RunOutcome(state="failed", reason="blocked", visible_tail=tail, **common)
+        return RunOutcome(
+            state="failed", reason=end.reason, visible_tail=end.tail, **common
+        )
 
     if settled_status == AGENT_STATUS_UNKNOWN:
         # An unresolvable settle status maps to the same terminal state as a crashed/killed
         # tick (docs/plan-v1.md §4's state machine), not a plain "failed" — stale-run recovery
         # already treats interrupted_unknown as the "we don't know what happened" bucket.
-        return RunOutcome(
-            state="interrupted_unknown", reason="unsettled_status_unknown", **common
-        )
+        return RunOutcome(state="interrupted_unknown", reason=end.reason, **common)
 
-    if settled_status not in SUCCESS_AGENT_STATUSES:
+    if end.kind == "unsettled":
         # "working" here means agent_prompt_wait's --wait settled on something that isn't a
         # completion signal — treat as interrupted/unclear rather than success, and close our
         # pane: herdr still classifies the agent as live, so leaving it behind wedges the job
@@ -972,88 +1058,42 @@ def execute_run(
             client, agent_name, reports_dir=report_path.parent, run_id=run_id
         )
         _close_run_pane(client, job_name=job.name, pane_id=pane_id)
-        # None is a status outside herdr's schema (the raw value went to the boundary
-        # warning log in herdr._extract_status).
-        reason = (
-            "unsettled_status_unrecognized"
-            if settled_status is None
-            else f"unsettled_status_{settled_status}"
-        )
-        return RunOutcome(state="failed", reason=reason, **common)
+        return RunOutcome(state="failed", reason=end.reason, **common)
 
-    # Both remaining outcomes are a settled idle/done agent. Before closing our pane (issue
+    # What is left is a settled idle/done agent. Before closing our pane (issue
     # 032): a settle with no report, or an empty one, gets exactly one bounded follow-up
     # prompt to the same still-open agent asking it to write the summary it skipped — real Pi
     # history showed this is usually a free-tier model dropping the prompt's last step, not a
     # job failure. This must happen before _close_run_pane below (worktree mode) or the agent
     # would no longer be reachable; root-mode jobs never close their pane either way, so the
-    # nudge applies identically there.
+    # nudge applies identically there. Not on a quota wall: the model cannot answer.
     nudged = False
-    settled_quota_marker: str | None = None
-    tail_written = False
-    if not report_written or report_bytes == 0:
-        # Issue 091: opencode 2's terminal quota screen exists only AFTER the wait returns.
-        # The run is already failing here (settled success with no usable report), so this is
-        # the one place a settle-time scan is allowed; a written report is never scanned.
-        # opencode only: that is the TUI the screens were captured from.
-        settled_tail = ""
-        if job.agent_kind == OPENCODE_KIND:
-            settled_quota_marker, settled_tail = settled_screen_marker(
+    if (not report_written or report_bytes == 0) and end.kind != "quota":
+        nudged = True
+        try:
+            _attempt_report_nudge(
                 client,
                 target=agent_name,
-                markers=effective_markers,
-                prompt_text=prompt,
+                report_path=report_path,
+                agent_kind=job.agent_kind,
             )
-        if settled_quota_marker is not None and settled_tail:
-            try:
-                (report_path.parent / f"{run_id}.tail.txt").write_text(settled_tail)
-            except OSError:
-                pass
-            # The scan's last read is the tail; do not read a third time.
-            tail_written = True
-
-        # A report can land while the scan reads: it wins. Re-stat before deciding to nudge
-        # or to file quota_exhausted.
+        except (HerdrCliError, OSError) as e:
+            # Never loop: any nudge failure/timeout falls straight through to the existing
+            # no_report path below, exactly as if the nudge had never been attempted.
+            log.warning("%s: no_report nudge failed: %s", job.name, e)
         report_written = report_path.exists()
         report_bytes = report_path.stat().st_size if report_written else 0
         common["report_written"] = report_written
         common["report_bytes"] = report_bytes
         common["report_path"] = str(report_path) if report_written else None
-        if report_written and report_bytes > 0:
-            # Never downgrade a run that did write its report.
-            settled_quota_marker = None
-        # The scan (and the nudge below) can take real wall-clock time; reflect it in the
-        # recorded duration rather than the pre-nudge snapshot taken above.
+        # The nudge can itself take real wall-clock time (up to NUDGE_TIMEOUT_MS); reflect
+        # it in the recorded duration rather than the pre-nudge snapshot taken above.
         common["duration_seconds"] = (datetime.now(UTC) - started_at).total_seconds()
-
-        if settled_quota_marker is None and (not report_written or report_bytes == 0):
-            nudged = True
-            try:
-                _attempt_report_nudge(
-                    client,
-                    target=agent_name,
-                    report_path=report_path,
-                    agent_kind=job.agent_kind,
-                )
-            except (HerdrCliError, OSError) as e:
-                # Never loop: any nudge failure/timeout falls straight through to the existing
-                # no_report path below, exactly as if the nudge had never been attempted.
-                log.warning("%s: no_report nudge failed: %s", job.name, e)
-            report_written = report_path.exists()
-            report_bytes = report_path.stat().st_size if report_written else 0
-            common["report_written"] = report_written
-            common["report_bytes"] = report_bytes
-            common["report_path"] = str(report_path) if report_written else None
-            # The nudge can itself take real wall-clock time (up to NUDGE_TIMEOUT_MS); reflect
-            # it in the recorded duration rather than the pre-nudge snapshot taken above.
-            common["duration_seconds"] = (
-                datetime.now(UTC) - started_at
-            ).total_seconds()
 
     # Bounded visible-tail capture (issue 011): placed after the nudge so the tail
     # reflects the nudge's final screen if the nudge ran, matching spec v2 L33. A matched
     # settle scan already persisted its own last read as the tail, so skip the extra read.
-    if not tail_written:
+    if not end.tail:
         _capture_visible_tail(
             client, agent_name, reports_dir=report_path.parent, run_id=run_id
         )
@@ -1084,15 +1124,13 @@ def execute_run(
         # Direct response to the research repo's standing pattern that unattended scheduled
         # runs fail silently and plausibly (docs/plan-v1.md §6): a clean settle with no report,
         # or an empty one, is not "done" — even after the one-shot nudge above.
-        if settled_quota_marker is not None:
+        if end.kind == "quota":
             # The settle-time screen confirmed an exhausted model: classify it so routine_flow's
             # same-tick fallback can fire instead of asking the dead model for a report.
             return RunOutcome(
                 state="failed",
-                reason="quota_exhausted",
-                error=(
-                    f"failure marker matched: {settled_quota_marker!r} (settled screen)"
-                ),
+                reason=end.reason,
+                error=end.error,
                 session_id=session_id,
                 nudged=nudged,
                 resigned_commits=resigned_commits,

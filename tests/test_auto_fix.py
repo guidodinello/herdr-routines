@@ -2068,7 +2068,7 @@ def test_fix_prompt_ends_with_commit_push_checklist() -> None:
 
 def test_worker_failed_reason_set_is_closed() -> None:
     """AC1/AC2/NB1 (issue 084): the `_WorkerFailed.reason` value set is closed at the
-    eight traced values and Literal-typed end to end. The expected set is spelled out
+    nine traced values and Literal-typed end to end. The expected set is spelled out
     here independently of the `WorkerFailedReason` definition in history.py, so a typo
     copied into both sides of the Literal cannot make this test vacuous."""
     from herdr_routines import auto_fix, history
@@ -2083,15 +2083,16 @@ def test_worker_failed_reason_set_is_closed() -> None:
             "agent_start_failed",
             "agent_not_interactive",
             "agent_prompt_failed",
+            "quota_exhausted",
         }
     )
 
-    # AC1: history.py defines `WorkerFailedReason` covering exactly the eight values.
+    # AC1: history.py defines `WorkerFailedReason` covering exactly the nine values.
     reason_literal = history.WorkerFailedReason
     assert frozenset(get_args(reason_literal)) == expected
 
     # AC1: `_WorkerFailed.reason` is annotated `WorkerFailedReason`, not plain `str` —
-    # the annotation must resolve to a Literal over exactly the eight values.
+    # the annotation must resolve to a Literal over exactly the nine values.
     reason_hint = get_type_hints(dispatch_common._WorkerFailed)["reason"]
     assert get_args(reason_hint), (
         f"_WorkerFailed.reason must be annotated WorkerFailedReason, got {reason_hint}"
