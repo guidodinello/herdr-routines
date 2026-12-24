@@ -1,7 +1,9 @@
 """A run that writes a row per PR, target or event stays open until its own ending (issue
 112). Driven through the tick, `status` and the digest."""
 
-from collections.abc import Callable
+import subprocess
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -9,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from herdr_routines import cli
+from herdr_routines import cli, tick
 from herdr_routines.config import Job, RoutinesConfig, TmpHygieneConfig
 from herdr_routines.digest import digest_now
 from herdr_routines.history import (
@@ -19,6 +21,7 @@ from herdr_routines.history import (
     append,
     read_job,
 )
+from herdr_routines.schedule import Due, decide
 from herdr_routines.tick import run_tick
 from tests.dispatch_modules import patch_dispatch
 from tests.test_fix_worker_verify import (
@@ -256,3 +259,154 @@ def test_only_a_runs_own_ending_closes_it(
         _row(history, started, state, **extra)
 
     assert _status(capsys).endswith("; running") is running
+
+
+# -- a run that raises ----------------------------------------------------------------------
+
+
+def _fail(*_: object, **__: object) -> None:
+    raise OSError("disk full")
+
+
+def _world_an_hour_old(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **job_overrides: Any
+) -> World:
+    """A PR gate over two PRs whose job was registered an hour ago, so a cron occurrence is
+    owed, served to the CLI."""
+    client = FakeWorkerClient()
+    world = World(
+        tmp_path,
+        monkeypatch,
+        gh=FakeGh(numbers=(201, PR_NUMBER)),
+        client=client,
+        t0=datetime.now(UTC) - timedelta(hours=1),
+        **job_overrides,
+    )
+    _serve(monkeypatch, world.job)
+    monkeypatch.setattr(cli, "HerdrClient", lambda: client)
+    return world
+
+
+@pytest.mark.parametrize("trigger", ["manual", "request"])
+def test_a_persons_fan_out_that_raises_ends_in_one_failed_row(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    trigger: str,
+) -> None:
+    world = _world_an_hour_old(tmp_path, monkeypatch)
+    listed: list[str] = []
+
+    def list_worktrees(repo: Path, branch: str) -> None:
+        listed.append(branch)
+        if len(listed) == 2:
+            raise subprocess.TimeoutExpired(["git", "worktree", "list"], 15)
+
+    patch_dispatch(monkeypatch, "_find_existing_worktree", list_worktrees)
+
+    code = cli.main(["run", world.job.name, "--run-id", "m", "--trigger", trigger])
+
+    assert code == 1
+    assert world.client.prompts == 1
+    # The first PR's worker has a `failed` row of its own, which does not end the run.
+    assert [
+        (r.run_id, (r.extra or {}).get("trigger"))
+        for r in world.records()
+        if r.state == "failed" and "pr_number" not in (r.extra or {})
+    ] == [("m", trigger)]
+    assert [body for _, body, _ in world.client.notifications] == ["unexpected_error"]
+    assert _status(capsys).endswith("; due now")
+
+
+@pytest.mark.parametrize("trigger", ["manual", "request"])
+def test_a_persons_run_that_raises_before_its_running_row_leaves_the_occurrence_owed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    trigger: str,
+) -> None:
+    world = _world_an_hour_old(tmp_path, monkeypatch)
+    patch_dispatch(monkeypatch, "_append_running", _fail)
+
+    code = cli.main(["run", world.job.name, "--run-id", "m", "--trigger", trigger])
+
+    assert code == 1
+    failed = world.records()[-1]
+    assert (failed.state, failed.run_id) == ("failed", "m")
+    assert (failed.extra or {}).get("trigger") == trigger
+    assert [body for _, body, _ in world.client.notifications] == ["unexpected_error"]
+    assert _status(capsys).endswith("; due now")
+
+
+def test_a_retry_that_raises_before_its_running_row_leaves_the_occurrence_owed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The retry of an event run goes ahead of an owed cron run, so a row without its
+    trigger would use that occurrence up."""
+    world = _world_an_hour_old(tmp_path, monkeypatch, retry_attempts=1)
+    append(
+        world.history_path,
+        HistoryRecord(
+            ts=world.t0,
+            job=world.job.name,
+            state="scheduled",
+            extra={
+                "reason": "retry_pending",
+                "trigger": "event",
+                "attempt": 1,
+                "max_retries": 1,
+                "retry_due_at": world.t0.isoformat(),
+            },
+        ),
+    )
+    patch_dispatch(monkeypatch, "_append_running", _fail)
+
+    now = world.tick(30)
+
+    failed = world.records()[-1]
+    assert failed.state == "failed" and failed.run_id is not None
+    assert (failed.extra or {}).get("trigger") == "event"
+    assert isinstance(decide(world.job, world.records(), now=now), Due)
+    # The tick sends no message for this ending (issue 113).
+    assert world.client.notifications == []
+
+
+# -- closing a stale run --------------------------------------------------------------------
+
+
+def test_a_run_that_ends_before_the_tick_gets_its_lock_is_not_closed_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _world_an_hour_old(tmp_path, monkeypatch)
+    append(
+        world.history_path,
+        HistoryRecord(
+            ts=world.t0,
+            job=world.job.name,
+            state="running",
+            run_id="slow",
+            extra={"trigger": "cron"},
+        ),
+    )
+    lock = tick.job_lock
+    ended: list[str] = []
+
+    @contextmanager
+    def lock_after_the_run_ended(path: Path, name: str) -> Generator[bool]:
+        if not ended:
+            ended.append(name)
+            append(
+                path,
+                HistoryRecord(ts=world.t0, job=name, state="done", run_id="slow"),
+            )
+        with lock(path, name) as idle:
+            yield idle
+
+    monkeypatch.setattr(tick, "job_lock", lock_after_the_run_ended)
+
+    world.tick(60)
+
+    assert [r.state for r in world.records() if r.run_id == "slow"] == [
+        "running",
+        "done",
+    ]

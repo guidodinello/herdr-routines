@@ -32,12 +32,12 @@ pure: the clock and the history are passed in.
 - **2026-12-24**: filed from the architecture review of `b774ebb`.
 - **2026-12-24**: done. `schedule.py` answers due / missed / not due / not scheduled, next fire,
   open run, stale, run limit and tick budget from a job, its records and a time. A pending retry
-  stays in `retry.py`, which takes `decide`'s answer. Deliberate changes to behaviour, all on a
-  run that writes a row per PR, target or event: it stays open until its own ending (`status`
-  says `running`, the digest does not call it missed, a tick skips it); killed after its first
-  row, it blocks its job until the limit plus margin and then gets `interrupted_unknown`; an old
-  one left that way is closed once by the first tick; a raise gets one `failed` row with the
-  `run_id`; and a PR gate's limit is `timeout_ms` times `max_workers_per_tick`, so a killed one
-  blocks its job for longer. A manual audit run now gets the audit limit (no effect today: manual
-  runs skip that check). Also `status` says `not due` for a disabled job, not `missed` or
-  `due now`.
+  stays in `retry.py`, which takes `decide`'s answer. Deliberate changes to behaviour, all on a run
+  that writes a row per PR, target or event: it stays open until its own ending (`status` says
+  `running`, the digest does not call it missed, a tick skips it); killed after its first row, it
+  blocks its job until the limit plus margin and then gets `interrupted_unknown`; an old one left
+  that way is closed once by the first tick; a raise gets one `failed` row with the `run_id` and
+  trigger, from a person's `run` or `/job` too, which also sends one message; and a PR gate's limit
+  is `timeout_ms` times `max_workers_per_tick`, so a killed one blocks its job for longer. A manual
+  audit run now gets the audit limit (no effect today: manual runs skip that check). Also `status`
+  says `not due` for a disabled job, not `missed` or `due now`.

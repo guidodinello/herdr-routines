@@ -30,6 +30,7 @@ from herdr_routines.history import (
     read_job,
 )
 from herdr_routines.runner import RunOutcome
+from herdr_routines.schedule import open_run
 from tests.dispatch_modules import patch_dispatch
 from tests.test_github_event import (
     EVENT_LABEL,
@@ -671,3 +672,49 @@ def test_job_run_stays_open_while_a_worker_runs_after_an_event_out_of_attempts(
 
     assert _workers(client) == [9]
     assert [line.rsplit("; ", 1)[1] for line in status_while_working] == ["running"]
+
+
+def test_a_pipeline_run_that_raises_after_its_running_row_stays_with_the_watchdog(
+    tmp_path: Path,
+    history: Path,
+    client: _Client,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Its detached unit may still be live."""
+    job = _kinds(tmp_path)["pipeline"]
+    patch_dispatch(monkeypatch, "launch_pipeline", lambda argv, **kw: (0, "", ""))
+
+    def fail(*_: object) -> None:
+        raise OSError("disk full")
+
+    patch_dispatch(monkeypatch, "_maybe_schedule_retry", fail)
+
+    assert _run_cli(monkeypatch, job) == 1
+
+    assert [r.state for r in read_job(history, job.name)] == ["running"]
+
+
+def test_a_fallback_run_that_raises_is_the_one_closed(
+    tmp_path: Path,
+    history: Path,
+    client: _Client,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The fallback has a `run_id` of its own, and its `running` row is the open one."""
+    job = _job(tmp_path, fallback_model="fallback-model")
+
+    def fake_execute_run(job: Job, client: Any, *, run_id: str, **_: Any) -> RunOutcome:
+        if job.model == "primary-model":
+            return RunOutcome(state="failed", run_id=run_id, reason="quota_exhausted")
+        raise OSError("disk full")
+
+    patch_dispatch(monkeypatch, "execute_run", fake_execute_run)
+
+    assert _run_cli(monkeypatch, job, "--run-id", "m") == 1
+
+    records = read_job(history, job.name)
+    fallback = next(
+        r for r in records if r.extra and r.extra.get("reason") == "fallback_retry"
+    )
+    assert (records[-1].state, records[-1].run_id) == ("failed", fallback.run_id)
+    assert open_run(records) is None

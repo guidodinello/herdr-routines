@@ -215,31 +215,46 @@ class TickOutcome:
 
 
 def _record_unexpected_failure(
-    job: Job, history_path: Path, *, now: datetime, error: Exception
+    job: Job,
+    history_path: Path,
+    *,
+    now: datetime,
+    error: Exception,
+    run_id: str | None = None,
+    trigger: str | None = None,
 ) -> str:
     """Give a job whose processing raised unexpectedly a terminal `failed` record.
 
-    Closes the run this tick left open, whose dispatch-time timestamps are at or after the
-    tick-start `now` (issue 079), or writes a `run_id`-less `failed` when none was open so
-    the occurrence is consumed rather than re-raising every tick. A pipeline job's open run
-    is left alone: its detached unit may still be live and the pipeline watchdog owns
-    finalising it. Best-effort: a history write failing here must not abort the tick
+    It ends the run left open at or after `now`, the clock that run was stamped with
+    (issue 079), which may be a fallback with a `run_id` of its own. An older open run is
+    left to the stale-run guard. With no such run, a dispatch passes the occurrence's
+    `run_id` and `trigger`: without the trigger the record would count as a scheduled run
+    and use up the next cron occurrence. A raise outside a dispatch passes neither, and
+    the record consumes the occurrence rather than re-raising every tick. A pipeline's
+    open run is left alone: its detached unit may still be live and the pipeline watchdog
+    owns finalising it. Best-effort: a history write failing here must not abort the tick
     either."""
     extra = HistoryExtra(reason="unexpected_error", error=repr(error))
+    if trigger is not None:
+        extra["trigger"] = trigger
     try:
         run = open_run(read_job(history_path, job.name))
-        run_id = run.run_id if run is not None and run.ts >= now else None
-        if job.kind == "pipeline" and run_id:
+        open_id = run.run_id if run is not None and run.ts >= now else None
+        if job.kind == "pipeline" and open_id:
             log.warning(
                 "%s: leaving running record %s open for the pipeline watchdog",
                 job.name,
-                run_id,
+                open_id,
             )
         else:
             append(
                 history_path,
                 HistoryRecord.new(
-                    ts=now, job=job.name, state="failed", run_id=run_id, extra=extra
+                    ts=now,
+                    job=job.name,
+                    state="failed",
+                    run_id=open_id or run_id,
+                    extra=extra,
                 ),
             )
     except Exception as e:  # noqa: BLE001 — see docstring
@@ -370,6 +385,12 @@ def _guard_open_run(
         return in_flight
     with job_lock(history_path, job.name) as idle:
         if not idle:
+            return in_flight
+        # Read again under the lock: the run may have ended since `records` were read.
+        run = open_run(read_job(history_path, job.name))
+        if run is None:
+            return None
+        if not is_stale(job, run, now=now):
             return in_flight
         stale_extra = HistoryExtra(reason="stale_running_record")
         reaped = _reap_agents_of_rebooted_run(
@@ -1060,6 +1081,43 @@ def _deferral_skip_recorded(
 def _dispatch_pending(
     pending: _PendingDispatch, *, client: HerdrClient
 ) -> DispatchOutcome:
+    """Dispatch one decided firing under its job lock, and record one that raises.
+
+    The tick and `run` / `/job` both come through here, the one place that knows the
+    occurrence's `run_id` and trigger, so a run that raises ends the same way from
+    either (`run_tick` catches what raises before a dispatch). Only a person is sent a
+    message; a tick's is issue 113."""
+    # Capture the clock at dispatch time, not at tick start (issue 079): a sequential tick
+    # can reach this job long after its decision, and overlapping ticks may dispatch jobs
+    # in a different order than they started, so every record this dispatch writes (and
+    # the rotation after the tick) must use the clock as of now.
+    now = datetime.now(UTC)
+    try:
+        return _dispatch_locked(pending, client=client, now=now)
+    except Exception as e:
+        job = pending.job
+        log.exception("%s: unexpected error", job.name)
+        summary = _record_unexpected_failure(
+            job,
+            pending.history_path,
+            now=now,
+            error=e,
+            run_id=pending.run_id,
+            trigger=pending.trigger,
+        )
+        if pending.trigger in PERSON_TRIGGERS and _notify_gate(job, "failure"):
+            _notify(
+                client,
+                f"herdr-routines: {job.name} failed",
+                body="unexpected_error",
+                sound="request",
+            )
+        return DispatchOutcome(summary, True)
+
+
+def _dispatch_locked(
+    pending: _PendingDispatch, *, client: HerdrClient, now: datetime
+) -> DispatchOutcome:
     """Take the per-job lock and dispatch one decided firing (issue 079).
 
     Losing the non-blocking lock is skip-not-queue: the loser records `skipped`
@@ -1070,11 +1128,6 @@ def _dispatch_pending(
     job = pending.job
     history_path = pending.history_path
     person = pending.trigger in PERSON_TRIGGERS
-    # Capture the clock at dispatch time, not at tick start (issue 079): a sequential tick
-    # can reach this job long after its decision, and overlapping ticks may dispatch jobs
-    # in a different order than they started, so every record this dispatch writes (and
-    # the rotation after the tick) must use the clock as of now.
-    now = datetime.now(UTC)
 
     def skip(
         reason: DispatchRefusal, summary: str, *, run_id: str | None = None
