@@ -938,10 +938,7 @@ def _maybe_schedule_retry(job: Job, history_path: Path, occ: Occurrence) -> None
         or pending_retry(records) is not None
     ):
         return
-    append(
-        history_path,
-        schedule_record(job, failed, attempt + 1, trigger=trigger),
-    )
+    append(history_path, schedule_record(job, failed, attempt + 1, occurrence=occ))
 
 
 def _retry_pending_dispatch(
@@ -1598,6 +1595,14 @@ def _decide_pipeline_job(
                 run_id=run.run_id,
                 extra=HistoryExtra(reason="no_report", pipeline_run_id=bare_run_id),
             ),
+        )
+        # Safe beside a dead run only: `_pipeline_run_is_live` said so above. The dead
+        # run's worktree keeps its issue claimed until the watchdog writes a report, so a
+        # retry that comes before that can pick another issue, or end `no_feature`.
+        _maybe_schedule_retry(
+            job,
+            history_path,
+            dispatched_occurrence(read_job(history_path, job.name), run.run_id),
         )
         if _notify_gate(job, "failure"):
             _notify(

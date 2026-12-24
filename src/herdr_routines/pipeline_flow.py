@@ -44,7 +44,7 @@ from herdr_routines.pipeline_watchdog import (
     recorded_pipeline_deadlines,
     system_boot_epoch,
 )
-from herdr_routines.reasons import Reason, ReasonText, retried_by_default
+from herdr_routines.reasons import Reason, ReasonText
 from herdr_routines.repos import (
     CheckoutBusy,
     ensure_repo,
@@ -148,18 +148,17 @@ def _classify_pipeline_outcome(
     if status.startswith("partial"):
         return "failed", "partial_deadline"
     if status.startswith("failed"):
-        if "resume_failed" in status:
-            return "failed", "resume_failed"
-        if "watchdog" in status:
+        # Read from the line as written, not the lowercased one. A report may come from a
+        # checkout a day older or newer than this one, so a name this version does not know
+        # is recorded as it is.
+        named_match = re.search(r"\(([^)]+)\)", outcome)
+        named = named_match.group(1).strip() if named_match else ""
+        if not named:
+            return "failed", "orchestrator_failed"
+        # The watchdog words its outcome as a sentence.
+        if named.startswith("watchdog"):
             return "failed", "watchdog_killed"
-        if "quota_exhausted" in status:
-            return "failed", "quota_exhausted"
-        if "ci_check_failed" in status:
-            return "failed", "ci_check_failed"
-        reason_match = re.search(r"\(([^)]+)\)", status)
-        if reason_match is not None and reason_match.group(1) in retried_by_default():
-            return "failed", ReasonText(reason_match.group(1))
-        return "failed", "orchestrator_failed"
+        return "failed", ReasonText(named)
     return "interrupted_unknown", "outcome_marker_unrecognized"
 
 
