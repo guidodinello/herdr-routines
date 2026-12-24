@@ -28,6 +28,7 @@ from herdr_routines.auto_fix import (
 )
 from herdr_routines.config import GateCheck, Job, RoutinesConfig
 from herdr_routines.findings import ledger_path, load_ledger
+from herdr_routines.github import GitHubError
 from herdr_routines.herdr import HerdrCliError, PromptWatchdogKilled
 from herdr_routines.history import (
     STALE_MARGIN,
@@ -1354,6 +1355,12 @@ def test_audit_fix_worker_that_does_not_settle_keeps_its_findings_queued(
 _WALL = "Free usage exceeded"
 
 
+@pytest.fixture(autouse=True)
+def _no_open_pr(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A walled fix worker is asked whether its PR is open; no test here may run `gh`."""
+    patch_dispatch(monkeypatch, "has_open_pr", lambda _repo, _branch: False)
+
+
 class _Walled(_FakeHerdr):
     """The agent `walled` runs into the quota wall: the watchdog kills its prompt
     (`status` None), or it ends `status` with the wall on its screen. The audit agent
@@ -1428,7 +1435,8 @@ def test_audit_agent_stopped_by_the_quota_wall_is_recorded_as_quota_exhausted(
         (fid,) = extra["dispatched_ids"]
         ledger = load_ledger(ledger_path(AUDIT_JOB))
         assert ledger is not None
-        assert ledger.entries[fid].queued
+        # An outage is not an attempt (issue 105), so walls never suppress a finding.
+        assert (ledger.entries[fid].attempts, ledger.entries[fid].queued) == (0, True)
     else:
         assert [a.name for a in client.agents] == [AUDIT_AGENT]
 
@@ -1542,3 +1550,62 @@ def test_a_fallback_audit_that_writes_no_manifest_still_names_its_model(
     record, extra = _last_audit(history)
     assert (record.state, extra["reason"]) == ("failed", "findings_manifest_invalid")
     assert extra["fallback_model"] == "vendor/second"
+
+
+@pytest.mark.parametrize(
+    ("with_fallback", "open_from", "agents"),
+    [(False, 1, 1), (True, 1, 1), (True, 2, 2)],
+    ids=["no_fallback", "first_agent_opened_it", "second_agent_opened_it"],
+)
+def test_a_walled_audit_fix_worker_whose_pr_is_open_has_done_its_work(
+    audit_repo: Path,
+    history: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    with_fallback: bool,
+    open_from: int,
+    agents: int,
+) -> None:
+    """Its findings are handed off: left queued, the next cycle would open a second PR.
+    `open_from` is the first time of asking at which the branch has an open PR."""
+    job = (
+        _two_model_audit(audit_repo, history)
+        if with_fallback
+        else _due_audit_job(audit_repo, history, agent_kind="opencode")
+    )
+    asked: list[str] = []
+
+    def has_open_pr(_repo: Path, branch: str) -> bool:
+        asked.append(branch)
+        return len(asked) >= open_from
+
+    patch_dispatch(monkeypatch, "has_open_pr", has_open_pr)
+    client = _Walled(FIX_AGENT, "idle")
+
+    _tick_audit(job, history, client)
+
+    record, extra = _last_audit(history)
+    assert (record.state, extra.get("reason")) == ("done", None)
+    assert extra.get("error") is None
+    assert [a.name for a in client.agents].count(FIX_AGENT) == agents
+    assert ("fallback_model" in extra) == (agents == 2)
+    assert set(asked) == {runner.build_branch_name(AUDIT_JOB, AUDIT_RUN_ID)}
+    (fid,) = extra["dispatched_ids"]
+    ledger = load_ledger(ledger_path(AUDIT_JOB))
+    assert ledger is not None
+    assert not ledger.entries[fid].queued
+
+
+def test_the_wall_stands_when_github_cannot_say_whether_a_pr_is_open(
+    audit_repo: Path, history: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job = _due_audit_job(audit_repo, history, agent_kind="opencode")
+
+    def unreadable(_repo: Path, _branch: str) -> bool:
+        raise GitHubError("gh pr list failed")
+
+    patch_dispatch(monkeypatch, "has_open_pr", unreadable)
+
+    _tick_audit(job, history, _Walled(FIX_AGENT, "idle"))
+
+    record, extra = _last_audit(history)
+    assert (record.state, extra["reason"]) == ("failed", "quota_exhausted")

@@ -7,8 +7,9 @@ Split out of `tick.py` (issue 060).
 import os
 import shutil
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from typing import Final, Literal
 
@@ -50,6 +51,7 @@ from herdr_routines.findings import (
     apply_diff,
     diff_findings,
     dispatch_pool,
+    give_back_attempts,
     ledger_path,
     load_findings_manifest_full,
     load_ledger,
@@ -57,6 +59,7 @@ from herdr_routines.findings import (
     prune_ledger,
     save_ledger,
 )
+from herdr_routines.github import GitHubError, has_open_pr
 from herdr_routines.herdr import (
     LIVE_AGENT_STATUSES,
     HerdrClient,
@@ -240,11 +243,11 @@ def _audit_cycle(
     """One cron fire of a kind: audit job: run the audit (phase 1), diff its manifest
     against the ledger (phase 2), then dispatch at most one fix worker (phase 3)."""
     paths = _AuditPaths.for_run(job.name, run_id)
-    ran = _run_audit(
+    failure, fallback_model = _run_audit(
         job, history_path, client=client, now=now, run_id=run_id, paths=paths
     )
-    if isinstance(ran, tuple):
-        return ran
+    if failure is not None:
+        return failure
     return _diff_and_fix(
         job,
         history_path,
@@ -252,7 +255,7 @@ def _audit_cycle(
         now=now,
         run_id=run_id,
         paths=paths,
-        fallback_model=ran,
+        fallback_model=fallback_model,
     )
 
 
@@ -264,18 +267,19 @@ def _run_audit(
     now: datetime,
     run_id: str,
     paths: _AuditPaths,
-) -> tuple[str, bool] | str | None:
+) -> tuple[tuple[str, bool] | None, str | None]:
     """Phase 1: run the audit in its own `audit-<run_id>` worktree at `base`, which is
-    removed before this returns. Returns a failure result, or, when the audit ran, the
-    `fallback_model` it took a second agent on (None without one) — whether it produced a
-    valid manifest is phase 2's question.
+    removed before this returns. Returns `(failure, fallback_model)`: `failure` is the
+    result of a failed run, None when the audit ran, and `fallback_model` the model a
+    second agent took (None without one). Whether the audit produced a valid manifest is
+    phase 2's question.
 
     `audit.command`'s exit code is not the gate: non-zero is the healthy case for an
     audit, so only 127 (the binary is missing) is a failure."""
     audit = job.require_audit()
 
-    def _fail(reason: str, extra: HistoryExtra) -> tuple[str, bool]:
-        return _record_audit_failure(
+    def _fail(reason: str, extra: HistoryExtra) -> tuple[tuple[str, bool], None]:
+        failure = _record_audit_failure(
             job,
             history_path,
             client=client,
@@ -285,6 +289,7 @@ def _run_audit(
             reason=reason,
             extra=extra,
         )
+        return failure, None
 
     try:
         ensure_repo(job)
@@ -345,7 +350,7 @@ def _run_audit(
                         exit_code=exit_code, audit_output_path=str(output_path)
                     ),
                 )
-            return None
+            return None, None
 
         if audit.skill is None:
             raise JobInvariantError(
@@ -409,9 +414,21 @@ def _run_audit(
             if end.fallback_model is not None:
                 extra["fallback_model"] = end.fallback_model
             return _fail(failure_reason, extra)
-        return end.fallback_model
+        return None, end.fallback_model
     finally:
         _cleanup_worktree(job.repo, wt_path)
+
+
+def _fix_pr_is_open(job: Job, branch: str, end: AgentEnd) -> bool:
+    """Whether the fix worker finished and `branch` has an open PR: it has then done its
+    work, whatever its screen shows. When GitHub cannot be read, nothing is proven."""
+    if not end.finished:
+        return False
+    try:
+        return has_open_pr(job.repo, branch)
+    except GitHubError as e:
+        log.warning("%s: could not look for an open PR on %s: %s", job.name, branch, e)
+        return False
 
 
 def _dispatch_audit_fix(
@@ -461,7 +478,8 @@ def _dispatch_audit_fix(
             findings_path=paths.manifest,
         )
         agent_name = build_gate_worker_agent_name(job.name, run_id)
-        return run_agent_with_fallback(
+        work_done = partial(_fix_pr_is_open, job, build_branch_name(job.name, run_id))
+        end = run_agent_with_fallback(
             client,
             AgentTask(
                 job=job,
@@ -472,7 +490,11 @@ def _dispatch_audit_fix(
                 tail_id=f"{run_id}-fix",
                 timeout_ms=job.timeout_ms,
             ),
+            already_done=work_done,
         )
+        if end.kind == "quota" and work_done(end):
+            return replace(end, kind="settled", reason=None, error=None)
+        return end
     finally:
         _cleanup_worktree(job.repo, wt_path)
 
@@ -684,6 +706,8 @@ def _diff_and_fix(
         reason = worker.reason
 
     if reason is not None:
+        if reason == "quota_exhausted":
+            save_ledger(paths.ledger, give_back_attempts(updated, dispatched_ids))
         extra.update({"reason": reason, "error": worker.error})
         if _notify_gate(job, _AUDIT_GATE_NOTIFY_KIND["failed"]):
             _notify(client, f"herdr-routines: {job.name} failed", body=reason)
