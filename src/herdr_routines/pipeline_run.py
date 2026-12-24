@@ -857,9 +857,6 @@ def _final_ci_gate(
             reason=f"git ls-remote origin {ref}: {stderr.strip() or 'no such ref'}",
             confirmed=False,
         )
-    timeout_s = CI_POLL_TIMEOUT_S
-    if state.deadline_epoch is not None:
-        timeout_s = max(0.0, min(timeout_s, state.deadline_epoch - clock()))
     try:
         return run_stage_gate(
             "ci",
@@ -869,7 +866,7 @@ def _final_ci_gate(
             repo=repo,
             pr=state.pr_number,
             head_sha=stdout.split()[0],
-            ci_timeout_s=timeout_s,
+            ci_timeout_s=_ci_wait_s(state, clock),
         )
     except (RuntimeError, ValueError, OSError) as e:
         return GateVerdict(
@@ -1242,6 +1239,14 @@ def _ci_fix_prompt(tail: str) -> str:
 
 def _past_deadline(state: _State, clock: Callable[[], float]) -> bool:
     return state.deadline_epoch is not None and clock() >= state.deadline_epoch
+
+
+def _ci_wait_s(state: _State, clock: Callable[[], float]) -> float:
+    """How long a Gate CI may wait: its own ceiling, cut to the time left in the run.
+    Past the deadline it is 0, which reads GitHub once."""
+    if state.deadline_epoch is None:
+        return CI_POLL_TIMEOUT_S
+    return max(0.0, min(CI_POLL_TIMEOUT_S, state.deadline_epoch - clock()))
 
 
 def _ci_fix_loop(
@@ -2399,6 +2404,7 @@ def run_pipeline(
                     owner=owner,
                     repo=repo,
                     pr=state.pr_number,
+                    ci_timeout_s=_ci_wait_s(state, clock),
                 )
             except RuntimeError as e:
                 # Same never-raises contract as the stage gate above; and since a CI

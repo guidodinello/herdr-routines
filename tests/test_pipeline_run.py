@@ -3076,6 +3076,41 @@ def test_the_final_ci_wait_ends_at_the_deadline(
     assert gate_clock[0] == waited
 
 
+def test_the_ci_wait_after_stage_5_ends_at_the_deadline(
+    prepared: PipelineFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    deadline = prepared.state()["deadline_epoch"]
+    now = [time.time()]
+    gate_clock = [0.0]
+    gh = FakeGh()
+    client = _client()
+
+    def leave_a_check_running(worktree: Path, _text: str) -> None:
+        # The PR stage is code, so set this up in the last agent stage before it.
+        _write_and_commit(worktree, {"src/thing.py": "THING = 1\n"}, "feat: the thing")
+        now[0] = deadline - 40.0
+        gh.checks = [_RUNNING_CHECK]
+
+    def settle_the_checks(_worktree: Path, _text: str) -> None:
+        gh.checks = [GREEN_CHECK]
+
+    def pass_time(seconds: float) -> None:
+        gate_clock[0] += seconds
+
+    client.hooks[4] = leave_a_check_running
+    client.hooks[7] = settle_the_checks
+    assert gates.run_ci_gate.__kwdefaults__ is not None
+    monkeypatch.setitem(gates.run_ci_gate.__kwdefaults__, "sleep", pass_time)
+    monkeypatch.setitem(
+        gates.run_ci_gate.__kwdefaults__, "clock", lambda: gate_clock[0]
+    )
+
+    outcome, _fake, _gh = _run(prepared, client=client, gh=gh, clock=lambda: now[0])
+
+    assert outcome.outcome == "ok", outcome
+    assert gate_clock[0] == 40.0
+
+
 def _resume_after(prepared: PipelineFixture, stage: int) -> None:
     """A run whose branch and PR exist and whose stages up to `stage` passed."""
     _git(prepared.worktree, "push", "origin", BRANCH)
