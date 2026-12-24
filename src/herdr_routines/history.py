@@ -439,14 +439,15 @@ def _read_file(path: Path) -> list[HistoryRecord]:
         return []
     records = []
     try:
-        with path.open() as f:
+        # A damaged byte spoils its own line, not the read.
+        with path.open(errors="replace") as f:
             for lineno, line in enumerate(f, start=1):
                 line = line.strip()
                 if not line:
                     continue
                 try:
                     records.append(HistoryRecord.from_dict(json.loads(line)))
-                except json.JSONDecodeError, KeyError, ValueError:
+                except json.JSONDecodeError, KeyError, TypeError, ValueError:
                     log.warning("skipping unparseable history line %s:%d", path, lineno)
     except OSError as e:
         log.warning("skipping unreadable history file %s: %s", path, e)

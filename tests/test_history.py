@@ -233,6 +233,24 @@ def test_mistyped_core_field_skips_only_that_line(
     assert [r.run_id for r in read_all(tmp_history_path)] == ["before", "after"]
 
 
+@pytest.mark.parametrize(
+    "bad_line",
+    [b"\xff\xfe garbage", b"123", b"[1, 2]", b"null", b'"text"'],
+    ids=["not_utf8", "number", "list", "null", "string"],
+)
+def test_a_line_that_is_no_record_at_all_skips_only_that_line(
+    tmp_history_path: Path, bad_line: bytes
+) -> None:
+    good = {"ts": "2026-08-22T06:00:00Z", "job": "a", "state": "done"}
+    before, after = (
+        json.dumps({**good, "run_id": run_id}).encode()
+        for run_id in ("before", "after")
+    )
+    tmp_history_path.write_bytes(b"\n".join([before, bad_line, after]) + b"\n")
+
+    assert [r.run_id for r in read_all(tmp_history_path)] == ["before", "after"]
+
+
 def test_null_run_id_is_still_accepted(tmp_history_path: Path) -> None:
     line = '{"ts": "2026-08-22T06:00:00Z", "job": "a", "state": "done", "run_id": null}'
     tmp_history_path.write_text(line + "\n")
