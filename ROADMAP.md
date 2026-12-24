@@ -326,6 +326,9 @@ considered met). One-liner index; full detail in the issue file.
 - **A daily job on the day the clocks go back** — it runs twice in a zone that changes its
   clocks. →
   [`116`](docs/process/issues/116-daily-job-twice-when-clocks-go-back.md)
+- **A target that keeps showing a quota marker** — it gets a new worker about once an hour without
+  end, because a wall costs no attempt. →
+  [`117`](docs/process/issues/117-repeated-quota-walls-on-one-target.md)
 
 ## Later
 
