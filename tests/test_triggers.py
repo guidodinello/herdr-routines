@@ -29,8 +29,8 @@ from herdr_routines.history import (
     read_job,
 )
 from herdr_routines.runner import RunOutcome
-from herdr_routines.schedule import Due, decide
 from tests.dispatch_modules import patch_dispatch
+from tests.test_schedule import counted_from
 
 # 10:20 on a day when the hourly cron last fired at 10:00.
 FROZEN_NOW = datetime(2026, 10, 20, 10, 20, tzinfo=UTC)
@@ -124,14 +124,6 @@ def _run_cli(
 ) -> int:
     monkeypatch.setattr(cli, "_load_config_or_exit", lambda args: config)
     return cli.main(list(argv))
-
-
-def _counted_from(job: Job, history: Path) -> HistoryRecord | None:
-    """The record the schedule counts from, asked two days on, when a run is surely owed."""
-    records = read_job(history, job.name)
-    due = decide(job, records, now=records[-1].ts + timedelta(days=2))
-    assert isinstance(due, Due)
-    return due.counted_from
 
 
 def _register(history: Path, job: Job, *, at: datetime) -> None:
@@ -308,7 +300,7 @@ def test_event_runs_do_not_consume_the_cron_occurrence(
     assert len(runs) == 2
     assert _triggers(history, "running") == ["cron", "event"]
 
-    last = _counted_from(job, history)
+    last = counted_from(job, history)
     assert last is not None and last.run_id == "a-20261020T100000Z"
     # 11:05: the 11:00 occurrence is still on time, not collapsed with the event run.
     summary = _tick(job, history, client, FROZEN_NOW + timedelta(minutes=45))
@@ -522,7 +514,7 @@ def test_run_records_its_trigger(
         assert terminals == expected
 
     # And none of the off-schedule runs counts toward the schedule.
-    last = _counted_from(job, history)
+    last = counted_from(job, history)
     assert last is not None and last.run_id == "a-20261020T100000Z"
 
 

@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from herdr_routines.config import AuditSpec, GateCheck, Job
-from herdr_routines.history import STALE_MARGIN, HistoryRecord, HistoryState
+from herdr_routines.history import STALE_MARGIN, HistoryRecord, HistoryState, read_job
 from herdr_routines.schedule import (
     Decision,
     Due,
@@ -19,6 +19,14 @@ from herdr_routines.schedule import (
     run_limit_ms,
     tick_budget_ms,
 )
+
+
+def counted_from(job: Job, history: Path) -> HistoryRecord | None:
+    """The record the schedule counts from, asked two days on, when a run is surely owed."""
+    records = read_job(history, job.name)
+    due = decide(job, records, now=records[-1].ts + timedelta(days=2))
+    assert isinstance(due, Due)
+    return due.counted_from
 
 
 def _job(**overrides: Any) -> Job:

@@ -24,7 +24,7 @@ import pytest
 
 from herdr_routines import cli, repos, tick
 from herdr_routines.auto_fix import GithubEvent
-from herdr_routines.config import GateCheck, Job, RoutinesConfig
+from herdr_routines.config import GateCheck, RoutinesConfig
 from herdr_routines.history import (
     HistoryRecord,
     append,
@@ -32,9 +32,9 @@ from herdr_routines.history import (
 )
 from herdr_routines.repos import CheckoutBusy, _ensure_checkout, checkout_lock
 from herdr_routines.runner import RunOutcome
-from herdr_routines.schedule import Due, decide
 from tests.dispatch_modules import patch_dispatch
 from tests.test_manual_run import FROZEN_NOW, _Client, _FrozenDatetime, _job, _register
+from tests.test_schedule import counted_from
 
 BLOCK_TIMEOUT_S = 30.0
 
@@ -99,14 +99,6 @@ def _parked_execute_run(
 
 def _unparked(calls: list[str]) -> Any:
     return _parked_execute_run(threading.Event(), threading.Event(), calls, park="")
-
-
-def _counted_from(job: Job, history: Path) -> HistoryRecord | None:
-    """The record the schedule counts from, asked two days on, when a run is surely owed."""
-    records = read_job(history, job.name)
-    due = decide(job, records, now=records[-1].ts + timedelta(days=2))
-    assert isinstance(due, Due)
-    return due.counted_from
 
 
 def _states(history: Path, name: str = "a") -> list[str]:
@@ -577,7 +569,7 @@ def test_checkout_busy_during_a_worktree_sync_is_a_skip_not_a_failure(
     assert skipped.run_id == running.run_id
     assert skipped.extra == {"reason": "checkout_busy", "trigger": "cron"}
     # Contention is not a run: the occurrence stays owed and nothing pages anyone.
-    assert _counted_from(job, history) is None
+    assert counted_from(job, history) is None
     assert client.notifications == []
 
 

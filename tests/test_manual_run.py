@@ -30,7 +30,6 @@ from herdr_routines.history import (
     read_job,
 )
 from herdr_routines.runner import RunOutcome
-from herdr_routines.schedule import Due, decide
 from tests.dispatch_modules import patch_dispatch
 from tests.test_github_event import (
     EVENT_LABEL,
@@ -40,6 +39,7 @@ from tests.test_github_event import (
     _init_repo,
     _make_event_job,
 )
+from tests.test_schedule import counted_from
 
 # 10:20 on a day when the hourly cron last fired at 10:00.
 FROZEN_NOW = datetime(2026, 10, 20, 10, 20, tzinfo=UTC)
@@ -117,14 +117,6 @@ def _run_cli(monkeypatch: pytest.MonkeyPatch, job: Job, *extra: str) -> int:
     config = RoutinesConfig(jobs=(job,))
     monkeypatch.setattr(cli, "_load_config_or_exit", lambda args: config)
     return cli.main(["run", job.name, *extra])
-
-
-def _counted_from(job: Job, history: Path) -> HistoryRecord | None:
-    """The record the schedule counts from, asked two days on, when a run is surely owed."""
-    records = read_job(history, job.name)
-    due = decide(job, records, now=records[-1].ts + timedelta(days=2))
-    assert isinstance(due, Due)
-    return due.counted_from
 
 
 def _register(history: Path, job: Job, *, at: datetime) -> None:
@@ -275,12 +267,12 @@ def test_the_schedule_counts_from_no_manual_run(tmp_path: Path) -> None:
     rec(11, "done", "a-man", gate="passed")
     rec(12, "interrupted_unknown", "a-man", reason="stale_running_record")
     rec(13, "failed", "a-tagged", trigger="manual")
-    last = _counted_from(_job(tmp_path), path)
+    last = counted_from(_job(tmp_path), path)
     assert last is not None and last.run_id == "a-sched"
 
     # Resuming a *scheduled* run id manually must not un-count its original terminal.
     rec(20, "running", "a-sched", trigger="manual")
-    last = _counted_from(_job(tmp_path), path)
+    last = counted_from(_job(tmp_path), path)
     assert last is not None and last.run_id == "a-sched"
     assert last.ts == base + timedelta(minutes=1)
 
