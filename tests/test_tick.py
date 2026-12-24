@@ -1544,6 +1544,115 @@ def test_auto_fix_tick_dispatches_for_a_failed_commit_status(
     assert "CLA Signing: FAILURE" in prompts[0]
 
 
+_PIPELINE_RUN_ID = "20261224T000000Z"
+
+
+class PipelinePrGhClient(EligiblePrGhClient):
+    """Red PR #41, on a pipeline run's branch, ahead of the red PR #42."""
+
+    def __init__(self, pipeline_head: str | None = "sha-pipeline") -> None:
+        self._pipeline_head = pipeline_head
+
+    def pr_list(self, *, owner, repo, state, limit):
+        other = super().pr_list(owner=owner, repo=repo, state=state, limit=limit)[0]
+        pipeline = other | {
+            "number": 41,
+            "headRefName": f"auto/pipeline-{_PIPELINE_RUN_ID}",
+            "headRefOid": self._pipeline_head,
+            "url": "https://github.com/test/repo/pull/41",
+        }
+        return [pipeline, other]
+
+
+def _start_pipeline_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The `state.json` of a pipeline run that has written no terminal report yet."""
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    worktree = (
+        home / ".herdr/worktrees/herdr-routines" / f"auto-pipeline-{_PIPELINE_RUN_ID}"
+    )
+    worktree.mkdir(parents=True)
+    (worktree / "state.json").write_text(json.dumps({"run_id": _PIPELINE_RUN_ID}))
+
+
+def _rows_of_pr(history_path: Path, job: Job, number: int) -> list[HistoryRecord]:
+    return [
+        r
+        for r in read_job(history_path, job.name)
+        if r.extra and r.extra.get("pr_number") == number
+    ]
+
+
+def test_auto_fix_tick_leaves_the_pr_of_a_running_pipeline_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _start_pipeline_run(tmp_path, monkeypatch)
+    client = PromptRecordingClient()
+    job = make_auto_fix_job(tmp_path, max_workers_per_tick=1)
+
+    history_path, outcome = _register_and_run_auto_fix_job(
+        job, tmp_path, monkeypatch, gh_client=PipelinePrGhClient(), client=client
+    )
+
+    assert "enumerated=2, eligible=1, dispatched=1, skipped=0" in outcome.summaries[0]
+    assert _rows_of_pr(history_path, job, 41) == []
+    assert _rows_of_pr(history_path, job, 42) != []
+    assert [title for title, _, _ in client.notifications if "#41" in title] == []
+
+    report = tmp_path / "state" / "reports" / f"pipeline-{_PIPELINE_RUN_ID}.md"
+    report.parent.mkdir(parents=True, exist_ok=True)
+    report.write_text("## Outcome: failed\n")
+    later = datetime.now(UTC).replace(microsecond=0) + timedelta(minutes=2)
+    run_tick(
+        RoutinesConfig(jobs=(job,)),
+        history_path,
+        client=client,  # type: ignore[arg-type]
+        now=later,
+    )
+
+    assert _rows_of_pr(history_path, job, 41) != []
+
+
+@pytest.mark.parametrize(
+    ("attempts_spent", "pipeline_head"),
+    [(3, "sha-pipeline"), (0, None)],
+    ids=["out-of-attempts", "head-unknown"],
+)
+def test_auto_fix_tick_writes_no_skip_for_the_pr_of_a_running_pipeline(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    attempts_spent: int,
+    pipeline_head: str | None,
+) -> None:
+    _start_pipeline_run(tmp_path, monkeypatch)
+    client = PromptRecordingClient()
+    job = make_auto_fix_job(tmp_path)
+    history_path = tmp_path / "state" / "history.jsonl"
+    before = datetime.now(UTC).replace(microsecond=0) - timedelta(days=1)
+    for i in range(attempts_spent):
+        append(
+            history_path,
+            HistoryRecord(
+                ts=before + timedelta(minutes=i),
+                job=job.name,
+                state="done",
+                extra={"pr_number": 41, "target": "pr"},
+            ),
+        )
+
+    _history, outcome = _register_and_run_auto_fix_job(
+        job,
+        tmp_path,
+        monkeypatch,
+        gh_client=PipelinePrGhClient(pipeline_head),
+        client=client,
+    )
+
+    assert "eligible=1, dispatched=1, skipped=0" in outcome.summaries[0]
+    assert len(_rows_of_pr(history_path, job, 41)) == attempts_spent
+    assert [title for title, _, _ in client.notifications if "#41" in title] == []
+
+
 # -- repository: <url> ensure_repo gate (issue 016) ------------------------------------
 
 

@@ -44,6 +44,6 @@ outdated threads.
   thread stage 7 was given, one resolved without a reply included. The pipeline now tells stage
   7 about failed checks, and a PR still red on the commit it left on origin ends the run
   `failed` (`gate_ci_failed`); checks that cannot be confirmed are a report line. Check names
-  are cut to one short line and only Actions run URLs reach a prompt. Also decided:
-  `babysit-prs` leaves a PR alone while its pipeline run is still working on it (added to the
-  same PR once #343 is merged).
+  are cut to one short line and only Actions run URLs reach a prompt. Both CI waits end at
+  the run's deadline. `babysit-prs` leaves a PR alone while its pipeline run is still working
+  on it: no worker, no attempt spent and no history row.

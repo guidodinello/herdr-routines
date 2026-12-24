@@ -114,7 +114,14 @@ class FakeGh:
 
     def pr_view(self, *, owner, repo, number):
         return {
-            "statusCheckRollup": [{"name": "ci", "state": "FAILURE"}],
+            "statusCheckRollup": [
+                {
+                    "__typename": "CheckRun",
+                    "name": "ci",
+                    "status": "COMPLETED",
+                    "conclusion": "FAILURE",
+                }
+            ],
             "headRefOid": self._head_of(number),
         }
 
