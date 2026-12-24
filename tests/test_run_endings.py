@@ -435,6 +435,40 @@ def test_only_a_gated_job_is_told_a_failing_sync_once_a_day(
     assert counts == told
 
 
+def test_a_nightly_gated_job_whose_run_comes_early_is_told_on_both_nights(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The tick's timer is accurate to 30 seconds, so two nightly runs can be a little
+    less than a day apart."""
+    monkeypatch.setenv("HERDR_PLUGIN_STATE_DIR", str(tmp_path / "state"))
+    history_path = tmp_path / "state" / "history.jsonl"
+    job = make_job(
+        tmp_path,
+        kind="gated",
+        target="base",
+        checks=(GateCheck(kind="command", command="true"),),
+        max_attempts_per_target=3,
+    )
+    config = RoutinesConfig(jobs=(job,))
+    client = FakeClient()
+
+    def no_network(job: Job) -> Path:
+        raise RuntimeError("fatal: unable to access the remote")
+
+    patch_dispatch(monkeypatch, "ensure_repo", no_network)
+    run_tick(config, history_path, client=client, now=REGISTER_AT)  # type: ignore[arg-type]
+
+    counts = []
+    for at in (CRON_AT + timedelta(seconds=20), CRON_AT + timedelta(days=1)):
+        run_tick(config, history_path, client=client, now=at)  # type: ignore[arg-type]
+        counts.append(len(client.notifications))
+
+    assert (
+        len([r for r in read_job(history_path, job.name) if r.state == "failed"]) == 2
+    )
+    assert counts == [1, 2]
+
+
 def _fail_lock_releases(monkeypatch: pytest.MonkeyPatch) -> None:
     real = tick_module.job_lock
 

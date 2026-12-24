@@ -18,7 +18,7 @@ after the dispatch, from the row.
 
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Final, Literal, assert_never
 
@@ -40,7 +40,7 @@ from herdr_routines.history import (
     read_job,
 )
 from herdr_routines.reasons import NotifyKind, Reason, ReasonText, rule
-from herdr_routines.retry import event_of
+from herdr_routines.retry import TICK_INTERVAL_SECONDS, event_of
 from herdr_routines.runner import make_run_id
 from herdr_routines.schedule import is_progress, open_run
 
@@ -122,17 +122,23 @@ def already_told_of_edits(history_path: Path, job_name: str, tree: str) -> bool:
     return False
 
 
+# What lasts is told again a day later. "A day" is one tick short of 24 hours: the tick's
+# timer is accurate to 30 seconds, so a nightly job's runs can be slightly less apart,
+# and it would be told every other night.
+_REMIND_AFTER: Final = QUOTA_WALL_MEMORY - timedelta(seconds=TICK_INTERVAL_SECONDS)
+
+
 def _due_to_tell(outcomes: Iterable[datetime | None], *, now: datetime) -> bool:
     """Whether a failure that lasts is news again. `outcomes` is a job's history in order:
     when the failure was met, or None for what shows it over. The first of a streak
-    tells, then the first in each following `QUOTA_WALL_MEMORY`."""
+    tells, then the first in each following `_REMIND_AFTER`."""
     told: datetime | None = None
     for at in outcomes:
         if at is None:
             told = None
-        elif told is None or at - told >= QUOTA_WALL_MEMORY:
+        elif told is None or at - told >= _REMIND_AFTER:
             told = at
-    return told is None or now - told >= QUOTA_WALL_MEMORY
+    return told is None or now - told >= _REMIND_AFTER
 
 
 def _told_recently(
@@ -146,7 +152,7 @@ def _told_recently(
 
     Runs that met it, one finished run after another, are one streak: skips, waits and
     event polls do not break it, any other finished run does. Its first run tells, then the
-    first one in each following `QUOTA_WALL_MEMORY`. A run a person asked for always
+    first one in each following `_REMIND_AFTER`. A run a person asked for always
     tells, and the quiet time starts again from it."""
     asked = {
         r.run_id
