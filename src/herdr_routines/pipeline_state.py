@@ -423,7 +423,7 @@ def create_state(
     """Write a new run's state file and return its path. First removes any report already
     at a path that would end this run (`reports_dir` left out means this host's own).
     Raises OSError; then no state file is written."""
-    reports = _default_reports_dir() if reports_dir is None else reports_dir
+    reports = default_reports_dir() if reports_dir is None else reports_dir
     _drop_earlier_reports(_report_paths(reports, run_id, report))
     path = worktree / _STATE_FILE
     _write_document(
