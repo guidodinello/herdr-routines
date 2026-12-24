@@ -1,7 +1,7 @@
 ---
 id: "106"
 title: "`babysit-prs` cannot see failed GitHub Actions checks"
-status: in-progress
+status: done
 priority: high
 area: pipeline
 ---
@@ -37,3 +37,13 @@ outdated threads.
 ## Log
 
 - **2026-12-24**: filed from the architecture review of `b774ebb`.
+- **2026-12-24**: fixed. One reader (`auto_fix.check_outcome`) serves `babysit-prs` and the
+  gates. FAILURE, ERROR, TIMED_OUT and STARTUP_FAILURE fail; CANCELLED, STALE and
+  ACTION_REQUIRED are tolerated. `babysit-prs` acts on a failed check while others still run.
+  A thread with no text is given to stage 7 as `(no text)`. Gate 7 wants a reply on every
+  thread stage 7 was given, one resolved without a reply included. The pipeline now tells stage
+  7 about failed checks, and a PR still red on the commit it left on origin ends the run
+  `failed` (`gate_ci_failed`); checks that cannot be confirmed are a report line. Check names
+  are cut to one short line and only Actions run URLs reach a prompt. Both CI waits end at
+  the run's deadline. `babysit-prs` leaves a PR alone while its pipeline run is still working
+  on it: no worker, no attempt spent and no history row.

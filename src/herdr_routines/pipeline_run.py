@@ -54,10 +54,12 @@ from herdr_routines.auto_fix import (
     GhClient,
     RealGhClient,
     effective_trusted_authors,
+    failed_checks,
     is_trusted_author,
 )
 from herdr_routines.config import DEFAULT_TRUSTED_REVIEW_AUTHORS
 from herdr_routines.gates import (
+    CI_POLL_TIMEOUT_S,
     GateVerdict,
     gate3_test_names,
     gate3_test_names_present,
@@ -451,10 +453,11 @@ def _prompt_values(
     state_json: Path,
     stage: int,
     review_feedback: str = "",
+    failed_ci_checks: str = "",
 ) -> dict[str, str]:
     """Every substitution a stage prompt may use, all derived from `state.json` — plus
-    `REVIEW_FEEDBACK`, the one value fetched from GitHub (stage 7 only, rendered by
-    `_render_review_feedback`; every other stage gets "").
+    `REVIEW_FEEDBACK` and `FAILED_CHECKS`, fetched from GitHub for stage 7 (rendered by
+    `_render_review_feedback` and `_failed_ci_checks`; every other stage gets "").
 
     The spec's rule: the prompts are the orchestrator prompt's stage text with only
     state-derived values substituted, so nothing in a prompt is a fact the run decided
@@ -483,6 +486,7 @@ def _prompt_values(
         "REVIEW_FILE": str(_review_file(state_json)),
         # Inserted last, after the unresolved-placeholder check (`_DATA_PLACEHOLDERS`).
         "REVIEW_FEEDBACK": review_feedback,
+        "FAILED_CHECKS": failed_ci_checks,
     }
 
 
@@ -507,7 +511,7 @@ _NAMED_PLACEHOLDER_RE = re.compile(r"\$\{([A-Z][A-Z0-9_]*)\}|\$([A-Z][A-Z0-9_]*)
 # `state.json`. They are substituted after the unresolved-placeholder check and in a
 # single pass, so a `$HOME` or `$WT` inside a review comment reaches the model verbatim
 # instead of failing the stage or being rewritten as if it were part of the template.
-_DATA_PLACEHOLDERS = frozenset({"REVIEW_FEEDBACK"})
+_DATA_PLACEHOLDERS = frozenset({"REVIEW_FEEDBACK", "FAILED_CHECKS"})
 
 
 def _placeholder_name(token: str) -> str:
@@ -608,6 +612,8 @@ class ReviewItem:
     path: str | None = None
     line: int | None = None
     state: str | None = None
+    # A thread whose code changed after the comment; GitHub may then give no line.
+    outdated: bool = False
 
 
 def _fetch_review_feedback(
@@ -653,13 +659,13 @@ def _opt_int(value: object) -> int | None:
 def _trusted_review_items(
     pull_request: Mapping[str, object], trusted_authors: frozenset[str]
 ) -> list[ReviewItem]:
-    """The feedback stage 7 may act on: unresolved, non-outdated threads whose root
-    comment a trusted author wrote, and non-empty, non-pending reviews by a trusted
+    """The feedback stage 7 may act on: unresolved threads, outdated ones included, whose
+    root comment a trusted author wrote, and non-empty, non-pending reviews by a trusted
     author. Everything else — including a deleted account's — is dropped here, so its
     text never reaches the prompt."""
     items: list[ReviewItem] = []
     for thread in _nodes(pull_request, "reviewThreads"):
-        if thread.get("isResolved") is not False or thread.get("isOutdated") is True:
+        if thread.get("isResolved") is not False:
             continue
         roots = _nodes(thread, "comments")
         if not roots:
@@ -670,7 +676,7 @@ def _trusted_review_items(
         if author is None or not is_trusted_author(author, trusted_authors):
             continue
         if not isinstance(body, str) or not body.strip():
-            continue
+            body = "(no text)"
         path = thread.get("path")
         items.append(
             ReviewItem(
@@ -682,6 +688,7 @@ def _trusted_review_items(
                 thread_id=str(thread.get("id") or "") or None,
                 path=path if isinstance(path, str) and path else None,
                 line=_opt_int(thread.get("line")),
+                outdated=thread.get("isOutdated") is True,
             )
         )
     for review in _nodes(pull_request, "reviews"):
@@ -731,6 +738,11 @@ def _render_review_feedback(items: Sequence[ReviewItem]) -> str:
                 f"- comment_id: {item.comment_id if item.comment_id is not None else '(unknown)'}",
                 f"- location: {location}",
             ]
+            if item.outdated:
+                header.append(
+                    "- outdated: yes (the code changed after this comment; "
+                    "the line may have moved)"
+                )
         else:
             header = [
                 f"### Item {n}: review summary",
@@ -764,9 +776,9 @@ def _review_feedback(
     owner: str,
     repo: str,
     configured_authors: Iterable[str],
-) -> tuple[str, frozenset[str]]:
-    """Stage 7's rendered `$REVIEW_FEEDBACK` and the trusted set it was filtered with
-    (gate 7 then scopes its reply-coverage check to the same set).
+) -> tuple[str, frozenset[str], frozenset[str]]:
+    """Stage 7's rendered `$REVIEW_FEEDBACK`, the trusted set it was filtered with and
+    the ids of the threads in it (gate 7 asks for a reply on exactly those).
 
     Raises `_Abort` when the PR, the authenticated user or the feedback cannot be read:
     stage 7 never runs on an empty list it could not verify."""
@@ -784,7 +796,82 @@ def _review_feedback(
     except RuntimeError as e:
         raise _Abort("review_feedback_unavailable", detail=str(e)) from e
     items = _trusted_review_items(pull_request, trusted)
-    return _render_review_feedback(items), trusted
+    thread_ids = frozenset(i.thread_id for i in items if i.thread_id is not None)
+    return _render_review_feedback(items), trusted, thread_ids
+
+
+# ---------------------------------------------------------------------------
+# Red CI: told to stage 7, and checked again when the run ends
+# ---------------------------------------------------------------------------
+
+NO_FAILED_CHECKS = "(no failed CI checks)"
+
+
+def _failed_ci_checks(state: _State, *, gh: GhClient, owner: str, repo: str) -> str:
+    """Stage 7's rendered `$FAILED_CHECKS`, one line per failed check of the PR.
+
+    One read with no polling (Gate CI after stage 5 already waited), so a resumed
+    stage 7 gets current data. Raises `_Abort` when the checks cannot be read: stage 7
+    must not be told there are none when nobody could look."""
+    if state.pr_number is None:
+        raise _Abort(
+            "ci_status_unavailable", detail="stage 7 has no PR number in state.json"
+        )
+    try:
+        view = gh.pr_view(owner=owner, repo=repo, number=state.pr_number)
+    except RuntimeError as e:
+        raise _Abort("ci_status_unavailable", detail=str(e)) from e
+    rollup = view.get("statusCheckRollup")
+    if not isinstance(rollup, list):
+        raise _Abort(
+            "ci_status_unavailable",
+            detail=f"gh pr view {state.pr_number} returned no statusCheckRollup",
+        )
+    lines = [
+        f"- {c.name}: {c.outcome} ({c.url or 'no URL'})" for c in failed_checks(rollup)
+    ]
+    return "\n".join(lines) or NO_FAILED_CHECKS
+
+
+def _final_ci_gate(
+    state: _State,
+    *,
+    gh: GhClient,
+    owner: str,
+    repo: str,
+    runner: Runner,
+    clock: Callable[[], float],
+) -> GateVerdict:
+    """Gate CI on the commit the run leaves on origin. It waits no longer than the run's
+    deadline, and past it reads GitHub once: the unit is killed not long after, which
+    would lose the report. Never raises: anything that stops it from reaching an answer
+    is an unconfirmed verdict."""
+    ref = f"refs/heads/{state.branch}"
+    code, stdout, stderr = runner(
+        ["git", "-C", str(state.worktree), "ls-remote", "origin", ref],
+        timeout_s=GIT_TIMEOUT_S,
+    )
+    if code != 0 or not stdout.split():
+        return GateVerdict(
+            passed=False,
+            reason=f"git ls-remote origin {ref}: {stderr.strip() or 'no such ref'}",
+            confirmed=False,
+        )
+    try:
+        return run_stage_gate(
+            "ci",
+            repo_path=state.worktree,
+            gh=gh,
+            owner=owner,
+            repo=repo,
+            pr=state.pr_number,
+            head_sha=stdout.split()[0],
+            ci_timeout_s=_ci_wait_s(state, clock),
+        )
+    except (RuntimeError, ValueError, OSError) as e:
+        return GateVerdict(
+            passed=False, reason=f"gate could not run: {e}", confirmed=False
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1152,6 +1239,14 @@ def _ci_fix_prompt(tail: str) -> str:
 
 def _past_deadline(state: _State, clock: Callable[[], float]) -> bool:
     return state.deadline_epoch is not None and clock() >= state.deadline_epoch
+
+
+def _ci_wait_s(state: _State, clock: Callable[[], float]) -> float:
+    """How long a Gate CI may wait: its own ceiling, cut to the time left in the run.
+    Past the deadline it is 0, which reads GitHub once."""
+    if state.deadline_epoch is None:
+        return CI_POLL_TIMEOUT_S
+    return max(0.0, min(CI_POLL_TIMEOUT_S, state.deadline_epoch - clock()))
 
 
 def _ci_fix_loop(
@@ -1530,6 +1625,7 @@ def _run_agent_stage(
     session_export: Callable[[str], str | None],
     clock: Callable[[], float],
     review_feedback: str = "",
+    failed_ci_checks: str = "",
 ) -> tuple[str, str | None]:
     """Start one stage's agent, prompt it, wait for settle, record its real session id.
 
@@ -1570,6 +1666,7 @@ def _run_agent_stage(
             state_json=state_json,
             stage=spec.stage,
             review_feedback=review_feedback,
+            failed_ci_checks=failed_ci_checks,
         ),
     )
     pane_id, status, note = _prompt_with_fallback(
@@ -1946,6 +2043,7 @@ def _gate_for_stage(
     spec_text: str,
     runner: Runner,
     trusted_authors: frozenset[str] | None = None,
+    given_thread_ids: frozenset[str] | None = None,
 ) -> GateVerdict:
     """The gate that must pass before stage `spec.stage + 1` starts.
 
@@ -1954,8 +2052,8 @@ def _gate_for_stage(
     different files so far."""
     if spec.stage == TEST_AUTHOR_STAGE:
         # Gate 3 is git, run in code: the test author committed something, only under
-        # tests/, and every test the spec names is in it. Gate CI below is authoritative
-        # for lint and pytest.
+        # tests/, and every test the spec names is in it. Gate CI is authoritative for
+        # lint and pytest.
         return _gate_test_author(state, spec_text, runner)
     if spec.stage == IMPLEMENT_STAGE:
         return _gate_implementer(state, spec_text, runner)
@@ -1982,6 +2080,7 @@ def _gate_for_stage(
             repo=repo,
             pr=state.pr_number,
             trusted_authors=trusted_authors,
+            given_thread_ids=given_thread_ids,
         )
     return run_stage_gate(
         str(spec.stage),
@@ -2125,9 +2224,10 @@ def run_pipeline(
 
         pane_id: str | None = None
         # Set for stages 6 and 7: the trusted set gate 6 counts tier labels from, and
-        # the one stage 7's feedback was filtered with, so gate 7 checks replies on
-        # exactly the threads the stage was given.
+        # the one stage 7's feedback was filtered with.
         stage_trusted: frozenset[str] | None = None
+        # Set for stage 7: the threads it was given, which gate 7 wants a reply on.
+        given_thread_ids: frozenset[str] | None = None
         try:
             if spec.stage in (TEST_AUTHOR_STAGE, IMPLEMENT_STAGE):
                 # Before the stage can commit anything, so the checks that compare
@@ -2158,15 +2258,19 @@ def run_pipeline(
                 state = state.commit(state_json, pr_number=pr_number)
             else:
                 review_feedback = ""
+                failed_ci = ""
                 if spec.stage == ADDRESS_COMMENTS_STAGE:
                     # Fetched and filtered here, in code, before the prompt exists: the
                     # stage acts on these items only and never fetches comments itself.
-                    review_feedback, stage_trusted = _review_feedback(
+                    review_feedback, stage_trusted, given_thread_ids = _review_feedback(
                         state,
                         gh=gh_client,
                         owner=owner,
                         repo=repo,
                         configured_authors=trusted_review_authors,
+                    )
+                    failed_ci = _failed_ci_checks(
+                        state, gh=gh_client, owner=owner, repo=repo
                     )
                 if spec.stage == PR_REVIEW_STAGE:
                     # A file left by an earlier attempt must never be posted as this
@@ -2185,6 +2289,7 @@ def run_pipeline(
                     session_export=session_export,
                     clock=clock,
                     review_feedback=review_feedback,
+                    failed_ci_checks=failed_ci,
                 )
                 if note:
                     notes.append(note)
@@ -2245,6 +2350,7 @@ def run_pipeline(
                 spec_text=spec_text,
                 runner=run,
                 trusted_authors=stage_trusted,
+                given_thread_ids=given_thread_ids,
             )
         except RuntimeError as e:
             verdict = GateVerdict(passed=False, reason=f"gate could not run: {e}")
@@ -2287,9 +2393,9 @@ def run_pipeline(
         state = state.commit(state_json, current_stage=spec.stage)
 
         if spec.stage == PR_STAGE:
-            # Gate CI does not abort the run: a lint slip is exactly what stage 7 exists
-            # to clean up, and the prompt is explicit that a CI failure rides into stage 7
-            # as a must-fix item rather than ending the night.
+            # Not fatal here: this waits for the checks to finish, so that stage 7 reads
+            # a settled result (`_failed_ci_checks`). The run's verdict on CI is the one
+            # taken after stage 7.
             try:
                 ci = run_stage_gate(
                     "ci",
@@ -2298,6 +2404,7 @@ def run_pipeline(
                     owner=owner,
                     repo=repo,
                     pr=state.pr_number,
+                    ci_timeout_s=_ci_wait_s(state, clock),
                 )
             except RuntimeError as e:
                 # Same never-raises contract as the stage gate above; and since a CI
@@ -2308,7 +2415,7 @@ def run_pipeline(
 
     # Stage 7's agent commits and pushes its own fixes, after stage 5's local re-sign —
     # so check origin once more, now that no stage will write to the branch again.
-    lines = ["all stages green"]
+    resign_lines: list[str] = []
     try:
         resigned = resign_unsigned_branch(
             state.worktree, branch=state.branch, base=PIPELINE_BASE
@@ -2317,5 +2424,22 @@ def run_pipeline(
         log.warning("pipeline %s: could not re-sign %s: %s", run_id, state.branch, e)
     else:
         if resigned:
-            lines.append(f"re-signed {resigned} unsigned commit(s) on {state.branch}")
+            resign_lines.append(
+                f"re-signed {resigned} unsigned commit(s) on {state.branch}"
+            )
+
+    ci = _final_ci_gate(
+        state, gh=gh_client, owner=owner, repo=repo, runner=run, clock=clock
+    )
+    if not ci.passed and ci.confirmed:
+        notify(f"pipeline {run_id}: gate ci failed")
+        return finish(
+            "failed",
+            "gate_ci_failed",
+            stage=ADDRESS_COMMENTS_STAGE,
+            lines=[f"gate ci failed: {ci.reason}", *resign_lines],
+        )
+    lines = ["all stages green", *resign_lines]
+    if not ci.passed:
+        lines.append(f"CI was not confirmed: {ci.reason}")
     return finish("ok", None, lines=lines)
