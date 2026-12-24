@@ -14,6 +14,7 @@ from typing import Final, Literal
 
 from logger import get_logger
 
+from herdr_routines.agent_run import AgentEnd, AgentTask, NewTab, run_agent
 from herdr_routines.auto_fix import (
     build_audit_agent_name,
     build_audit_fix_prompt,
@@ -29,11 +30,10 @@ from herdr_routines.config import (
 from herdr_routines.dispatch_common import (
     NotifyKind,
     _add_worktree,
-    _AgentRun,
     _cleanup_worktree,
     _notify,
     _notify_gate,
-    _run_agent_in_worktree,
+    _WorkerFailed,
 )
 from herdr_routines.findings import (
     Finding,
@@ -176,6 +176,18 @@ class _AuditPaths:
             fix_report=reports / f"{run_id}-fix.md",
             ledger=ledger_path(job_name),
         )
+
+
+def _agent_failure_reason(end: AgentEnd) -> str | None:
+    """Why an audit's agent run counts as failed, or None when it settled. An audit has no
+    pane to tell apart from a failed start, and no person to answer a blocked agent."""
+    if end.kind == "settled":
+        return None
+    if end.kind == "no_pane":
+        return "agent_start_failed"
+    if end.kind in ("blocked", "unsettled"):
+        return "agent_prompt_failed"
+    return end.reason
 
 
 def _record_audit_failure(
@@ -358,24 +370,29 @@ def _run_audit(
                 )
             except OSError as e:
                 log.warning("%s: could not save audit instructions: %s", job.name, e)
-        run = _run_agent_in_worktree(
-            job,
+        end = run_agent(
             client,
-            agent_name=agent_name,
-            wt_path=wt_path,
-            prompt_text=prompt_text,
-            timeout_ms=audit.timeout_ms,
-            tail_id=f"{run_id}-audit",
+            AgentTask(
+                job=job,
+                name=agent_name,
+                place=NewTab(wt_path, agent_name),
+                prompt=prompt_text,
+                # A written manifest proves the audit, whatever its screen shows.
+                proof_path=paths.manifest,
+                tail_id=f"{run_id}-audit",
+                timeout_ms=audit.timeout_ms,
+            ),
         )
-        if run.reason is not None:
+        failure_reason = _agent_failure_reason(end)
+        if failure_reason is not None:
             return _fail(
-                run.reason,
+                failure_reason,
                 HistoryExtra(
                     phase="audit",
                     agent_name=agent_name,
-                    error=run.error,
-                    pane_id=run.pane_id,
-                    final_agent_status=run.final_agent_status,
+                    error=end.error,
+                    pane_id=end.pane_id,
+                    final_agent_status=end.status,
                 ),
             )
         return None
@@ -391,7 +408,7 @@ def _dispatch_audit_fix(
     check: str,
     findings: list[Finding],
     paths: _AuditPaths,
-) -> _AgentRun:
+) -> AgentEnd | _WorkerFailed:
     """Phase 3: exactly one fix worker, in its own `audit-fix-<run_id>` worktree at
     `base`, told to push `auto/<job>-<run_id>` and open a PR. The worktree is removed
     after the worker settles; the branch it pushed survives."""
@@ -400,7 +417,7 @@ def _dispatch_audit_fix(
     try:
         _add_worktree(job.repo, wt_path, job.base)
     except (RuntimeError, OSError, subprocess.SubprocessError) as e:
-        return _AgentRun(reason="worktree_creation_failed", error=str(e))
+        return _WorkerFailed(reason="worktree_creation_failed", error=str(e))
 
     try:
         if audit.command is not None:
@@ -429,14 +446,18 @@ def _dispatch_audit_fix(
             run_id=run_id,
             findings_path=paths.manifest,
         )
-        return _run_agent_in_worktree(
-            job,
+        agent_name = build_gate_worker_agent_name(job.name, run_id)
+        return run_agent(
             client,
-            agent_name=build_gate_worker_agent_name(job.name, run_id),
-            wt_path=wt_path,
-            prompt_text=prompt_text,
-            timeout_ms=job.timeout_ms,
-            tail_id=f"{run_id}-fix",
+            AgentTask(
+                job=job,
+                name=agent_name,
+                place=NewTab(wt_path, agent_name),
+                prompt=prompt_text,
+                proof_path=paths.fix_report,
+                tail_id=f"{run_id}-fix",
+                timeout_ms=job.timeout_ms,
+            ),
         )
     finally:
         _cleanup_worktree(job.repo, wt_path)
@@ -598,7 +619,7 @@ def _diff_and_fix(
         return f"{job.name}: done ({gate})", False
 
     by_id = {f.id: f for f in manifest.findings}
-    run = _dispatch_audit_fix(
+    worker = _dispatch_audit_fix(
         job,
         client=client,
         run_id=run_id,
@@ -613,25 +634,34 @@ def _diff_and_fix(
             "gate_branch": gate_branch,
             "branch": gate_branch,
             "agent_name": build_gate_worker_agent_name(job.name, run_id),
-            "pane_id": run.pane_id,
-            "final_agent_status": run.final_agent_status,
-            "session_id": run.session_id,
+            "pane_id": worker.pane_id,
+            "final_agent_status": None,
+            "session_id": None,
             "fix_report_path": str(paths.fix_report) if fix_report_written else None,
             "fix_report_written": fix_report_written,
         }
     )
 
-    if run.reason is not None:
-        extra.update({"reason": run.reason, "error": run.error})
+    reason: str | None
+    if isinstance(worker, AgentEnd):
+        reason = _agent_failure_reason(worker)
+        extra.update(
+            {"final_agent_status": worker.status, "session_id": worker.session_id}
+        )
+    else:
+        reason = worker.reason
+
+    if reason is not None:
+        extra.update({"reason": reason, "error": worker.error})
         if _notify_gate(job, _AUDIT_GATE_NOTIFY_KIND["failed"]):
-            _notify(client, f"herdr-routines: {job.name} failed", body=run.reason)
+            _notify(client, f"herdr-routines: {job.name} failed", body=reason)
         append(
             history_path,
             HistoryRecord.new(
                 ts=now, job=job.name, state="failed", run_id=run_id, extra=extra
             ),
         )
-        return f"{job.name}: failed ({run.reason})", True
+        return f"{job.name}: failed ({reason})", True
 
     # The worker settled: its findings are handed off, so an unmerged fix PR is not
     # dispatched again next cycle. A failed dispatch (above) keeps them queued for a retry.

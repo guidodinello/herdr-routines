@@ -18,6 +18,10 @@ import pytest
 from herdr_routines import agent_run, pipeline_run, wait_loop
 from herdr_routines.agent_run import (
     DEFAULT_FAILURE_MARKERS,
+    AgentTask,
+    NewTab,
+    effective_failure_markers,
+    run_agent,
 )
 from herdr_routines.config import Job
 from herdr_routines.github import GhClient, PullRequestDetail, TrustedAuthors
@@ -1519,7 +1523,7 @@ def test_execute_run_maps_full_disk_to_tmp_full_reason(
     that ships — and, by injecting the diagnosis, does so without touching the host.
     """
     monkeypatch.setattr(
-        "herdr_routines.runner._best_effort_tmp_diagnosis",
+        "herdr_routines.agent_run._best_effort_tmp_diagnosis",
         lambda *_a, **_k: {"tmp_full": True, "df_tmp": "98%", "du_tmp": ""},
     )
     job = make_job(tmp_path)
@@ -1534,7 +1538,7 @@ def test_execute_run_keeps_underlying_reason_when_disk_not_full(
 ) -> None:
     """A healthy disk must not mask the real failure — the other half of the mapping."""
     monkeypatch.setattr(
-        "herdr_routines.runner._best_effort_tmp_diagnosis",
+        "herdr_routines.agent_run._best_effort_tmp_diagnosis",
         lambda *_a, **_k: {"tmp_full": False, "df_tmp": "10%", "du_tmp": ""},
     )
     monkeypatch.setattr("herdr_routines.agent_run.READY_POLL_INTERVAL_S", 0.0)
@@ -2177,22 +2181,25 @@ def test_failure_markers_have_one_source_of_truth(
     and an explicit empty tuple reaches the call sites unchanged instead of silently
     re-enabling the defaults."""
     from herdr_routines import pipeline_flow
-    from herdr_routines.agent_run import (
-        effective_failure_markers,
-    )
-    from herdr_routines.dispatch_common import _run_agent_in_worktree
 
     call_sites = (
         "agent_run.py",
-        "dispatch_common.py",
+        "pipeline_flow.py",
+        "runner.py",
+        "audit_flow.py",
         "gated_base_flow.py",
         "gated_pr_flow.py",
         "gated_event_flow.py",
-        "pipeline_flow.py",
     )
-    # The gated flows prompt through `agent_run.prompt_agent`, which resolves the markers for
-    # them (issue 105).
-    delegating = {"gated_base_flow.py", "gated_pr_flow.py", "gated_event_flow.py"}
+    # These run their agents through `agent_run.run_agent`, which resolves the markers for
+    # them (issues 105, 109).
+    delegating = {
+        "runner.py",
+        "audit_flow.py",
+        "gated_base_flow.py",
+        "gated_pr_flow.py",
+        "gated_event_flow.py",
+    }
     helper_call = re.compile(r"effective_failure_markers\(\s*job\.failure_markers\s*\)")
     for name in call_sites:
         source = (SRC_ROOT / name).read_text()
@@ -2239,7 +2246,7 @@ def test_failure_markers_have_one_source_of_truth(
     )
     assert "--failure-marker" not in argv
 
-    # The audit/gated worker path resolves None to the shared defaults, not a private copy.
+    # `run_agent` resolves None to the shared defaults, not a private copy.
     recorded: list[tuple[str, ...]] = []
 
     def fake_prompt_with_watchdog(*args: Any, **kwargs: Any) -> str:
@@ -2247,16 +2254,19 @@ def test_failure_markers_have_one_source_of_truth(
         return "idle"
 
     monkeypatch.setattr(
-        "herdr_routines.agent_run._prompt_with_watchdog", fake_prompt_with_watchdog
+        "herdr_routines.agent_run.prompt_with_watchdog", fake_prompt_with_watchdog
     )
-    _run_agent_in_worktree(
-        make_job(tmp_path, failure_markers=None),
+    run_agent(
         ScriptedClient(),  # type: ignore[arg-type]
-        agent_name="a",
-        wt_path=tmp_path,
-        prompt_text="do the thing",
-        timeout_ms=1_000,
-        tail_id="a-1",
+        AgentTask(
+            job=make_job(tmp_path, failure_markers=None),
+            name="a",
+            place=NewTab(tmp_path, "a"),
+            prompt="do the thing",
+            proof_path=tmp_path / "proof.md",
+            tail_id="a-1",
+            timeout_ms=1_000,
+        ),
     )
     assert recorded == [DEFAULT_FAILURE_MARKERS]
 

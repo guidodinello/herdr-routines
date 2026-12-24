@@ -26,7 +26,7 @@ from herdr_routines.auto_fix import (
     build_review_agent_prefix,
     review_target_hash,
 )
-from herdr_routines.config import Job
+from herdr_routines.config import Job, RoutinesConfig
 from herdr_routines.findings import ledger_path, load_ledger
 from herdr_routines.herdr import HerdrCliError, PromptWatchdogKilled
 from herdr_routines.history import STALE_MARGIN, HistoryRecord, append, read_job
@@ -1344,3 +1344,100 @@ def test_audit_fix_worker_that_does_not_settle_keeps_its_findings_queued(
     assert (ledger.entries[fid].attempts, ledger.entries[fid].queued) == (1, True)
     assert not _worktree(audit_repo, "audit-fix").exists()
     assert client.notifications == ["herdr-routines: audit-type-health failed"]
+
+
+# -- an audit that meets the model's quota wall (issue 109) ----------------------------
+
+_WALL = "Free usage exceeded"
+
+
+class _Walled(_FakeHerdr):
+    """The agent `walled` runs into the quota wall: the watchdog kills its prompt
+    (`status` None), or it ends `status` with the wall on its screen. The audit agent
+    otherwise writes its manifest."""
+
+    def __init__(self, walled: str, status: str | None) -> None:
+        super().__init__(self._settle)
+        self._walled = walled
+        self._status = status
+
+    def _settle(self, agent: Any) -> str:
+        if agent.name != self._walled:
+            return _auditor([_finding(1)])(agent)
+        if self._status is None:
+            raise PromptWatchdogKilled(
+                "failure marker matched", marker=_WALL, screen_text=_WALL
+            )
+        return self._status
+
+    def agent_read_visible(self, target: str, *, lines: int = 200) -> str:
+        return _WALL if target == self._walled else ""
+
+
+def _tick_audit(job: Job, history: Path, client: _FakeHerdr) -> None:
+    tick.run_tick(
+        RoutinesConfig(jobs=(job,)),
+        history,
+        client=client,  # type: ignore[arg-type]
+        now=NOW,
+    )
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        pytest.param(None, id="killed"),
+        pytest.param("blocked", id="blocked"),
+        pytest.param("idle", id="settled"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("walled", "phase"),
+    [
+        pytest.param(AUDIT_AGENT, "audit", id="audit_agent"),
+        pytest.param(FIX_AGENT, None, id="fix_worker"),
+    ],
+)
+def test_audit_agent_stopped_by_the_quota_wall_is_recorded_as_quota_exhausted(
+    audit_repo: Path,
+    history: Path,
+    walled: str,
+    phase: str | None,
+    status: str | None,
+) -> None:
+    job = _due_audit_job(audit_repo, history)
+    client = _Walled(walled, status)
+
+    _tick_audit(job, history, client)
+
+    record, extra = _last_audit(history)
+    assert record.state == "failed"
+    assert extra["reason"] == "quota_exhausted"
+    assert _WALL in extra["error"]
+    assert extra.get("phase") == phase
+    tail = f"{AUDIT_RUN_ID}-{'audit' if walled == AUDIT_AGENT else 'fix'}.tail.txt"
+    assert _WALL in (runner.default_reports_dir() / tail).read_text()
+    if walled == FIX_AGENT:
+        (fid,) = extra["dispatched_ids"]
+        ledger = load_ledger(ledger_path(AUDIT_JOB))
+        assert ledger is not None
+        assert ledger.entries[fid].queued
+    else:
+        assert [a.name for a in client.agents] == [AUDIT_AGENT]
+
+
+def test_audit_that_wrote_its_manifest_passes_with_the_wall_on_its_screen(
+    audit_repo: Path, history: Path
+) -> None:
+    job = _due_audit_job(audit_repo, history)
+
+    class _WallOnScreen(_FakeHerdr):
+        def agent_read_visible(self, target: str, *, lines: int = 200) -> str:
+            return _WALL if target == AUDIT_AGENT else ""
+
+    client = _WallOnScreen(_auditor([]))
+
+    _tick_audit(job, history, client)
+
+    record, extra = _last_audit(history)
+    assert (record.state, extra["gate"]) == ("done", "passed")

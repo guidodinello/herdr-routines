@@ -11,15 +11,12 @@ from pathlib import Path
 from typing import Literal, TypedDict
 
 from herdr_routines.agent_run import (
+    AgentTask,
+    NewTab,
+    NewWorktree,
     TmpDiagnosis,
-    _attempt_report_nudge,
-    _best_effort_tmp_diagnosis,
-    _capture_session_id,
-    _capture_visible_tail,
-    _close_run_pane,
-    _start_agent_reaping_stale_collision,
-    _wait_for_agent_ready,
-    prompt_agent,
+    not_ready_message,
+    run_agent,
 )
 from herdr_routines.config import (
     DEFAULT_TRUSTED_REVIEW_AUTHORS,
@@ -31,7 +28,6 @@ from herdr_routines.herdr import (
     AGENT_STATUS_BLOCKED,
     AGENT_STATUS_UNKNOWN,
     HerdrClient,
-    HerdrCliError,
     build_agent_start_args,
     opencode_session_create_args,
 )
@@ -386,102 +382,73 @@ def execute_run(
         except Exception as e:  # noqa: BLE001 — best-effort reap must never break execute_run's never-raises contract
             log.warning("%s: could not reap previous pane: %s", job.name, e)
 
-    try:
-        if placement is not None:
-            pane_id = client.tab_create(cwd=str(placement.workdir), label=agent_name)
-        elif job.workspace == "worktree":
-            pane_id = client.worktree_create(
-                cwd=str(job.repo), branch=branch or "", base=job.base, label=job.name
-            )
-        else:
-            pane_id = client.tab_create(cwd=str(job.repo), label=job.name)
-    except (HerdrCliError, OSError) as e:
-        return RunOutcome(
-            state="failed",
-            run_id=run_id,
-            reason="pane_creation_failed",
-            error=str(e),
-            branch=branch,
-        )
-
-    try:
-        reaped_stale_agent = _start_agent_reaping_stale_collision(
-            client, job, pane_id=pane_id, agent_name=agent_name
-        )
-    except (HerdrCliError, OSError, ValueError) as e:
-        # Our pane, dead run: leave nothing behind to wedge later ticks on agent_name_live
-        # (docs/failure-reaping.md §3.1).
-        _capture_visible_tail(
-            client, agent_name, reports_dir=report_path.parent, run_id=run_id
-        )
-        _close_run_pane(client, job_name=job.name, pane_id=pane_id)
-        diagnosis = _best_effort_tmp_diagnosis(report_path.parent, run_id)
-        return RunOutcome(
-            state="failed",
-            run_id=run_id,
-            reason="tmp_full"
-            if diagnosis and diagnosis.get("tmp_full")
-            else "agent_start_failed",
-            error=str(e),
-            pane_id=pane_id,
-            branch=branch,
-            diagnosis=diagnosis,
-        )
-
-    # The prompt must not race the TUI's own startup (see _wait_for_agent_ready): reuse
-    # start_timeout_ms as the readiness bound since both describe "how long agent startup
-    # may take". All poll errors are handled inside the wait, so nothing escapes this call.
-    ready, last_poll_error = _wait_for_agent_ready(
-        client, agent_name, timeout_s=job.start_timeout_ms / 1000
-    )
-    if not ready:
-        error = (
-            f"agent {agent_name} did not report interactive_ready within "
-            f"{job.start_timeout_ms}ms of start"
-        )
-        if last_poll_error:
-            error = f"{error}; last poll error: {last_poll_error}"
-        _capture_visible_tail(
-            client, agent_name, reports_dir=report_path.parent, run_id=run_id
-        )
-        _close_run_pane(client, job_name=job.name, pane_id=pane_id)
-        diagnosis = _best_effort_tmp_diagnosis(report_path.parent, run_id)
-        return RunOutcome(
-            state="failed",
-            run_id=run_id,
-            reason="tmp_full"
-            if diagnosis and diagnosis.get("tmp_full")
-            else "agent_not_interactive",
-            error=error,
-            agent_name=agent_name,
-            pane_id=pane_id,
-            branch=branch,
-            diagnosis=diagnosis,
-            reaped_stale_agent=reaped_stale_agent,
-        )
-
-    end = prompt_agent(
+    place: NewTab | NewWorktree
+    if placement is not None:
+        place = NewTab(placement.workdir, agent_name)
+    elif job.workspace == "worktree":
+        place = NewWorktree(job.repo, branch or "", job.base, job.name)
+    else:
+        place = NewTab(job.repo, job.name)
+    end = run_agent(
         client,
-        job=job,
-        job_name=job.name,
-        target=agent_name,
-        prompt=prompt,
-        report_path=report_path,
-        run_id=run_id,
+        AgentTask(
+            job=job,
+            name=agent_name,
+            place=place,
+            prompt=prompt,
+            proof_path=report_path,
+            tail_id=run_id,
+            timeout_ms=job.timeout_ms,
+            nudge=True,
+            # A root-mode job's tab sits in the ambient workspace, so a finished run's
+            # pane is never closed by code.
+            keep_pane="for_a_person" if owns_pane else "once_settled",
+        ),
     )
+
+    if end.kind == "no_pane":
+        return RunOutcome(
+            state="failed",
+            run_id=run_id,
+            reason=end.reason,
+            error=end.error,
+            branch=branch,
+        )
+    if end.kind in ("start_failed", "not_ready"):
+        tmp_full = bool(end.tmp and end.tmp.get("tmp_full"))
+        reason = "tmp_full" if tmp_full else end.reason
+        if end.kind == "start_failed":
+            return RunOutcome(
+                state="failed",
+                run_id=run_id,
+                reason=reason,
+                error=end.error,
+                pane_id=end.pane_id,
+                branch=branch,
+                diagnosis=end.tmp,
+            )
+        return RunOutcome(
+            state="failed",
+            run_id=run_id,
+            reason=reason,
+            error=not_ready_message(agent_name, job.start_timeout_ms, end.error),
+            agent_name=agent_name,
+            pane_id=end.pane_id,
+            branch=branch,
+            diagnosis=end.tmp,
+            reaped_stale_agent=end.reaped_stale_agent,
+        )
     if end.status is None and end.kind != "unsettled":
-        # The prompt never settled: close our pane now, or every later tick skips this job
-        # while herdr still reports the agent live (docs/failure-reaping.md §1).
-        _close_run_pane(client, job_name=job.name, pane_id=pane_id)
+        # The prompt never settled: rejected, or stopped at a quota wall.
         return RunOutcome(
             state="failed",
             run_id=run_id,
             reason=end.reason,
             error=end.error,
             agent_name=agent_name,
-            pane_id=pane_id,
+            pane_id=end.pane_id,
             branch=branch,
-            reaped_stale_agent=reaped_stale_agent,
+            reaped_stale_agent=end.reaped_stale_agent,
         )
 
     settled_status = end.status
@@ -491,32 +458,26 @@ def execute_run(
     common: _CommonOutcomeFields = {
         "run_id": run_id,
         "agent_name": agent_name,
-        "pane_id": pane_id,
+        "pane_id": end.pane_id,
         "branch": branch,
         "final_agent_status": settled_status,
         "report_written": report_written,
         "report_bytes": report_bytes,
         "report_path": str(report_path) if report_written else None,
         "duration_seconds": (datetime.now(UTC) - started_at).total_seconds(),
-        "reaped_stale_agent": reaped_stale_agent,
+        "reaped_stale_agent": end.reaped_stale_agent,
     }
 
     if settled_status == AGENT_STATUS_BLOCKED:
         # A quota wall lets routine_flow's same-tick fallback fire. Without a marker the
         # pane stays open for inspection.
         if end.kind == "quota":
-            blocked_session_id = None
-            if owns_pane:
-                # Root-mode panes are never auto-closed; for our own pane capture the resume
-                # handle before closing, or the next run's agent_start hits agent_name_taken.
-                blocked_session_id = _capture_session_id(client, agent_name)
-                _close_run_pane(client, job_name=job.name, pane_id=pane_id)
             return RunOutcome(
                 state="failed",
                 reason=end.reason,
                 error=end.error,
                 visible_tail=end.tail,
-                session_id=blocked_session_id,
+                session_id=end.session_id,
                 **common,
             )
         return RunOutcome(
@@ -531,63 +492,12 @@ def execute_run(
 
     if end.kind == "unsettled":
         # "working" here means agent_prompt_wait's --wait settled on something that isn't a
-        # completion signal — treat as interrupted/unclear rather than success, and close our
-        # pane: herdr still classifies the agent as live, so leaving it behind wedges the job
-        # exactly like the prompt-failed path (docs/failure-reaping.md §3.1). Capture a
-        # diagnostic tail via visible source before close (issue 033).
-        _capture_visible_tail(
-            client, agent_name, reports_dir=report_path.parent, run_id=run_id
-        )
-        _close_run_pane(client, job_name=job.name, pane_id=pane_id)
+        # completion signal — treat as interrupted/unclear rather than success.
         return RunOutcome(state="failed", reason=end.reason, **common)
 
-    # What is left is a settled idle/done agent. Before closing our pane (issue
-    # 032): a settle with no report, or an empty one, gets exactly one bounded follow-up
-    # prompt to the same still-open agent asking it to write the summary it skipped — real Pi
-    # history showed this is usually a free-tier model dropping the prompt's last step, not a
-    # job failure. This must happen before _close_run_pane below (worktree mode) or the agent
-    # would no longer be reachable; root-mode jobs never close their pane either way, so the
-    # nudge applies identically there. Not on a quota wall: the model cannot answer.
-    nudged = False
-    if (not report_written or report_bytes == 0) and end.kind != "quota":
-        nudged = True
-        try:
-            _attempt_report_nudge(
-                client,
-                target=agent_name,
-                report_path=report_path,
-                agent_kind=job.agent_kind,
-            )
-        except (HerdrCliError, OSError) as e:
-            # Never loop: any nudge failure/timeout falls straight through to the existing
-            # no_report path below, exactly as if the nudge had never been attempted.
-            log.warning("%s: no_report nudge failed: %s", job.name, e)
-        report_written = report_path.exists()
-        report_bytes = report_path.stat().st_size if report_written else 0
-        common["report_written"] = report_written
-        common["report_bytes"] = report_bytes
-        common["report_path"] = str(report_path) if report_written else None
-        # The nudge can itself take real wall-clock time (up to NUDGE_TIMEOUT_MS); reflect
-        # it in the recorded duration rather than the pre-nudge snapshot taken above.
-        common["duration_seconds"] = (datetime.now(UTC) - started_at).total_seconds()
-
-    # Bounded visible-tail capture (issue 011): placed after the nudge so the tail
-    # reflects the nudge's final screen if the nudge ran, matching spec v2 L33. A matched
-    # settle scan already persisted its own last read as the tail, so skip the extra read.
-    if not end.tail:
-        _capture_visible_tail(
-            client, agent_name, reports_dir=report_path.parent, run_id=run_id
-        )
-
-    # Pane-lifecycle v2: close our own pane now instead of leaving it for the next run's
-    # stale-pane reap (root-mode jobs share the ambient workspace and are never auto-closed,
-    # same guard as the pre-run reap above; skip capturing a session id too, since there's
-    # nothing to resume-and-inspect for a pane that's never closed). Session id is captured
-    # before closing since a closed pane's agent record won't answer `agent get` afterwards.
-    session_id: str | None = None
-    if owns_pane:
-        session_id = _capture_session_id(client, agent_name)
-        _close_run_pane(client, job_name=job.name, pane_id=pane_id)
+    # What is left is a settled idle/done agent.
+    session_id = end.session_id
+    nudged = end.nudged
 
     # An agent can push unsigned commits however the clone is configured (`git -c
     # commit.gpgsign=false` overrides it — PR #140), and the rulesets then block the merge.

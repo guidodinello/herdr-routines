@@ -26,7 +26,7 @@ def tmp_history_path(tmp_path: Path) -> Path:
 # Hermetic /tmp diagnosis (issue 038)
 # ---------------------------------------------------------------------------
 
-# `execute_run` consults the real filesystem (`df -h /tmp`, issue 027) to decide
+# `agent_run` consults the real filesystem (`df -h /tmp`, issue 027) to decide
 # whether to report `tmp_full` instead of the underlying failure reason.  Left
 # unstubbed that made six tests pass on CI — where runners have free disk — and
 # fail on any host at >=95%.  Shape matches `agent_run.diagnose_tmp`'s return.
@@ -51,7 +51,7 @@ def _no_opencode_background_drain(
     background state; the many HerdrClient-shaped fakes here answer none of the last two
     and opencode-kind jobs are common in them. Their subject is not the drain, so it
     settles instantly; the tests that are about it opt back in. Patched at both import
-    sites (`wait_loop` for the main wait, `runner` for the nudge)."""
+    sites (`wait_loop` for the main wait, `agent_run` for the nudge)."""
     if request.node.get_closest_marker("real_opencode_drain"):
         return
 
@@ -64,16 +64,16 @@ def _no_opencode_background_drain(
 
 @pytest.fixture(autouse=True)
 def _hermetic_tmp_diagnosis(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Pin `execute_run`'s /tmp diagnosis to a not-full host.
+    """Pin the /tmp diagnosis of a failed agent start to a not-full host.
 
     Autouse on purpose: the failure mode is a *new* test silently inheriting the
     host's disk state, so the default has to be hermetic rather than something each
     test remembers to opt into.  Patches `_best_effort_tmp_diagnosis` — the single
-    seam `execute_run` goes through — leaving `diagnose_tmp()`'s own unit tests,
+    seam `start_agent` goes through — leaving `diagnose_tmp()`'s own unit tests,
     which call it directly, untouched.
     """
     monkeypatch.setattr(
-        "herdr_routines.runner._best_effort_tmp_diagnosis",
+        "herdr_routines.agent_run._best_effort_tmp_diagnosis",
         lambda *_args, **_kwargs: dict(NOT_FULL_DIAGNOSIS),
     )
 
