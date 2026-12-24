@@ -21,12 +21,12 @@ from herdr_routines.auto_fix import (
     build_audit_fix_prompt,
     build_gate_worker_agent_name,
 )
-from herdr_routines.cli import _check_systemd_timeout
 from herdr_routines.config import AuditSpec, GateCheck, Job, RoutinesConfig
 from herdr_routines.findings import Finding, ledger_path, load_ledger
 from herdr_routines.herdr import HerdrCliError
 from herdr_routines.history import HistoryRecord, append, read_job
 from tests.dispatch_modules import patch_dispatch
+from tests.test_validate import unit_problems
 
 NOW = datetime(2026, 10, 12, 4, 0, 0, tzinfo=UTC)
 RUN_ID = "audit-type-health-20261012T040000Z"
@@ -333,17 +333,17 @@ def test_audit_dispatches_one_fix_worker_and_budgets_it(
     )
     # 2*10 + 60 + 50 + 100 = 230, + the 300 s margin = 530
     unit.write_text("[Service]\nTimeoutStartSec=530\n")
-    assert _check_systemd_timeout(RoutinesConfig(jobs=(skill_job,)), unit) == []
+    assert unit_problems(RoutinesConfig(jobs=(skill_job,)), unit) == []
     unit.write_text("[Service]\nTimeoutStartSec=529\n")
-    assert _check_systemd_timeout(RoutinesConfig(jobs=(skill_job,)), unit) != []
+    assert unit_problems(RoutinesConfig(jobs=(skill_job,)), unit) != []
 
     command_job = replace(
         skill_job, audit=AuditSpec(skill=None, command="true", timeout_ms=50_000)
     )
     unit.write_text("[Service]\nTimeoutStartSec=520\n")
-    assert _check_systemd_timeout(RoutinesConfig(jobs=(command_job,)), unit) == []
+    assert unit_problems(RoutinesConfig(jobs=(command_job,)), unit) == []
     unit.write_text("[Service]\nTimeoutStartSec=519\n")
-    assert _check_systemd_timeout(RoutinesConfig(jobs=(command_job,)), unit) != []
+    assert unit_problems(RoutinesConfig(jobs=(command_job,)), unit) != []
 
 
 # -- AC 4 ---------------------------------------------------------------------------
@@ -474,9 +474,9 @@ def test_audit_does_not_change_existing_job_dispatch(
     unit = tmp_path / "x.service"
     budgeted = replace(gated, start_timeout_ms=30_000, timeout_ms=100_000)
     unit.write_text("[Service]\nTimeoutStartSec=550\n")
-    assert _check_systemd_timeout(RoutinesConfig(jobs=(budgeted,)), unit) == []
+    assert unit_problems(RoutinesConfig(jobs=(budgeted,)), unit) == []
     unit.write_text("[Service]\nTimeoutStartSec=549\n")
-    assert _check_systemd_timeout(RoutinesConfig(jobs=(budgeted,)), unit) != []
+    assert unit_problems(RoutinesConfig(jobs=(budgeted,)), unit) != []
 
 
 # -- AC 7 ---------------------------------------------------------------------------

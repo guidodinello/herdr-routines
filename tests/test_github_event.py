@@ -57,6 +57,7 @@ from herdr_routines.tick import run_tick
 from tests.dispatch_modules import patch_dispatch
 from tests.fake_github import FakeGitHub, check, feedback, issue, pr
 from tests.gh_wire import GhWire, Json, read_wire, wire_check
+from tests.test_validate import unit_problems
 
 SPEC_PATH = (
     Path(__file__).resolve().parent.parent
@@ -728,7 +729,6 @@ def test_github_event_history_example_and_timeout_docs(
     """AC 7: `history.jsonl` carries the new `extra` keys, the shipped
     `deploy/jobs.example.yaml` sample validates, and the cli systemd-timeout
     worst case covers poll time plus workers."""
-    from herdr_routines import cli
     from herdr_routines.config_file import ConfigError, load_config
     from herdr_routines.history import HistoryRecord
 
@@ -787,7 +787,7 @@ def test_github_event_history_example_and_timeout_docs(
     def _flagged(job: Job, timeout_s: int) -> bool:
         unit = tmp_path / f"unit-{timeout_s}.service"
         unit.write_text(f"[Service]\nTimeoutStartSec={timeout_s}\n")
-        return bool(cli._check_systemd_timeout(RoutinesConfig(jobs=(job,)), unit))
+        return bool(unit_problems(RoutinesConfig(jobs=(job,)), unit))
 
     repo = tmp_path / "repo"
     base_job = _make_event_job(repo)

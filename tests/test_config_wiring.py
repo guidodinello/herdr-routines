@@ -1,7 +1,7 @@
 """Every config field is read by the code it configures, not only parsed and validated.
 
 The audit of 2026-10-23 found `tmp_hygiene:` loaded, validated and tested, with nothing
-outside config.py ever reading it (fixed in #218). A text grep for `.tmp_hygiene` did not
+outside the config module ever reading it (fixed in #218). A text grep for `.tmp_hygiene` did not
 catch it: the module import `herdr_routines.tmp_hygiene` matched. This walks src/ with
 `ast` and counts only real attribute reads.
 
@@ -13,15 +13,18 @@ unwired block looks.
 
 import ast
 import dataclasses
+import inspect
 from pathlib import Path
 
-from herdr_routines import config
+from herdr_routines import config, config_file
 
 SRC = Path(config.__file__).resolve().parent
 PACKAGE = SRC.name
+# A read in these is the job types' or the loader's own, not a use of the setting.
+DECLARING = {Path(inspect.getfile(module)).name for module in (config, config_file)}
 
 # Fields read through an accessor defined in config.py: the accessor must be called
-# outside config.py instead. These raise JobInvariantError when the kind's required field
+# outside config.py and config_file.py instead. These raise JobInvariantError when the kind's required field
 # is missing, so production code calls them rather than reading the field directly.
 ACCESSORS: dict[tuple[str, str], str] = {
     ("Job", "audit"): "require_audit",
@@ -75,7 +78,7 @@ def _reads_in(tree: ast.AST) -> set[str]:
 def _attribute_reads() -> set[str]:
     reads: set[str] = set()
     for path in SRC.rglob("*.py"):
-        if path.name != "config.py":
+        if path.name not in DECLARING:
             reads |= _reads_in(ast.parse(path.read_text(), filename=str(path)))
     return reads
 
@@ -93,7 +96,7 @@ def _config_fields() -> list[tuple[str, str]]:
     ]
 
 
-def test_every_config_field_is_read_outside_config_py() -> None:
+def test_every_config_field_is_read_outside_the_config_modules() -> None:
     reads = _attribute_reads()
     fields = _config_fields()
     assert ("RoutinesConfig", "tmp_hygiene") in fields  # discovery found the classes
@@ -105,7 +108,7 @@ def test_every_config_field_is_read_outside_config_py() -> None:
         and ACCESSORS.get((owner, name), name) not in reads
     ]
     assert not unread, (
-        f"config fields parsed but never read outside config.py: {unread}"
+        f"config fields parsed but never read outside {sorted(DECLARING)}: {unread}"
     )
 
 

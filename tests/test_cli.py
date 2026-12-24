@@ -1,8 +1,7 @@
-"""Tests for the CLI's own validation logic (not the full argparse plumbing — see
-docs/plan-v1.md §7). Covers _check_systemd_timeout (the TimeoutStartSec trap described in
-docs/plan-v1.md §3), _cmd_validate's repo/.git check for workspace:worktree jobs, and
-_cmd_tick's exit code (must go non-zero when a job's run genuinely fails, so systemd marks the
-unit "failed" rather than always reporting success).
+"""Tests for the CLI's commands (not the full argparse plumbing — see docs/plan-v1.md §7).
+Covers what `validate` prints and returns (its rules are in test_validate.py) and `tick`'s
+exit code (must go non-zero when a job's run genuinely fails, so systemd marks the unit
+"failed" rather than always reporting success).
 """
 
 import argparse
@@ -12,15 +11,13 @@ import re
 import sys
 import time
 from collections.abc import Callable
-from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
 from herdr_routines import cli, tick
-from herdr_routines.cli import _check_systemd_timeout, _cmd_validate, default_log_path
-from herdr_routines.config import GateCheck, Job, RoutinesConfig
+from herdr_routines.cli import default_log_path
 from herdr_routines.github import GitHubError
 from herdr_routines.history import HistoryRecord, append, rolled_path
 from herdr_routines.runner import RunOutcome
@@ -29,149 +26,6 @@ from tests.dispatch_modules import patch_dispatch
 from tests.fake_github import FakeGitHub
 from tests.test_review_scan import ReviewGh, _already_posted, _pr
 from tests.test_scheduled import event_job_yaml
-
-
-def make_job(tmp_path: Path, timeout_ms: int, name: str = "a") -> Job:
-    return Job(
-        name=name,
-        enabled=True,
-        cron="0 3 * * *",
-        repo=tmp_path,
-        workspace="worktree",
-        base="main",
-        agent_kind="claude",
-        model=None,
-        prompt="",
-        timeout_ms=timeout_ms,
-        start_timeout_ms=30_000,
-        catch_up_minutes=120,
-        timezone="UTC",
-        on_missed="log",
-    )
-
-
-def test_missing_unit_file_is_skipped_silently(tmp_path: Path) -> None:
-    config = RoutinesConfig(jobs=(make_job(tmp_path, 1000),))
-    assert _check_systemd_timeout(config, tmp_path / "does-not-exist.service") == []
-
-
-def test_no_jobs_skips_the_check_even_if_unit_exists(tmp_path: Path) -> None:
-    unit = tmp_path / "x.service"
-    unit.write_text("[Service]\nTimeoutStartSec=infinity\n")
-    assert _check_systemd_timeout(RoutinesConfig(jobs=()), unit) == []
-
-
-def test_infinity_is_flagged_even_when_a_comment_mentions_infinity(
-    tmp_path: Path,
-) -> None:
-    """Regression: an explanatory comment saying '# ...TimeoutStartSec=infinity is a trap...'
-    must not itself be treated as the directive (real bug hit while writing the actual unit
-    file shipped in deploy/systemd/)."""
-    unit = tmp_path / "x.service"
-    unit.write_text(
-        "[Service]\n"
-        "# the naive choice is TimeoutStartSec=infinity but that's a trap\n"
-        "TimeoutStartSec=3030\n"
-    )
-    config = RoutinesConfig(jobs=(make_job(tmp_path, 2_700_000),))
-    assert _check_systemd_timeout(config, unit) == []
-
-
-def test_actual_infinity_directive_is_flagged(tmp_path: Path) -> None:
-    unit = tmp_path / "x.service"
-    unit.write_text("[Service]\nTimeoutStartSec=infinity\n")
-    config = RoutinesConfig(jobs=(make_job(tmp_path, 1000),))
-    problems = _check_systemd_timeout(config, unit)
-    assert len(problems) == 1
-    assert "infinity" in problems[0]
-
-
-def test_too_small_timeout_is_flagged(tmp_path: Path) -> None:
-    unit = tmp_path / "x.service"
-    unit.write_text("[Service]\nTimeoutStartSec=100\n")
-    config = RoutinesConfig(
-        jobs=(make_job(tmp_path, 2_700_000),)
-    )  # (2700s + 30s start) + 300s margin = 3030s
-    problems = _check_systemd_timeout(config, unit)
-    assert len(problems) == 1
-    assert "3030" in problems[0]
-
-
-def test_sufficient_timeout_passes(tmp_path: Path) -> None:
-    unit = tmp_path / "x.service"
-    unit.write_text("[Service]\nTimeoutStartSec=3030\n")
-    config = RoutinesConfig(jobs=(make_job(tmp_path, 2_700_000),))
-    assert _check_systemd_timeout(config, unit) == []
-
-
-def test_sums_timeouts_across_enabled_jobs(tmp_path: Path) -> None:
-    """A tick can run every due job sequentially in one invocation, so the required
-    TimeoutStartSec is the sum across jobs, not just the largest one."""
-    unit = tmp_path / "x.service"
-    unit.write_text("[Service]\nTimeoutStartSec=1420\n")
-    config = RoutinesConfig(
-        jobs=(make_job(tmp_path, 60_000, "small"), make_job(tmp_path, 1_000_000, "big"))
-    )
-    # small: 60s + 30s start = 90s; big: 1000s + 30s start = 1030s; sum = 1120s + 300s = 1420s
-    assert _check_systemd_timeout(config, unit) == []
-
-
-def test_auto_fix_job_counts_max_prs_per_tick_worst_case(tmp_path: Path) -> None:
-    """A gated tick dispatches up to max_workers_per_tick fix workers sequentially,
-    each bounded by timeout_ms plus the job start timeout — the systemd
-    check must budget for that, not just the job's own timeout_ms."""
-    unit = tmp_path / "x.service"
-    af_job = replace(
-        make_job(tmp_path, 60_000, "afix"),  # job.timeout_ms = 60s
-        checks=(GateCheck(kind="pr_health"),),
-        target="pr",
-        max_workers_per_tick=3,
-        kind="gated",
-    )
-    config = RoutinesConfig(jobs=(af_job,))
-    # pr-target: 30s start + 60s gate_slop + 120s pr_health timeout + 3*60s workers
-    # + 3*120s workers re-run checks = 750s + 300s margin = 1050s
-    unit.write_text("[Service]\nTimeoutStartSec=1050\n")
-    assert _check_systemd_timeout(config, unit) == []
-
-    unit.write_text("[Service]\nTimeoutStartSec=500\n")
-    problems = _check_systemd_timeout(config, unit)
-    assert len(problems) == 1
-    assert "1050" in problems[0]
-
-
-def test_systemd_timeout_skips_pipeline_job(tmp_path: Path) -> None:
-    """kind: pipeline never runs in the tick process (issue 026) — a large default
-    timeout_ms must not inflate the required TimeoutStartSec."""
-    unit = tmp_path / "x.service"
-    unit.write_text("[Service]\nTimeoutStartSec=90\n")
-    pipeline_job = replace(
-        make_job(tmp_path, 25_200_000, "nightly-pipeline"),  # would dominate if counted
-        kind="pipeline",
-        catch_up_minutes=0,
-        deadline_ms=25_200_000,
-        prompt_file="docs/pipeline/orchestrator-prompt.md",
-    )
-    plain_job = make_job(
-        tmp_path, 60_000, "small"
-    )  # 60s + 30s start = 90s + 300s margin
-    config = RoutinesConfig(jobs=(pipeline_job, plain_job))
-    unit.write_text("[Service]\nTimeoutStartSec=390\n")
-    assert _check_systemd_timeout(config, unit) == []
-
-    unit.write_text("[Service]\nTimeoutStartSec=100\n")
-    problems = _check_systemd_timeout(config, unit)
-    assert len(problems) == 1
-    assert "390" in problems[0]
-
-
-def test_missing_directive_is_flagged(tmp_path: Path) -> None:
-    unit = tmp_path / "x.service"
-    unit.write_text("[Service]\nExecStart=/bin/true\n")
-    config = RoutinesConfig(jobs=(make_job(tmp_path, 1000),))
-    problems = _check_systemd_timeout(config, unit)
-    assert len(problems) == 1
-    assert "no TimeoutStartSec" in problems[0]
 
 
 def test_default_log_path_honors_state_dir_env_var(
@@ -190,10 +44,9 @@ def test_default_log_path_falls_back_to_local_state_home(
     )
 
 
-def _validate_args(config_path: Path, tmp_path: Path) -> argparse.Namespace:
-    return argparse.Namespace(
-        config=config_path, systemd_unit=tmp_path / "does-not-exist.service"
-    )
+def _validate_argv(config_path: Path, tmp_path: Path) -> list[str]:
+    unit = tmp_path / "does-not-exist.service"
+    return ["--config", str(config_path), "validate", "--systemd-unit", str(unit)]
 
 
 def _write_worktree_job_config(tmp_path: Path, repo: Path) -> Path:
@@ -207,42 +60,6 @@ def _write_worktree_job_config(tmp_path: Path, repo: Path) -> Path:
         f"    workspace: worktree\n"
     )
     return config_path
-
-
-def test_validate_accepts_a_plain_clone_as_worktree_repo(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """Regression: `herdr worktree create --cwd <repo>` creates a *new* linked worktree
-    elsewhere from `repo` — confirmed empirically against a live herdr server — so `repo` does
-    not need to already be one itself. A plain clone's `.git` is a directory, not a file."""
-    repo = tmp_path / "repo"
-    (repo / ".git").mkdir(parents=True)
-    config_path = _write_worktree_job_config(tmp_path, repo)
-    assert _cmd_validate(_validate_args(config_path, tmp_path)) == 0
-    assert "not a git repository" not in capsys.readouterr().err
-
-
-def test_validate_accepts_an_already_linked_worktree_as_worktree_repo(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """The previously-only-accepted shape must keep working: a linked worktree's `.git` is a
-    file (a pointer to the real gitdir), not a directory."""
-    repo = tmp_path / "repo"
-    repo.mkdir(parents=True)
-    (repo / ".git").write_text("gitdir: /elsewhere/.git/worktrees/repo\n")
-    config_path = _write_worktree_job_config(tmp_path, repo)
-    assert _cmd_validate(_validate_args(config_path, tmp_path)) == 0
-    assert "not a git repository" not in capsys.readouterr().err
-
-
-def test_validate_rejects_a_worktree_repo_with_no_git_at_all(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    repo = tmp_path / "repo"
-    repo.mkdir(parents=True)
-    config_path = _write_worktree_job_config(tmp_path, repo)
-    assert _cmd_validate(_validate_args(config_path, tmp_path)) == 1
-    assert "not a git repository" in capsys.readouterr().err
 
 
 def _prepare_tick_cli(
@@ -299,228 +116,6 @@ def test_main_configures_logging_before_parsing_args(
     assert calls == [(tmp_path / "herdr-routines.log", sys.stderr)]
 
 
-def test_validate_warns_when_prompt_never_writes_the_report(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """Live on the Pi (2026-08-23): a job whose prompt never mentions $ROUTINE_REPORT ran
-    green through the whole pipeline and still failed with no_report — validate must flag
-    that up front instead."""
-    repo = tmp_path / "repo"
-    (repo / ".git").mkdir(parents=True)
-    config_path = tmp_path / "jobs.yaml"
-    config_path.write_text(
-        f"version: 1\n"
-        f"jobs:\n"
-        f"  - name: a\n"
-        f"    cron: '0 3 * * *'\n"
-        f"    repo: {repo}\n"
-        f"    workspace: worktree\n"
-        f"    prompt: Review the oldest PR and stop.\n"
-    )
-    assert _cmd_validate(_validate_args(config_path, tmp_path)) == 0
-    assert "$ROUTINE_REPORT" in capsys.readouterr().err
-
-
-def test_validate_stays_silent_when_prompt_targets_the_report(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    repo = tmp_path / "repo"
-    (repo / ".git").mkdir(parents=True)
-    config_path = tmp_path / "jobs.yaml"
-    config_path.write_text(
-        f"version: 1\n"
-        f"jobs:\n"
-        f"  - name: a\n"
-        f"    cron: '0 3 * * *'\n"
-        f"    repo: {repo}\n"
-        f"    workspace: worktree\n"
-        f"    prompt: Write your findings to $ROUTINE_REPORT.\n"
-    )
-    assert _cmd_validate(_validate_args(config_path, tmp_path)) == 0
-    assert "$ROUTINE_REPORT" not in capsys.readouterr().err
-
-
-def test_validate_pipeline_job_suppresses_report_warning(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """A kind: pipeline job's prompt lives in prompt_file, not the inline `prompt` field
-    (which is legitimately empty) — the $ROUTINE_REPORT warning must not fire for it."""
-    repo = tmp_path / "repo"
-    (repo / ".git").mkdir(parents=True)
-    (repo / "orchestrator-prompt.md").write_text("do the thing\n")
-    config_path = tmp_path / "jobs.yaml"
-    config_path.write_text(
-        f"version: 1\n"
-        f"jobs:\n"
-        f"  - name: nightly-pipeline\n"
-        f"    cron: '0 2 * * *'\n"
-        f"    repo: {repo}\n"
-        f"    kind: pipeline\n"
-        f"    prompt_file: orchestrator-prompt.md\n"
-        f"    deadline_ms: 25200000\n"
-    )
-    assert _cmd_validate(_validate_args(config_path, tmp_path)) == 0
-    err = capsys.readouterr().err
-    assert "$ROUTINE_REPORT" not in err
-    assert "prompt is empty" not in err
-
-
-def test_validate_pipeline_workspace_na_repo_is_clone(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """validate treats `workspace` as N/A for kind: pipeline and always checks `repo` as
-    a plain git clone (the parent the orchestrator branches its own worktree from),
-    regardless of the (unused, possibly defaults.yaml-inherited) workspace value."""
-    repo = tmp_path / "repo"  # deliberately NOT a git repo
-    repo.mkdir()
-    config_path = tmp_path / "jobs.yaml"
-    config_path.write_text(
-        f"version: 1\n"
-        f"jobs:\n"
-        f"  - name: nightly-pipeline\n"
-        f"    cron: '0 2 * * *'\n"
-        f"    repo: {repo}\n"
-        f"    kind: pipeline\n"
-        f"    prompt_file: orchestrator-prompt.md\n"
-        f"    deadline_ms: 25200000\n"
-    )
-    assert _cmd_validate(_validate_args(config_path, tmp_path)) == 1
-    assert "not a git repository" in capsys.readouterr().err
-
-
-def test_validate_pipeline_missing_prompt_file_is_flagged(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    repo = tmp_path / "repo"
-    (repo / ".git").mkdir(parents=True)
-    config_path = tmp_path / "jobs.yaml"
-    config_path.write_text(
-        f"version: 1\n"
-        f"jobs:\n"
-        f"  - name: nightly-pipeline\n"
-        f"    cron: '0 2 * * *'\n"
-        f"    repo: {repo}\n"
-        f"    kind: pipeline\n"
-        f"    prompt_file: does-not-exist.md\n"
-        f"    deadline_ms: 25200000\n"
-    )
-    assert _cmd_validate(_validate_args(config_path, tmp_path)) == 1
-    assert "prompt_file does not exist" in capsys.readouterr().err
-
-
-def test_validate_does_not_warn_for_disabled_job_missing_report(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """Blocking review finding on PR #18: the $ROUTINE_REPORT warning must not fire for
-    disabled jobs — disabling is the natural mitigation for a known-broken prompt."""
-    repo = tmp_path / "repo"
-    (repo / ".git").mkdir(parents=True)
-    config_path = tmp_path / "jobs.yaml"
-    config_path.write_text(
-        f"version: 1\n"
-        f"jobs:\n"
-        f"  - name: a\n"
-        f"    cron: '0 3 * * *'\n"
-        f"    repo: {repo}\n"
-        f"    workspace: worktree\n"
-        f"    enabled: false\n"
-        f"    prompt: Review the oldest PR and stop.\n"
-    )
-    assert _cmd_validate(_validate_args(config_path, tmp_path)) == 0
-    assert "$ROUTINE_REPORT" not in capsys.readouterr().err
-
-
-def test_validate_empty_prompt_gets_distinct_warning(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """Non-blocking finding on PR #18: an omitted/empty prompt defaults to "" (config.py:87)
-    and fails earlier as agent_prompt_failed, so the misdiagnosis as no_report is fixed."""
-    repo = tmp_path / "repo"
-    (repo / ".git").mkdir(parents=True)
-    config_path = tmp_path / "jobs.yaml"
-    # Omit prompt entirely -> defaults to "" via config.py:_JOB_DEFAULTS.
-    config_path.write_text(
-        f"version: 1\n"
-        f"jobs:\n"
-        f"  - name: a\n"
-        f"    cron: '0 3 * * *'\n"
-        f"    repo: {repo}\n"
-        f"    workspace: worktree\n"
-    )
-    assert _cmd_validate(_validate_args(config_path, tmp_path)) == 0
-    err = capsys.readouterr().err
-    assert "$ROUTINE_REPORT" in err
-    assert "prompt is empty" in err
-    assert "no_report" not in err
-
-
-def test_validate_whitespace_prompt_gets_empty_warning(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    repo = tmp_path / "repo"
-    (repo / ".git").mkdir(parents=True)
-    config_path = tmp_path / "jobs.yaml"
-    config_path.write_text(
-        f"version: 1\n"
-        f"jobs:\n"
-        f"  - name: a\n"
-        f"    cron: '0 3 * * *'\n"
-        f"    repo: {repo}\n"
-        f"    workspace: worktree\n"
-        f'    prompt: "   "\n'
-    )
-    assert _cmd_validate(_validate_args(config_path, tmp_path)) == 0
-    err = capsys.readouterr().err
-    assert "prompt is empty" in err
-
-
-def test_validate_disabled_empty_prompt_stays_silent(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    repo = tmp_path / "repo"
-    (repo / ".git").mkdir(parents=True)
-    config_path = tmp_path / "jobs.yaml"
-    config_path.write_text(
-        f"version: 1\n"
-        f"jobs:\n"
-        f"  - name: a\n"
-        f"    cron: '0 3 * * *'\n"
-        f"    repo: {repo}\n"
-        f"    workspace: worktree\n"
-        f"    enabled: false\n"
-    )
-    assert _cmd_validate(_validate_args(config_path, tmp_path)) == 0
-    assert "$ROUTINE_REPORT" not in capsys.readouterr().err
-
-
-def test_validate_gated_job_with_empty_prompt_stays_silent(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """A gated job dispatches fix workers with the built-in prompt template and never
-    writes $ROUTINE_REPORT (it writes per-PR reports), so an empty prompt is legitimate —
-    validate must not warn about it."""
-    repo = tmp_path / "repo"
-    (repo / ".git").mkdir(parents=True)
-    config_path = tmp_path / "jobs.yaml"
-    config_path.write_text(
-        f"version: 1\n"
-        f"jobs:\n"
-        f"  - name: babysit-prs\n"
-        f"    cron: '*/10 * * * *'\n"
-        f"    repo: {repo}\n"
-        f"    workspace: worktree\n"
-        f"    kind: gated\n"
-        f"    checks:\n"
-        f"      - pr_health:\n"
-        f"    max_workers_per_tick: 3\n"
-        f"    max_attempts_per_target: 3\n"
-    )
-    assert _cmd_validate(_validate_args(config_path, tmp_path)) == 0
-    err = capsys.readouterr().err
-    assert "prompt is empty" not in err
-    assert "$ROUTINE_REPORT" not in err
-
-
 # -- jobs.d directory layout CLI tests (spec 20260831T012350Z) ------------------------------------
 
 
@@ -562,11 +157,7 @@ def test_cli_validate_scheduled_ps_history_directory_layout(
     )
 
     # validate works against directory layout
-    args = argparse.Namespace(
-        config=jobs_dir,
-        systemd_unit=tmp_path / "does-not-exist.service",
-    )
-    assert _cmd_validate(args) == 0
+    assert cli.main(_validate_argv(jobs_dir, tmp_path)) == 0
     out = capsys.readouterr()
     assert "ok: 1 job(s) valid" in out.out
 
@@ -597,42 +188,6 @@ def test_cli_validate_scheduled_ps_history_directory_layout(
 
 
 # -- repository: <url> validation (issue 016) -------------------------------------------
-
-
-def test_repo_url_validate_skips_existence(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """repository jobs skip repo.exists()/.git hard errors in validate, warn instead."""
-    monkeypatch.setenv("HERDR_PLUGIN_STATE_DIR", str(tmp_path / "state"))
-    jobs_dir = tmp_path / "jobs.d"
-    jobs_dir.mkdir()
-    (jobs_dir / "repo-job.yaml").write_text(
-        "name: repo-job\ncron: '0 3 * * *'\nrepository: https://github.com/org/repo.git\n"
-    )
-    # Run validate via _cmd_validate's logic directly
-    from herdr_routines.config_file import load_config
-
-    config = load_config(jobs_dir)
-    job = config.job("repo-job")
-    assert job is not None
-    assert job.repository is not None
-    # repo path doesn't exist on disk but validate should NOT error for repository jobs
-    assert not job.repo.exists()
-    # The validate function should produce a warning, not an error for repository jobs
-    # We test the logic by checking the validate path
-    problems: list[str] = []
-    warnings: list[str] = []
-    for j in config.jobs:
-        if j.repository is not None:
-            if not j.repo.exists():
-                warnings.append(f"{j.name}: repository job not yet cloned: {j.repo}")
-        else:
-            if not j.repo.exists():
-                problems.append(f"{j.name}: repo path does not exist: {j.repo}")
-    # Repository job should produce a warning, not a problem
-    assert len(problems) == 0
-    assert len(warnings) == 1
-    assert "not yet cloned" in warnings[0]
 
 
 # -- kind: pipeline `run --run-id` (issue 026 AC #11) --------------------------------
@@ -739,8 +294,7 @@ def test_validate_rejects_model_for_unsupported_kind_as_error(
     (jobs_dir / "a.yaml").write_text(
         "name: a\ncron: '0 3 * * *'\nrepo: /repo/a\nagent_kind: gemini\nmodel: gemini-2.0\n"
     )
-    args = _validate_args(jobs_dir, tmp_path)
-    assert _cmd_validate(args) == 1
+    assert cli.main(_validate_argv(jobs_dir, tmp_path)) == 1
     captured = capsys.readouterr()
     assert "error:" in captured.err
     assert "warning:" not in captured.err or captured.err.index("error:") < (
@@ -910,39 +464,6 @@ def test_prune_history_uses_its_own_window_and_spares_the_live_file(
     assert "removed 2" in capsys.readouterr().out
     assert not old_roll.exists() and not recent_roll.exists()
     assert history_path.exists() and history_path.read_text() == ""
-
-
-def test_validate_warns_on_tiny_history_max_bytes(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """Acceptance 16: `history_max_bytes` below 1 MiB is a warning, not an error. It is legal
-    — it just rolls the log on essentially every tick, and `validate` is the only place anyone
-    would notice before wondering why the state dir is full of rolls. Same posture as the
-    `$ROUTINE_REPORT` warnings: stderr, exit code unchanged.
-
-    A value at or above 1 MiB must stay silent, or the warning is noise on every run — and
-    so must an unset threshold, which means no rotation at all.
-    """
-    config_path = tmp_path / "jobs.yaml"
-    args = _validate_args(config_path, tmp_path)
-
-    config_path.write_text(
-        "version: 1\nretention:\n  history_max_bytes: 4096\njobs: []\n"
-    )
-    assert _cmd_validate(args) == 0
-    err = capsys.readouterr().err
-    assert "warning:" in err
-    assert "history_max_bytes" in err
-
-    config_path.write_text(
-        "version: 1\nretention:\n  history_max_bytes: 1048576\njobs: []\n"
-    )
-    assert _cmd_validate(args) == 0
-    assert "history_max_bytes" not in capsys.readouterr().err
-
-    config_path.write_text("version: 1\nretention: {}\njobs: []\n")
-    assert _cmd_validate(args) == 0
-    assert "history_max_bytes" not in capsys.readouterr().err
 
 
 def test_pipeline_run_reads_trusted_review_authors_from_config(tmp_path: Path) -> None:
@@ -1474,63 +995,6 @@ def test_review_scan_truncated_modes_note(
     assert isinstance(data, list) and len(data) == 1
     assert "truncat" in captured.err.lower(), "the JSON path mirrors the note on stderr"
     assert "author" in captured.err
-
-
-def _validate_jobs_d(
-    tmp_path: Path, files: dict[str, str], capsys: pytest.CaptureFixture[str]
-) -> str:
-    tmp_path.mkdir(exist_ok=True)
-    jobs_dir = _make_jobs_d(tmp_path, files)
-    _cmd_validate(
-        argparse.Namespace(config=jobs_dir, systemd_unit=tmp_path / "x.service")
-    )
-    return capsys.readouterr().err
-
-
-def test_validate_warns_code_review_without_review_posted(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    repo = tmp_path / "repo"
-    (repo / ".git").mkdir(parents=True)
-    job = (
-        f"cron: '0 3 * * *'\nrepo: {repo}\n"
-        "prompt: run /code-review on the PR and write $ROUTINE_REPORT\n"
-    )
-    err = _validate_jobs_d(tmp_path / "w", {"a.yaml": "name: a\n" + job}, capsys)
-    assert "a: prompt runs /code-review but verify lacks review_posted" in err
-
-    err = _validate_jobs_d(
-        tmp_path / "ok",
-        {"a.yaml": "name: a\nverify: [review_posted]\n" + job},
-        capsys,
-    )
-    assert "review_posted" not in err
-
-
-def test_validate_warns_inherited_verify_on_non_routine_kind(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    repo = tmp_path / "repo"
-    (repo / ".git").mkdir(parents=True)
-    err = _validate_jobs_d(
-        tmp_path,
-        {
-            "defaults.yaml": "verify: [report_wellformed]\n",
-            "g.yaml": f"name: g\ncron: '0 3 * * *'\nrepo: {repo}\nkind: gated\n"
-            "checks:\n  - command: 'true'\n",
-            "r.yaml": "name: r\ncron: '0 3 * * *'\nkind: review\nselect: [author]\n",
-            "a.yaml": f"name: a\ncron: '0 3 * * *'\nrepo: {repo}\n"
-            "prompt: write $ROUTINE_REPORT\n",
-        },
-        capsys,
-    )
-    assert (
-        "g: inherits verify from defaults but kind gated does not honor it yet "
-        "(issue 071 phase A)"
-    ) in err
-    assert "a: inherits verify" not in err
-    # `kind: review` fixes its own gate, so the default is overridden, not warned about.
-    assert "r: inherits verify" not in err
 
 
 # -- status agrees with the tick (issue 108) ---------------------------------------------

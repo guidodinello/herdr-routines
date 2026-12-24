@@ -50,6 +50,7 @@ from tests.test_tick import (
     make_pipeline_job,
 )
 from tests.test_triggers import EVENT_CHECK, _event, _poll_returns
+from tests.test_validate import unit_problems
 
 TICK_INTERVAL = timedelta(minutes=5)
 REGISTER_AT = datetime(2026, 1, 1, 4, 59, tzinfo=UTC)
@@ -882,8 +883,6 @@ def test_validate_timeout_no_longer_multiplies_by_retry_attempts(
     a tick runs at most one attempt per job."""
     from dataclasses import replace
 
-    from herdr_routines.cli import _check_systemd_timeout
-
     job = replace(
         make_job(tmp_path, timeout_ms=60_000),
         retry_attempts=3,
@@ -893,13 +892,13 @@ def test_validate_timeout_no_longer_multiplies_by_retry_attempts(
     unit = tmp_path / "herdr-routines.service"
 
     unit.write_text("[Service]\nTimeoutStartSec=390\n")
-    assert _check_systemd_timeout(config, unit) == [], (
+    assert unit_problems(config, unit) == [], (
         "one attempt is 30s start + 60s run + 300s margin = 390s; retries run on "
         "later ticks and must not inflate this"
     )
 
     unit.write_text("[Service]\nTimeoutStartSec=389\n")
-    problems = _check_systemd_timeout(config, unit)
+    problems = unit_problems(config, unit)
     assert len(problems) == 1
     assert "390" in problems[0]
 

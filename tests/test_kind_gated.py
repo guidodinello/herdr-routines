@@ -290,13 +290,13 @@ jobs:
 def test_no_checks_is_not_none_outside_gated_job() -> None:
     """AC 7 supplement: grep src/herdr_routines/ for 'checks is not None' /
     'checks is None' — must only appear in _process_gated_job's two asserts
-    and config.py's checks-presence validation."""
+    and the checks-presence validation of config.py and config_file.py."""
     import re
 
     src_dir = Path(__file__).resolve().parent.parent / "src" / "herdr_routines"
     pattern = re.compile(r"checks is not None|checks is None")
 
-    allowed_files = {"tick.py", "config.py"}
+    allowed_files = {"tick.py", "config.py", "config_file.py"}
     allowed_contexts = {
         # tick.py: _process_gated_job's two asserts (intentional)
         "assert job.checks is not None",
@@ -309,8 +309,8 @@ def test_no_checks_is_not_none_outside_gated_job() -> None:
         for i, line in enumerate(py_file.read_text().splitlines(), 1):
             stripped = line.strip()
             if pattern.search(stripped) and stripped not in allowed_contexts:
-                # config.py: validation/parsing lines are allowed
-                if py_file.name == "config.py" and any(
+                # config.py, config_file.py: validation/parsing lines are allowed
+                if py_file.name in ("config.py", "config_file.py") and any(
                     kw in stripped
                     for kw in (
                         "checks_raw",

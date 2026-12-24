@@ -4,7 +4,7 @@ import types
 from pathlib import Path
 from typing import Union, get_args, get_origin, get_type_hints
 
-from herdr_routines import config, github, history, review_scan
+from herdr_routines import config, config_file, github, history, review_scan
 from herdr_routines.github import ReviewSelectMode
 
 
@@ -21,7 +21,7 @@ def _element(hint: object) -> object:
 
 def test_review_select_mode_literal_threads_from_config_to_history() -> None:
     assert get_args(ReviewSelectMode) == ("author", "review_requested")
-    assert config.VALID_REVIEW_SELECT == frozenset(get_args(ReviewSelectMode))
+    assert config_file.VALID_REVIEW_SELECT == frozenset(get_args(ReviewSelectMode))
 
     assert _element(get_type_hints(config.Job)["select"]) == ReviewSelectMode
     assert get_type_hints(github.ReviewPR)["mode"] == ReviewSelectMode
@@ -43,6 +43,7 @@ def test_review_select_mode_literal_threads_from_config_to_history() -> None:
     src = Path(inspect.getfile(config)).parent
     for name in (
         "config.py",
+        "config_file.py",
         "auto_fix.py",
         "github.py",
         "review_scan.py",
