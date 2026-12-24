@@ -1,7 +1,7 @@
 ---
 id: "105"
 title: "Gated jobs misreport outcomes, and a quota outage uses up a PR's fix attempts"
-status: in-progress
+status: done
 priority: high
 area: runner
 ---
@@ -44,3 +44,5 @@ workers and record how those runs ended differently from `runner`.
 ## Log
 
 - **2026-12-24**: filed from the architecture review of `b774ebb`.
+- **2026-12-24**: done. `runner.prompt_agent` classifies for all four callers. A quota wall costs no attempt (PR, event and base jobs) and the job starts no worker for 55 minutes, so a `*/30` cron does not wait 90. The per-tick cap counts workers started. Item 7 confirmed (a manual run that skipped a spent PR, or one with an unknown head, used up the cron occurrence) and fixed. Because a wall is a text match on the screen and costs nothing, two bounds hold a false one: the target goes to the back of the queue (PR and event flows, multi-target routines), and a streak of walls notifies again every 24 hours, naming the target and the marker.
+- **2026-12-24**: after the review of PR 343. The wait is a deferral, like `checkout_busy`: the dispatcher skips a scheduled gated run with `quota_wait`, one row per wait and trigger, and the occurrence and a pending retry stay owed. The base gate therefore runs no checks during the wait. A run a person asked for (`run`, `/job`) ignores the wait and always notifies when it hits the wall. A marker on a finished worker's screen only explains a failure: in the PR and event flows a worker whose settle gates all pass is `done`. The base flow has no settle gates, so there the marker wins.

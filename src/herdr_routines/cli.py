@@ -1229,6 +1229,7 @@ _RUN_REFUSAL_TEXT: Final[dict[tick.DispatchRefusal, str]] = {
     "already_running": "a run of this job is still open in history",
     "agent_name_live": "an agent of this job is still live in herdr",
     "checkout_busy": "another job is working in this job's checkout",
+    "quota_wait": "this job is waiting out a model quota wall",
 }
 
 

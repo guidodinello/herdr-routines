@@ -13,9 +13,10 @@ import pytest
 
 from herdr_routines import pipeline_watchdog
 from herdr_routines import tick as tick_module
-from herdr_routines.auto_fix import attempt_count_for_pr
+from herdr_routines.auto_fix import GithubEvent, attempt_count_for_pr
 from herdr_routines.config import (
     PIPELINE_CATCH_UP_MINUTES,
+    GateCheck,
     Job,
     Retention,
     RoutinesConfig,
@@ -1197,14 +1198,12 @@ def test_notify_policy_on_failure_suppresses_clean_gate_done(
     assert client.notifications == []
 
 
-def test_notify_policy_default_suppresses_per_pr_skip_but_notifies_aggregate(
+def test_notify_policy_default_notifies_spent_pr_and_aggregate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A single PR hitting max_attempts_exceeded mid-loop is "progress" noise — the
-    dispatcher keeps evaluating any other eligible PRs, and the job's own once-per-tick
-    aggregate notify (a clean "success" here, since nothing was dispatched) already
-    summarizes the tick. Under the default "terminal" policy, the mid-loop skip is
-    suppressed but the aggregate still fires exactly once."""
+    """A PR out of attempts needs a human, so it notifies as a failure the first time
+    (issue 105); the job's own aggregate (a clean "success" here, since nothing was
+    dispatched) follows under the default "terminal" policy."""
     job = make_auto_fix_job(tmp_path)
     history_path_dest = _register_then_populate_over_cap_pr(job, tmp_path, monkeypatch)
     config = RoutinesConfig(jobs=(job,))
@@ -1217,15 +1216,17 @@ def test_notify_policy_default_suppresses_per_pr_skip_but_notifies_aggregate(
 
     assert "eligible=1" in outcome.summaries[0]
     assert "skipped=1" in outcome.summaries[0]
-    assert len(client.notifications) == 1
-    assert client.notifications[0][0] == "herdr-routines: auto-fix-prs done"
+    assert [title for title, *_ in client.notifications] == [
+        "herdr-routines: auto-fix-prs PR #42 skipped",
+        "herdr-routines: auto-fix-prs done",
+    ]
 
 
-def test_notify_policy_on_failure_suppresses_per_pr_skip_and_aggregate(
+def test_notify_policy_on_failure_notifies_spent_pr_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Same over-cap PR as above, but the explicit on-failure policy stays fully
-    silent — neither the mid-loop skip nor the clean aggregate is a "failure"."""
+    """Same spent PR as above under on-failure: its one-time report is delivered, the
+    clean aggregate is not."""
     job = make_auto_fix_job(tmp_path, notify_policy="on-failure")
     history_path_dest = _register_then_populate_over_cap_pr(job, tmp_path, monkeypatch)
     config = RoutinesConfig(jobs=(job,))
@@ -1238,7 +1239,9 @@ def test_notify_policy_on_failure_suppresses_per_pr_skip_and_aggregate(
 
     assert "eligible=1" in outcome.summaries[0]
     assert "skipped=1" in outcome.summaries[0]
-    assert client.notifications == []
+    assert [title for title, *_ in client.notifications] == [
+        "herdr-routines: auto-fix-prs PR #42 skipped"
+    ]
 
 
 def test_notify_policy_always_shows_per_pr_skip(
@@ -3854,3 +3857,278 @@ def test_base_gate_exhausted_budget_skips_fix_agent_when_checks_fail(
     assert last.extra is not None
     assert last.extra["reason"] == "max_attempts_exceeded"
     assert consecutive_base_gate_failures(tmp_history_path, "a") == 3
+
+
+# -- issue 105: base-target failure exits, quota walls and blocked fix workers ----------
+
+
+class _BaseWorkerClient:
+    """A base-target fix worker that fails at `fail_at`, or ends as `ending`: `idle`,
+    `blocked`, `quota` (the watchdog kills it on opencode's quota screen), or
+    `quota_settled` / `quota_blocked` (it settles with that screen showing)."""
+
+    def __init__(self, *, fail_at: str | None = None, ending: str = "idle") -> None:
+        self.fail_at = fail_at
+        self.ending = ending
+        self.started: list[str] = []
+        self.notifications: list[tuple[str, str | None, str]] = []
+
+    def tab_create(self, *, cwd, label=None):
+        return "w1:p1"
+
+    def agent_start(
+        self, *, name, kind, pane_id, start_timeout_ms, model=None, session_id=None
+    ):
+        if self.fail_at == "start":
+            raise HerdrCliError("agent start failed", exit_code=1)
+        self.started.append(name)
+
+    def agent_interactive_ready(self, target):
+        return self.fail_at != "ready"
+
+    def agent_prompt_wait_with_watchdog(
+        self, *, target, text, timeout_ms, poll_interval_s=30.0, on_poll=None
+    ):
+        if self.fail_at == "prompt":
+            raise HerdrCliError("prompt rejected", exit_code=1)
+        if self.ending == "quota":
+            raise PromptWatchdogKilled(
+                "failure marker matched",
+                marker="Free usage exceeded",
+                screen_text="Error: Free usage exceeded",
+            )
+        if self.ending.startswith("quota_"):
+            return "blocked" if self.ending == "quota_blocked" else "idle"
+        return self.ending
+
+    def agent_read_visible(self, target, *, lines=200):
+        screens = {
+            "quota_settled": "quota_shaped_settled_error",
+            "quota_blocked": "quota_zen_free_limit_modal_blocked",
+        }
+        if self.ending not in screens:
+            return ""
+        fixtures = Path(__file__).parent / "fixtures" / "opencode2_screens"
+        return (fixtures / f"{screens[self.ending]}.txt").read_text()
+
+    def agent_session_id(self, target):
+        return "ses-base"
+
+    def pane_close(self, pane_id):
+        pass
+
+    def agent_statuses(self) -> dict[str, str]:
+        return {}
+
+    def notification_show(self, title, *, body=None, sound="none"):
+        self.notifications.append((title, body, sound))
+
+
+class _BaseGateWorld:
+    """A gated base job over a real repo, ticked at whole minutes after `T0`."""
+
+    T0 = datetime(2026, 12, 1, 5, 0, tzinfo=UTC)
+
+    def __init__(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        client: _BaseWorkerClient,
+        *,
+        check: str = "false",
+        **job_overrides: Any,
+    ) -> None:
+        monkeypatch.setenv("HERDR_PLUGIN_STATE_DIR", str(tmp_path / "state"))
+        monkeypatch.setattr("herdr_routines.runner.PROMPT_RETRY_DELAYS_S", ())
+        monkeypatch.setattr("herdr_routines.runner.READY_POLL_INTERVAL_S", 0.0)
+        self.history_path = tmp_path / "state" / "history.jsonl"
+        self.repo = _init_repo_with_branch(tmp_path, branch="feature")
+        self.client = client
+        job = make_job(
+            tmp_path,
+            kind="gated",
+            target="base",
+            checks=(GateCheck(kind="command", command=check),),
+            repo=self.repo,
+            workspace="worktree",
+            notify_policy="on-failure",
+            start_timeout_ms=1,
+        )
+        self.job = replace(job, **job_overrides)
+        self.config = RoutinesConfig(jobs=(self.job,))
+        run_tick(self.config, self.history_path, client=client, now=self.T0)  # type: ignore[arg-type] # registers
+
+    def run_id(self, minute: int) -> str:
+        return make_run_id(self.job.name, self.T0 + timedelta(minutes=minute))
+
+    def tick(self, minute: int) -> str:
+        return run_tick(
+            self.config,
+            self.history_path,
+            client=self.client,  # type: ignore[arg-type]
+            now=self.T0 + timedelta(minutes=minute),
+        ).summaries[0]
+
+    def last(self) -> dict[str, Any]:
+        return dict(read_job(self.history_path, self.job.name)[-1].extra or {})
+
+
+@pytest.mark.parametrize(
+    ("reason", "fail_at"),
+    [
+        ("report_dir_creation_failed", None),
+        ("worktree_creation_failed", None),
+        ("agent_start_failed", "start"),
+        ("agent_not_interactive", "ready"),
+        ("agent_prompt_failed", "prompt"),
+    ],
+)
+def test_every_base_fix_failure_exit_notifies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str, fail_at: str | None
+) -> None:
+    client = _BaseWorkerClient(fail_at=fail_at)
+    world = _BaseGateWorld(tmp_path, monkeypatch, client)
+    if reason == "report_dir_creation_failed":
+        (tmp_path / "state" / "reports").write_text("a file where the dir belongs")
+    if reason == "worktree_creation_failed":
+        # The second worktree of the run, the fix agent's: its path is already taken.
+        taken = world.repo / ".worktrees" / f"fix-{world.run_id(1)}"
+        taken.mkdir(parents=True)
+        (taken / "in-the-way").write_text("x")
+
+    summary = world.tick(1)
+
+    assert summary == f"a: failed ({reason})"
+    assert world.last()["reason"] == reason
+    assert client.notifications == [("herdr-routines: a failed", reason, "request")]
+
+
+def test_base_quota_wall_is_not_an_attempt_and_starts_a_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    green = tmp_path / "green"
+    client = _BaseWorkerClient(ending="quota")
+    world = _BaseGateWorld(
+        tmp_path,
+        monkeypatch,
+        client,
+        check=f"test -f {green}",
+        agent_kind="opencode",
+        max_attempts_per_target=1,
+    )
+
+    assert world.tick(1) == "a: failed (quota_exhausted)"
+    assert world.last()["reason"] == "quota_exhausted"
+    assert len(client.notifications) == 1
+
+    assert "quota_wait" in world.tick(2)
+    assert world.last()["reason"] == "quota_wait"
+    assert len(client.started) == 1
+
+    world.tick(57)  # the wait is over, and the wall spent no attempt
+    assert len(client.started) == 2
+    assert len(client.notifications) == 1, "a second wall in a row is silent"
+
+    green.write_text("")
+    assert world.tick(113) == "a: done (gate passed)"
+    assert world.last()["gate"] == "passed"
+
+
+def test_a_poll_row_does_not_end_the_quota_streak(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each event-fired run is preceded by its poll's own `done` row."""
+    client = _BaseWorkerClient(ending="quota")
+    world = _BaseGateWorld(
+        tmp_path,
+        monkeypatch,
+        client,
+        agent_kind="opencode",
+        cron=None,
+        trigger_event=GateCheck(
+            kind="github_event", query="prs:labels", repo="o/r", match={"label": "go"}
+        ),
+    )
+    events = [_labelled("evt-1")]
+    patch_dispatch(monkeypatch, "poll_github_event", lambda gh, **kw: list(events))
+
+    world.tick(1)
+    events.append(_labelled("evt-2"))
+    world.tick(61)  # past the wait
+
+    assert len(client.started) == 2
+    assert len(client.notifications) == 1, "a second wall in a row is silent"
+
+
+def _labelled(event_id: str) -> GithubEvent:
+    return GithubEvent(
+        event_id=event_id,
+        number=1,
+        title="t",
+        head_ref=None,
+        label="go",
+        payload={},
+    )
+
+
+def test_blocked_base_fix_worker_is_blocked_everywhere(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = _BaseWorkerClient(ending="blocked")
+    world = _BaseGateWorld(tmp_path, monkeypatch, client)
+
+    summary = world.tick(1)
+
+    assert summary == "a: failed (blocked)"
+    assert world.last()["reason"] == "blocked"
+    assert client.notifications == [("herdr-routines: a failed", "blocked", "request")]
+
+
+def test_a_retry_after_a_quota_wall_runs_once_the_wait_is_over(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = _BaseWorkerClient(ending="quota")
+    world = _BaseGateWorld(
+        tmp_path,
+        monkeypatch,
+        client,
+        agent_kind="opencode",
+        cron="0 6 * * *",
+        retry_attempts=1,
+        retry_on=("quota_exhausted",),
+    )
+    assert world.tick(61) == "a: failed (quota_exhausted)"  # 06:01
+
+    for minute in (70, 90, 110):
+        assert "quota_wait" in world.tick(minute)
+    waits = [
+        r
+        for r in read_job(world.history_path, "a")
+        if (r.extra or {}).get("reason") == "quota_wait"
+    ]
+    assert len(waits) == 1
+    world.tick(117)  # 06:57
+
+    assert len(client.started) == 2
+
+
+@pytest.mark.parametrize(
+    ("ending", "status"), [("quota_settled", "idle"), ("quota_blocked", "blocked")]
+)
+def test_base_quota_screen_keeps_the_full_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str, status: str
+) -> None:
+    client = _BaseWorkerClient(ending=ending)
+    world = _BaseGateWorld(tmp_path, monkeypatch, client, agent_kind="opencode")
+
+    assert world.tick(1) == "a: failed (quota_exhausted)"
+
+    extra = world.last()
+    assert extra["reason"] == "quota_exhausted"
+    assert "failure marker matched" in extra["error"]
+    assert extra["session_id"] == "ses-base"
+    assert extra["final_agent_status"] == status
+    assert extra["gate_output_path"]
+    assert "failed_checks" in extra
+    ((_, body, _),) = client.notifications
+    assert "failure marker matched" in (body or "")

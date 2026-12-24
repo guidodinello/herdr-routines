@@ -15,6 +15,7 @@ from herdr_routines.auto_fix import (
     attempt_count_for_target,
     build_review_agent_name,
     build_review_agent_prefix,
+    last_quota_walls,
     review_marker,
     review_target_hash,
 )
@@ -90,6 +91,32 @@ def _own_repo(job: Job) -> str | None:
         return None
 
 
+def _target_checkout(
+    job: Job, repo: str, own_repo: str | None, *, gh: RealGhClient
+) -> Path | str:
+    """The checkout the targets of `repo` run in, or why there is none."""
+    owner, _, repo_name = repo.partition("/")
+    try:
+        if own_repo is not None and own_repo.casefold() == repo.casefold():
+            # The job's own checkout: kept current the way a plain routine's is.
+            return ensure_repo(job)
+        # Any other repo's targets run in its managed checkout, made on first use.
+        info = gh.repo_info(owner=owner, repo=repo_name)
+        if info is None:
+            return "repo_info_failed"
+        clone_url = info.get("clone_url")
+        default_branch = info.get("default_branch")
+        return _ensure_checkout(
+            clone_url if isinstance(clone_url, str) else None,
+            default_repos_dir() / owner / repo_name,
+            base=default_branch if isinstance(default_branch, str) else "main",
+        )
+    except (RuntimeError, OSError) as e:
+        # Isolate: only this repo's targets fail; other repos still dispatch.
+        log.warning("%s: checkout failed for %s: %s", job.name, repo, e)
+        return "clone_failed"
+
+
 def _targets_selector_failed(
     job: Job,
     history_path: Path,
@@ -131,8 +158,9 @@ def _run_routine_targets(
 ) -> tuple[str, bool]:
     """One occurrence of a routine with a multi-target selector: select, run one agent per
     target (the selector's cap, `max_targets_per_run`), then write the aggregate report and
-    terminal record. Dispatch order is by repo name, oldest first within a repo, so a repo is
-    looked up and checked out once however many of its PRs are picked.
+    terminal record. Dispatch order is by repo name, oldest first within a repo, with the
+    targets that hit a quota wall last. A repo is looked up and checked out once however many
+    of its PRs are picked.
 
     Targets get exactly one attempt: no `fallback_model` and no `retry_attempts`, since a
     retry could post a second review."""
@@ -144,6 +172,7 @@ def _run_routine_targets(
             gh=gh,
             trusted_review_authors=trusted_review_authors,
             history_path=history_path,
+            now=now,
         )
     )
     if isinstance(selected, SelectorFailed):
@@ -154,61 +183,53 @@ def _run_routine_targets(
 
     # Pre-dispatch rows come from the selector; post-dispatch dispositions are appended below.
     rows: list[tuple[Candidate, str]] = list(selected.rows)
-    by_repo: dict[str, list[Candidate]] = {}
-    for cand in selected.dispatchable:
-        by_repo.setdefault(cand.repo, []).append(cand)
+    # By repo name, oldest first within a repo, with the walled targets moved back.
+    walls = last_quota_walls(history_path, job.name, field="target_key", now=now)
+    queue = sorted(selected.dispatchable, key=lambda c: (walls[c.target_key], c.repo))
 
     own_repo = _own_repo(job)
-    repo_info_cache: dict[str, dict[str, object] | None] = {}
+    # Per repo, its checkout or the disposition of every target in a repo without one.
+    checkouts: dict[str, Path | str] = {}
     repos_failed = 0
-    for repo, cands in sorted(by_repo.items()):
-        owner, _, repo_name = repo.partition("/")
-        try:
-            if own_repo is not None and own_repo.casefold() == repo.casefold():
-                # The job's own checkout: kept current the way a plain routine's is.
-                checkout = ensure_repo(job)
-            else:
-                # Any other repo's targets run in its managed checkout, made on first use.
-                if repo not in repo_info_cache:
-                    repo_info_cache[repo] = gh.repo_info(owner=owner, repo=repo_name)
-                info = repo_info_cache[repo]
-                if info is None:
-                    repos_failed += 1
-                    rows.extend((cand, "repo_info_failed") for cand in cands)
-                    continue
-                clone_url = info.get("clone_url")
-                default_branch = info.get("default_branch")
-                checkout = _ensure_checkout(
-                    clone_url if isinstance(clone_url, str) else None,
-                    default_repos_dir() / owner / repo_name,
-                    base=default_branch if isinstance(default_branch, str) else "main",
-                )
-        except (RuntimeError, OSError) as e:
-            # Isolate: only this repo's targets fail; other repos still dispatch.
-            repos_failed += 1
-            log.warning("%s: checkout failed for %s: %s", job.name, repo, e)
-            rows.extend((cand, "clone_failed") for cand in cands)
+    for position, cand in enumerate(queue):
+        if cand.repo not in checkouts:
+            checkouts[cand.repo] = _target_checkout(job, cand.repo, own_repo, gh=gh)
+            if isinstance(checkouts[cand.repo], str):
+                repos_failed += 1
+        checkout = checkouts[cand.repo]
+        if isinstance(checkout, str):
+            rows.append((cand, checkout))
             continue
-
-        for cand in cands:
-            disposition = _run_one_target(
-                job,
-                cand,
-                checkout,
-                gh=gh,
-                client=client,
-                history_path=history_path,
-                now=now,
-                occ=occ,
-                trusted_authors=selected.trusted_authors,
-                trusted_review_authors=trusted_review_authors,
+        disposition = _run_one_target(
+            job,
+            cand,
+            checkout,
+            gh=gh,
+            client=client,
+            history_path=history_path,
+            now=now,
+            occ=occ,
+            trusted_authors=selected.trusted_authors,
+            trusted_review_authors=trusted_review_authors,
+        )
+        rows.append((cand, disposition))
+        if disposition == "quota_exhausted":
+            # The others use the same model: they are left, with their attempts and no
+            # history row, for the next run.
+            left = queue[position + 1 :]
+            rows.extend((other, "quota_held_back") for other in left)
+            log.info(
+                "%s: model quota exhausted; %d targets left for the next run",
+                job.name,
+                len(left),
             )
-            rows.append((cand, disposition))
+            break
 
     dispatched_count = sum(1 for _, d in rows if d == DISPATCHED)
     failed_count = sum(1 for _, d in rows if is_failure_disposition(d))
     skipped_count = len(rows) - dispatched_count - failed_count
     any_failed = failed_count > 0
+    state: HistoryState = "failed" if any_failed else "done"
 
     try:
         reports_dir = default_reports_dir()
@@ -230,7 +251,7 @@ def _run_routine_targets(
         log.warning("%s: could not write review report: %s", job.name, e)
 
     summary = (
-        f"{job.name}: done (enumerated={selected.enumerated}, "
+        f"{job.name}: {state} (enumerated={selected.enumerated}, "
         f"candidates={selected.candidate_count}, dispatched={dispatched_count}, "
         f"skipped={skipped_count}, failed={failed_count}, "
         f"repos_failed={repos_failed})"
@@ -241,7 +262,7 @@ def _run_routine_targets(
         HistoryRecord.new(
             ts=now,
             job=job.name,
-            state="failed" if any_failed else "done",
+            state=state,
             run_id=run_id,
             extra=HistoryExtra(
                 gate="failed" if any_failed else "passed",
