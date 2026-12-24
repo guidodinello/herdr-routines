@@ -151,13 +151,58 @@ def test_a_run_with_only_fork_prs_has_no_target(
     assert client.spawned == []
 
 
+_UNFOLLOWABLE: dict[str, object] = {
+    "data": {
+        "repository": {
+            "pullRequest": {
+                "reviewThreads": {"pageInfo": {"hasNextPage": True}, "nodes": []},
+                "reviews": {"nodes": []},
+            }
+        }
+    }
+}
+
+
+def _wire_thread(number: int, *, answered: bool) -> dict[str, object]:
+    comments = [
+        {
+            "databaseId": number * 10 + i,
+            "author": {"login": "testuser"},
+            "body": "note",
+            "url": f"u{number}",
+            "createdAt": "2026-10-13T00:00:00Z",
+        }
+        for i in range(2 if answered else 1)
+    ]
+    return {
+        "id": f"T_{number}",
+        "isResolved": False,
+        "isOutdated": False,
+        "path": "a.py",
+        "line": 1,
+        "comments": {"totalCount": len(comments), "nodes": comments},
+    }
+
+
+@pytest.mark.parametrize(("answered", "code"), [(True, 0), (False, 1)])
+def test_gate_7_reads_past_the_first_page_of_threads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answered: bool, code: int
+) -> None:
+    threads = [_wire_thread(n, answered=True) for n in range(100)]
+    threads.append(_wire_thread(100, answered=answered))
+    GhWire(threads=threads).install(monkeypatch)
+    repo = _init_repo(tmp_path)
+
+    assert cli.main(["gate", "--stage", "7", "--pr", "7", "--repo", str(repo)]) == code
+
+
 @pytest.mark.parametrize(
     "wire",
     [
         GhWire(graphql_reply={"data": {"repository": {}}}),
-        GhWire(more_threads=True),
+        GhWire(graphql_reply=_UNFOLLOWABLE),
     ],
-    ids=["no-pull-request", "a-second-page-of-threads"],
+    ids=["no-pull-request", "a-next-page-without-a-cursor"],
 )
 def test_gate_7_fails_when_it_cannot_read_every_thread(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, wire: GhWire

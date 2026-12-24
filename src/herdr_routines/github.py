@@ -268,8 +268,9 @@ class GhClient(Protocol):
         ...
 
     def review_feedback(self, *, owner: str, repo: str, number: int) -> ReviewFeedback:
-        """The PR's review threads and review summaries. Raises when there is another page
-        of threads: a thread nobody read must not look like a thread that is not there."""
+        """The PR's review threads, every page of them, and its review summaries. Raises
+        when a page cannot be read: a thread nobody read must not look like a thread that
+        is not there."""
         ...
 
     def comments(self, *, owner: str, repo: str, number: int) -> tuple[Comment, ...]:
@@ -380,11 +381,11 @@ query($searchQuery: String!) {{
 # `gh api repos/.../threads` 404s (verified against a live PR): GraphQL is the only route to
 # per-thread resolution state. 100 is GitHub's page ceiling.
 _REVIEW_FEEDBACK_QUERY = f"""
-query($owner: String!, $repo: String!, $number: Int!) {{
+query($owner: String!, $repo: String!, $number: Int!, $after: String) {{
   repository(owner: $owner, name: $repo) {{
     pullRequest(number: $number) {{
-      reviewThreads(first: 100) {{
-        pageInfo {{ hasNextPage }}
+      reviewThreads(first: 100, after: $after) {{
+        pageInfo {{ hasNextPage endCursor }}
         nodes {{
           id
           isResolved
@@ -474,11 +475,16 @@ class RealGhClient:
         except json.JSONDecodeError as e:
             raise GitHubError(f"{what} returned undecodable JSON: {e}") from e
 
-    def _graphql(self, query: str, **variables: str) -> Mapping[str, object]:
+    def _graphql(
+        self, query: str, *, after: str | None = None, **variables: str
+    ) -> Mapping[str, object]:
         """The `data` object of one `gh api graphql` call."""
         argv = ["gh", "api", "graphql"]
         for name, value in variables.items():
             argv += ["-F", f"{name}={value}"]
+        if after is not None:
+            # `-f`: a cursor is a string, whatever it looks like. Left out, it is null.
+            argv += ["-f", f"after={after}"]
         argv += ["-f", f"query={query}"]
         payload = _object(self._json(argv, what="gh api graphql"), "GraphQL reply")
         if payload.get("errors"):
@@ -606,26 +612,44 @@ class RealGhClient:
         return tuple(_check(run) for run in runs)
 
     def review_feedback(self, *, owner: str, repo: str, number: int) -> ReviewFeedback:
-        data = self._graphql(
-            _REVIEW_FEEDBACK_QUERY, owner=owner, repo=repo, number=str(number)
-        )
-        repository = _object(data.get("repository"), "repository")
-        pull_request = _object(repository.get("pullRequest"), f"pull request #{number}")
-        threads = _object(pull_request.get("reviewThreads"), "reviewThreads")
-        page = _object(threads.get("pageInfo"), "reviewThreads page")
-        if page.get("hasNextPage") is not False:
-            raise GitHubError(
-                f"PR #{number} has more review threads than one read returns"
+        threads: list[ReviewThread] = []
+        summaries: list[object] | None = None
+        after: str | None = None
+        used: set[str] = set()
+        while True:
+            data = self._graphql(
+                _REVIEW_FEEDBACK_QUERY,
+                after=after,
+                owner=owner,
+                repo=repo,
+                number=str(number),
             )
-        summaries = _nodes(pull_request.get("reviews"), "reviews")
-        _warn_if_full(
-            len(summaries),
-            _REVIEW_SUMMARIES_LIMIT,
-            "review summaries",
-            f"{owner}/{repo}#{number}",
-        )
+            repository = _object(data.get("repository"), "repository")
+            pull_request = _object(
+                repository.get("pullRequest"), f"pull request #{number}"
+            )
+            if summaries is None:
+                summaries = _nodes(pull_request.get("reviews"), "reviews")
+                _warn_if_full(
+                    len(summaries),
+                    _REVIEW_SUMMARIES_LIMIT,
+                    "review summaries",
+                    f"{owner}/{repo}#{number}",
+                )
+            found = _object(pull_request.get("reviewThreads"), "reviewThreads")
+            threads.extend(_thread(t) for t in _list(found.get("nodes"), "threads"))
+            page = _object(found.get("pageInfo"), "reviewThreads page")
+            if page.get("hasNextPage") is False:
+                break
+            after = _str(page.get("endCursor"))
+            # A cursor seen before would read the same pages for ever.
+            if page.get("hasNextPage") is not True or not after or after in used:
+                raise GitHubError(
+                    f"PR #{number}: cannot follow to the next page of review threads"
+                )
+            used.add(after)
         return ReviewFeedback(
-            threads=tuple(_thread(t) for t in _list(threads.get("nodes"), "threads")),
+            threads=tuple(threads),
             summaries=tuple(
                 ReviewSummary(
                     comment=_comment(node, stamp="submittedAt"),

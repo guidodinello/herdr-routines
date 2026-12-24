@@ -457,7 +457,7 @@ def test_a_thread_without_a_root_has_no_author(
         _feedback(_thread(comments={"nodes": []})),
         _feedback("junk"),
     ],
-    ids=["empty", "no-pr", "more-threads", "no-resolved", "no-count", "junk"],
+    ids=["empty", "no-pr", "no-next-cursor", "no-resolved", "no-count", "junk"],
 )
 def test_review_feedback_that_is_not_all_there_raises(
     monkeypatch: pytest.MonkeyPatch, reply: object
@@ -465,6 +465,37 @@ def test_review_feedback_that_is_not_all_there_raises(
     Recorded(monkeypatch, reply)
 
     with pytest.raises(GitHubError):
+        RealGhClient().review_feedback(owner="o", repo="r", number=7)
+
+
+def _page_of(thread_id: str, *, cursor: str | None) -> object:
+    page = {"hasNextPage": cursor is not None, "endCursor": cursor}
+    reviews = [_said("me", thread_id, state="COMMENTED", databaseId=1)]
+    threads = {"pageInfo": page, "nodes": [_thread(id=thread_id)]}
+    return _graphql(
+        repository={
+            "pullRequest": {"reviewThreads": threads, "reviews": {"nodes": reviews}}
+        }
+    )
+
+
+def test_two_pages_of_threads_are_one_answer(monkeypatch: pytest.MonkeyPatch) -> None:
+    pages = (_page_of("T_1", cursor="c1"), _page_of("T_2", cursor=None))
+    gh = Recorded(monkeypatch, *pages)
+
+    feedback = RealGhClient().review_feedback(owner="o", repo="r", number=7)
+
+    assert [thread.id for thread in feedback.threads] == ["T_1", "T_2"]
+    assert [s.comment.text for s in feedback.summaries] == [AuthoredText("me", "T_1")]
+    first, second = gh.argvs
+    assert not any(arg.startswith("after=") for arg in first)
+    assert second[second.index("after=c1") - 1] == "-f"
+
+
+def test_a_cursor_that_does_not_move_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    Recorded(monkeypatch, _page_of("T_1", cursor="c1"))
+
+    with pytest.raises(GitHubError, match="next page"):
         RealGhClient().review_feedback(owner="o", repo="r", number=7)
 
 

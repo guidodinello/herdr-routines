@@ -76,7 +76,6 @@ class GhWire:
     issues: list[Json] = field(default_factory=list)
     # Review threads: of every PR, or per PR number.
     threads: list[Json] | dict[int, list[Json]] = field(default_factory=list)
-    more_threads: bool = False
     # GitHub's own verdict on a PR's checks, and whether it cut the list of them short.
     aggregate: str = "SUCCESS"
     checks_cut: bool = False
@@ -131,15 +130,21 @@ class GhWire:
         number = next(a for a in argv if a.startswith("number="))
         return self.threads.get(int(number.removeprefix("number=")), [])
 
+    def _page(self, threads: list[Json], query: str, argv: list[str]) -> Json:
+        size = re.search(r"reviewThreads\(first: (\d+)", query)
+        assert size
+        after = [a.removeprefix("after=") for a in argv if a.startswith("after=")]
+        start = int(after[0]) if after else 0
+        end = start + int(size[1])
+        page = {"hasNextPage": end < len(threads), "endCursor": str(end)}
+        return {"pageInfo": page, "nodes": threads[start:end]}
+
     def _graphql(self, query: str, argv: list[str]) -> object:
         if self.graphql_reply is not None:
             return self.graphql_reply
         if "reviewThreads" in query:
             pull_request: Json = {
-                "reviewThreads": {
-                    "pageInfo": {"hasNextPage": self.more_threads},
-                    "nodes": self._threads(argv),
-                },
+                "reviewThreads": self._page(self._threads(argv), query, argv),
                 "reviews": {"nodes": []},
             }
             data: Json = {"repository": {"pullRequest": pull_request}}
