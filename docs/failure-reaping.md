@@ -346,6 +346,27 @@ the same exhausted Zen models. A confirmed quota marker now resumes that stage's
 its `StageSpec.fallback_model`, inside the run, and tick no longer relaunches a
 `quota_exhausted` pipeline run. `job.fallback_model` is inert for `kind: pipeline`.
 
+## 11. Phase 5 (issue 109 — the same fallback on gated and audit jobs)
+
+§9 covered routine jobs only, so a `fallback_model` in the shared `defaults.yaml` did nothing for a
+fix worker or an audit. `agent_run.run_agent_with_fallback` now runs every one of those agents: PR
+and event fix workers, the `target: base` fix worker, the audit agent and the audit fix worker.
+
+- **Trigger:** the agent ended on the quota wall, and `fallback_model` is set and differs from
+  `model`.
+- **Same place:** the second agent works in the first one's worktree, so it starts from whatever
+  was left there. Its prompt opens with a note that says so.
+- **One time limit:** both agents share the job's `timeout_ms` (an audit agent, `audit.timeout_ms`),
+  so the run is no longer than before. With too little of it left, no second agent starts.
+- **Work already done:** a PR or event worker that finished with the wall on its screen has its
+  settle gates run first, and gets no second agent when they all pass. A base or audit agent that
+  wrote its report or manifest is not read as walled.
+- **One record:** the row is the second agent's, with `fallback_model` set. A wall that stands after
+  both is `quota_exhausted` and starts the wait as before. A second agent that never got a prompt
+  leaves the first one's result, with the reason added to `error`.
+
+`validate` warns about a `fallback_model` that can never be used.
+
 ## Appendix: 2026-08-23 incident timeline
 
 - 05:30:14 fitted-implementer starts; prompt attempt 2/3 at 05:30:28 (early EmptyResponse
