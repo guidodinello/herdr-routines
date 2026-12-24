@@ -851,7 +851,16 @@ def test_merged_prs_keeps_every_pr_of_a_branch_name(
     }
 
 
-@pytest.mark.parametrize(("stdout", "expected"), [("[]", False), ("[{}]", True)])
+@pytest.mark.parametrize(
+    ("stdout", "expected"),
+    [
+        ("[]", False),
+        ('[{"isCrossRepository": false}]', True),
+        ('[{"isCrossRepository": true}]', False),
+        ("[{}]", False),
+    ],
+    ids=["none", "own", "fork", "does-not-say"],
+)
 def test_has_open_pr(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stdout: str, expected: bool
 ) -> None:

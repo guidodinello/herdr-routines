@@ -1347,10 +1347,21 @@ def merged_prs(checkout: Path) -> dict[str, list[MergedPr]]:
 
 
 def has_open_pr(checkout: Path, branch: str) -> bool:
-    """Whether `branch` has an open PR in the checkout's repository."""
+    """Whether `branch` has an open PR in the checkout's repository. `--head` matches on
+    the branch name alone, so a fork's PR is listed too and does not count."""
     entries = _list_in_checkout(
         checkout,
-        ["gh", "pr", "list", "--head", branch, "--state", "open", "--json", "number"],
+        [
+            "gh",
+            "pr",
+            "list",
+            "--head",
+            branch,
+            "--state",
+            "open",
+            "--json",
+            "isCrossRepository",
+        ],
         what=f"gh pr list for {branch}",
     )
-    return bool(entries)
+    return any(isinstance(e, Mapping) and _in_this_repo(e) for e in entries)
