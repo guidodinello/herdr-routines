@@ -22,6 +22,7 @@ from herdr_routines.github import (
     ReviewThread,
     TrustedAuthors,
 )
+from tests.gh_wire import GhWire, read_wire, wire_pr
 
 TRUSTED = TrustedAuthors.of(["Reviewer"], viewer_login="me")
 T1 = datetime(2026, 10, 24, 1, 0, 0, tzinfo=UTC)
@@ -420,11 +421,9 @@ def test_review_feedback(monkeypatch: pytest.MonkeyPatch) -> None:
         databaseId=5,
         submittedAt="2026-10-24T01:00:00Z",
     )
-    gh = Recorded(monkeypatch, _feedback(_thread(), reviews=[review]))
+    Recorded(monkeypatch, _feedback(_thread(), reviews=[review]))
 
     feedback = RealGhClient().review_feedback(owner="o", repo="r", number=7)
-
-    assert any("author { login }" in arg for arg in gh.argvs[0])
 
     (thread,) = feedback.threads
     assert (thread.id, thread.is_resolved, thread.is_outdated) == ("T_1", False, True)
@@ -434,6 +433,33 @@ def test_review_feedback(monkeypatch: pytest.MonkeyPatch) -> None:
     (summary,) = feedback.summaries
     assert (summary.state, summary.comment.database_id) == ("COMMENTED", 5)
     assert summary.comment.created_at == T1
+
+
+def test_every_thread_comment_is_asked_with_its_author() -> None:
+    (thread,) = read_wire(
+        GhWire(threads=[_thread()]),
+        lambda gh: gh.review_feedback(owner="o", repo="r", number=7),
+    ).threads
+
+    authors = [comment.text.author for comment in (thread.root, *thread.replies)]
+    assert authors == ["reviewer", "me"]
+
+
+def test_a_failed_commit_status_is_asked_with_its_state() -> None:
+    status = {"__typename": "StatusContext", "context": "deploy", "state": "ERROR"}
+    wire = GhWire(prs=[wire_pr(7, statusCheckRollup=[status])], aggregate="FAILURE")
+
+    failed = read_wire(wire, lambda gh: gh.prs_with_failed_ci(owner="o", repo="r"))
+
+    assert [pr.number for pr in failed] == [7]
+
+
+def test_the_issue_activity_query_selects_nothing_on_a_union() -> None:
+    activity = read_wire(
+        GhWire(), lambda gh: gh.issue_activity(owner="o", repo="r", number=1)
+    )
+
+    assert (activity.comments, activity.pr_linked_at) == ((), ())
 
 
 def test_a_thread_without_a_root_has_no_author(
@@ -512,6 +538,9 @@ def test_has_reply_counts_or_asks_who_and_when() -> None:
     assert not _replied(count=1).has_reply()
     assert _replied(mine).has_reply(by=TRUSTED, since=T2)
     assert not _replied(theirs).has_reply(by=TRUSTED, since=T1)
+    # A reply that does not say when it was written cannot be newer than `since`.
+    undated = Comment(AuthoredText("me", "done"), None, "", None)
+    assert not _replied(undated).has_reply(by=TRUSTED, since=T1)
     assert not _replied(mine).has_reply(
         by=TRUSTED, since=datetime.max.replace(tzinfo=UTC)
     )

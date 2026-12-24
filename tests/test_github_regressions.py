@@ -381,7 +381,7 @@ def test_a_bot_the_check_names_keeps_its_title(
     GhWire(prs=[pr], aggregate="FAILURE").install(monkeypatch)
 
     (prompt,) = _event_prompts(
-        tmp_path, monkeypatch, "ci:failed", {"author": bot["login"]}
+        tmp_path, monkeypatch, "ci:failed", {"author": "dependabot"}
     )
 
     assert "Title: Title of PR 7" in _lines(prompt)

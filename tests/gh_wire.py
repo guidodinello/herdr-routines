@@ -1,13 +1,13 @@
 """A stand-in for the `gh` binary, under the real `RealGhClient`.
 
 It holds what GitHub knows and answers each command with **only the fields that command
-asked for** (the `--json` list, or the words of the GraphQL query). A fake that returns a
-field nobody asked for hides the bug of not asking for it.
+asked for** (the `--json` list, or the selection sets of the GraphQL query). A fake that
+returns a field nobody asked for hides the bug of not asking for it.
 """
 
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 
 import pytest
@@ -15,6 +15,8 @@ import pytest
 from herdr_routines.github import RealGhClient
 
 Json = dict[str, object]
+# name, or "... Type" for a fragment -> what it selects in turn
+Selection = dict[str, "Selection"]
 
 
 def wire_check(name: str, conclusion: str | None, *, status: str = "COMPLETED") -> Json:
@@ -55,20 +57,56 @@ def read_wire[T](wire: GhWire, read: Callable[[RealGhClient], T]) -> T:
         return read(RealGhClient())
 
 
-def _asked(value: object, query: str) -> object:
-    """`value` without the keys whose names are not words of `query`."""
-    if isinstance(value, dict):
-        return {
-            key: _asked(item, query)
-            for key, item in value.items()
-            if re.search(rf"\b{key}\b", query)
-        }
+def _selection(tokens: Iterator[str]) -> Selection:
+    """The selection set whose `{` was just read. Arguments are skipped, and an aliased
+    field goes by its alias, as in the reply."""
+    fields: Selection = {}
+    last = ""
+    for token in tokens:
+        if token == "}":
+            break
+        if token == "{":
+            fields[last] = _selection(tokens)
+        elif token == "(":
+            depth = 1
+            while depth:
+                inner = next(tokens)
+                depth += (inner == "(") - (inner == ")")
+        elif token == ":":
+            next(tokens)
+        elif token == "...":
+            next(tokens)  # "on"
+            last = f"... {next(tokens)}"
+            fields[last] = {}
+        else:
+            last = token
+            fields[last] = {}
+    return fields
+
+
+def _selects_on_a_union(selection: Selection) -> bool:
+    """A plain field beside fragments, which GitHub refuses on a union."""
+    plain = {name for name in selection if not name.startswith("... ")}
+    mixed = len(plain) < len(selection) and bool(plain - {"__typename"})
+    return mixed or any(map(_selects_on_a_union, selection.values()))
+
+
+def _asked(value: object, selection: Selection) -> object:
+    """`value` with only the keys `selection` asks for at that place."""
     if isinstance(value, list):
-        return [_asked(item, query) for item in value]
-    return value
+        return [_asked(item, selection) for item in value]
+    if not isinstance(value, dict):
+        return value
+    fields: Selection = {}
+    for name, inner in selection.items():
+        if not name.startswith("... "):
+            fields[name] = inner
+        elif value.get("__typename") in (None, name.removeprefix("... ")):
+            fields |= inner
+    return {k: _asked(v, fields[k]) for k, v in value.items() if k in fields}
 
 
-@dataclass
+@dataclass(slots=True)
 class GhWire:
     login: str = "testuser"
     viewer_fails: bool = False
@@ -104,7 +142,11 @@ class GhWire:
                         f"Variable ${name} is declared by anonymous query but not used"
                     )
                     return 1, "", f"gh: {error}"
-            return 0, json.dumps(self._graphql(query, argv)), ""
+            tokens = re.findall(r"\.\.\.|\w+|[{}():]", query.split("{", 1)[1])
+            selection = _selection(iter(tokens))
+            if _selects_on_a_union(selection):
+                return 1, "", "gh: Selections can't be made directly on unions"
+            return 0, json.dumps(self._graphql(query, selection, argv)), ""
         if argv[:3] == ["gh", "pr", "list"]:
             limit = int(argv[argv.index("--limit") + 1])
             return 0, json.dumps([self._fields(p, argv) for p in self.prs[:limit]]), ""
@@ -144,7 +186,7 @@ class GhWire:
         page = {"hasNextPage": end < len(threads), "endCursor": str(end)}
         return {"pageInfo": page, "nodes": threads[start:end]}
 
-    def _graphql(self, query: str, argv: list[str]) -> object:
+    def _graphql(self, query: str, selection: Selection, argv: list[str]) -> object:
         if self.graphql_reply is not None:
             return self.graphql_reply
         if "reviewThreads" in query:
@@ -156,11 +198,14 @@ class GhWire:
         elif "pullRequests(" in query:
             nodes = [self._node(pr) for pr in self.prs]
             data = {"repository": {"pullRequests": {"nodes": nodes}}}
+        elif "timelineItems(" in query:
+            activity: Json = {"comments": {"nodes": []}, "timelineItems": {"nodes": []}}
+            data = {"repository": {"issue": activity}}
         elif "... on Issue" in query:
             data = {"search": {"nodes": self.issues}}
         else:
             raise AssertionError(f"GhWire cannot answer {query}")
-        return {"data": _asked(data, query)}
+        return {"data": _asked(data, selection)}
 
     def _node(self, pr: Json) -> Json:
         """A PR as GraphQL spells it: labels and checks are connections."""
