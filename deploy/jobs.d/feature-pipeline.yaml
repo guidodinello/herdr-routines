@@ -22,22 +22,13 @@ kind: pipeline
 repo: /home/guido/.local/state/herdr-routines/repos/herdr-routines # the PARENT clone,
     # used as-is — the orchestrator creates its own auto/pipeline-<run_id> worktree
     # from it. Must be a plain git clone (not a herdr-managed worktree).
-prompt_file: docs/pipeline/orchestrator-prompt.md # read by the launcher script, not
-    # by `load_config` — resolved relative to `repo` at dispatch/validate time.
+prompt_file: docs/pipeline/orchestrator-prompt.md # required, and `validate` checks that it
+    # exists relative to `repo`, but nothing reads its content (issue 123).
 deadline_ms: 25200000 # 7h orchestrator wall budget. Feeds the generated systemd
     # unit's RuntimeMaxSec (deadline_ms + a fixed margin, so the unit outlives the
     # orchestrator's own deadline check and lets it write a partial report first).
-start_timeout_ms: 120000
-agent_kind: opencode
-model: opencode/big-pickle # the ORCHESTRATOR's model only — `pipeline-launch.sh`
-    # passes it to `herdr agent start rt-<name>`. The per-stage worker models are
-    # pinned in docs/pipeline/orchestrator-prompt.md's Stage Details, not here.
-    # Was `opencode/muse-spark-1.2-contributor-free`: too weak for the orchestrator
-    # role — on a transient `herdr agent start` error it stopped spawning workers,
-    # ran every stage in its own session, and fabricated `state.json:stage_sessions`
-    # (`ses_fake_*`) to pass the shape gates (runs 2026-09-06/07). The orchestrator
-    # only shells out (bash / gh / jq / herdr) and checks gates — it needs an
-    # instruction-faithful model, not a strong reasoner.
+# No `agent_kind:` or `model:` — no agent runs the pipeline as a whole. Each stage's model is
+# pinned in pipeline_stages.py.
 # No `fallback_model:` — it is inert for kind: pipeline. Each stage's fallback is pinned in
 # pipeline_stages.py, and `pipeline-run` resumes the stage on it after a quota wedge or a
 # provider error.
@@ -45,16 +36,15 @@ on_missed: notify # a starved night (tick busy dispatching other jobs past
     # PIPELINE_CATCH_UP_MINUTES) is rare but worth surfacing, unlike a routine job's
     # every-5-minutes retry.
 
-# No `workspace:`, no `timeout_ms:`, no `catch_up_minutes:` — all three are rejected
-# outright for kind: pipeline (config_file.py), even when a shared defaults.yaml sets them
-# for every other job:
+# No `workspace:` or `catch_up_minutes:` — both are rejected for kind: pipeline:
 #   - workspace: the orchestrator manages its own worktree; there is nothing for
 #     `workspace: worktree|root` to mean here.
-#   - timeout_ms: unused; the bound is `deadline_ms` above.
 #   - catch_up_minutes: fixed at PIPELINE_CATCH_UP_MINUTES (60) regardless of what
-#     you set — large enough to absorb ordinary same-night tick delay (jobs are
+#     defaults.yaml says — large enough to absorb ordinary same-night tick delay (jobs are
 #     evaluated sequentially under one lock, so a slower job listed first can push
 #     this one back 30+ minutes on an ordinary night), small enough to never fire a
 #     missed 02:00 run late into the workday.
+# No `timeout_ms:` either — the bound is `deadline_ms` above, and `validate` warns about a
+# key nothing reads.
 # `checks:` is also rejected — gate mode and pipeline mode are mutually exclusive
 # dispatch paths.

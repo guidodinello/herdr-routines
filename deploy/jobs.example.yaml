@@ -127,7 +127,6 @@ jobs:
     prompt: "" # empty = engine prompt seeded with the event payload
     timeout_ms: 1800000
     start_timeout_ms: 120000
-    on_missed: log
 
   # Proposed (docs/pipeline/features/gate-trigger-standing-job.md): a repository-hygiene
   # routine. Same job shape as babysit-prs but checks are commands — the agent runs ONLY when

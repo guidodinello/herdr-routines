@@ -192,7 +192,7 @@ behavior is already verified.
 
 - `Job.failure_markers: tuple[str, ...] | None` — default `None` (= use
   DEFAULT_FAILURE_MARKERS).
-- Added to `_DEFAULTS_ALLOWED_KEYS`, `_JOB_ALLOWED_KEYS`, `_JOB_DEFAULTS` (`config_file.py`); validated as a
+- Declared on `Job` (`config.py`) as a shared job key, so `defaults.yaml` can set it; validated as a
   list of non-empty strings when present.
 - `jobs.yaml` on the Pi needs no change; the key exists so a future job can carry
   provider-specific markers (and so the §8 provider-switch hook has somewhere to hang).
@@ -283,7 +283,7 @@ Provider/model switching on quota exhaustion shipped 2026-08-31 as a scoped v1 (
 
 ## 9. Phase 3 (shipped 2026-08-31 — single fallback_model retry)
 
-`Job.fallback_model: str | None`, added to `_DEFAULTS_ALLOWED_KEYS` (unlike `model`, so one
+`Job.fallback_model: str | None`, a shared job key (unlike `model`, so one
 `defaults.yaml` entry covers every job sharing a provider's free-tier pool) and validated the
 same way as `model` (string or null, only for `agent_kind` in `MODEL_SELECTABLE_KINDS`: claude, codex, opencode).
 

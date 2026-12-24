@@ -3,9 +3,14 @@
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Literal, assert_never
 
-from herdr_routines.config import MULTI_TARGET_SELECTORS, Job, RoutinesConfig
+from herdr_routines.config import (
+    MULTI_TARGET_SELECTORS,
+    IgnoredKey,
+    Job,
+    RoutinesConfig,
+)
 from herdr_routines.issue_refinement import job_is_opencode_only
 from herdr_routines.repos import is_repo_less
 from herdr_routines.schedule import tick_budget_ms
@@ -101,6 +106,58 @@ class ConfigFinding:
     message: str
 
 
+# What an inherited key's kind does with it, per key that can be inherited and dropped.
+_NOT_HONORED = {
+    "pick": "does not honor it (issue 073)",
+    "verify": "does not honor it yet (issue 071 phase A)",
+}
+
+
+def _ignored_key_warning(job: Job, ignored: IgnoredKey) -> str:
+    name, key, kind = job.name, ignored.key, ignored.kind
+    match ignored.because:
+        case "kind_drops_inherited":
+            return f"{name}: inherits {key} from defaults but kind {kind} {_NOT_HONORED[key]}"
+        case "agent_kind_drops_inherited":
+            return (
+                f"{name}: inherits {key} from defaults but agent_kind "
+                f"{job.agent_kind} has no model selection (issue 109)"
+            )
+        case "kind_does_not_read":
+            return f"{name}: sets '{key}' but kind {kind} does not read it"
+        case "only_defaults_are_read":
+            return f"{name}: sets '{key}' but only the value in defaults is read"
+        case "base_target_does_not_read":
+            return (
+                f"{name}: sets '{key}' but a {kind} job with a base target does not "
+                "read it"
+            )
+        case "single_target_does_not_read":
+            return (
+                f"{name}: sets '{key}' but a {kind} job without a multi-target pick "
+                "does not read it"
+            )
+        case "event_check_does_not_read":
+            return (
+                f"{name}: sets '{key}' but a {kind} job with a github_event check does "
+                "not read it"
+            )
+        case "only_first_event_is_polled":
+            return (
+                f"{name}: sets '{key}' to more than one github_event but only the "
+                "first is polled"
+            )
+        case "cronless_does_not_read":
+            return f"{name}: sets '{key}' but a job without a cron does not read it"
+        case "request_only_does_not_read":
+            return (
+                f"{name}: sets '{key}' but a job that only starts on request does not "
+                "read it"
+            )
+        case _:
+            assert_never(ignored.because)
+
+
 def check_config(config: RoutinesConfig, *, systemd_unit: Path) -> list[ConfigFinding]:
     """Every problem of a loaded config on this host, in the order `validate` prints them:
     warnings, then errors, with the loader's own errors first among the errors.
@@ -188,25 +245,12 @@ def check_config(config: RoutinesConfig, *, systemd_unit: Path) -> list[ConfigFi
                     f"fail with no_report; tell the agent to write its summary there"
                 )
 
-    # Issue 071: a `verify` the job inherited but its kind does not honor would otherwise
-    # be dropped without a word; and a prompt that runs /code-review with no
-    # `review_posted` gate is done on the agent's word, the #839 incident.
+    # A key that does nothing would otherwise be dropped without a word; and a prompt that
+    # runs /code-review with no `review_posted` gate is done on the agent's word, the #839
+    # incident.
     for job in config.jobs:
-        if job.ignored_pick:
-            warnings.append(
-                f"{job.name}: inherits pick from defaults but kind {job.kind} does "
-                f"not honor it (issue 073)"
-            )
-        if job.ignored_verify:
-            warnings.append(
-                f"{job.name}: inherits verify from defaults but kind {job.kind} does "
-                f"not honor it yet (issue 071 phase A)"
-            )
-        if job.ignored_fallback_model:
-            warnings.append(
-                f"{job.name}: inherits fallback_model from defaults but agent_kind "
-                f"{job.agent_kind} has no model selection (issue 109)"
-            )
+        for ignored in job.ignored_keys:
+            warnings.append(_ignored_key_warning(job, ignored))
         if job.fallback_model and (why := _why_fallback_is_unused(job)):
             warnings.append(
                 f"{job.name}: fallback_model is never used: {why} (issue 109)"
@@ -259,7 +303,10 @@ def check_config(config: RoutinesConfig, *, systemd_unit: Path) -> list[ConfigFi
             f"expect a new history-<timestamp>.jsonl per tick"
         )
 
-    problems += _check_systemd_timeout(config, systemd_unit)
+    unit_finding = _check_systemd_timeout(config, systemd_unit)
+    if unit_finding is not None:
+        found = warnings if unit_finding.severity == "warning" else problems
+        found.append(unit_finding.message)
 
     return [
         *(ConfigFinding("warning", message) for message in warnings),
@@ -267,15 +314,17 @@ def check_config(config: RoutinesConfig, *, systemd_unit: Path) -> list[ConfigFi
     ]
 
 
-def _check_systemd_timeout(config: RoutinesConfig, unit_path: Path) -> list[str]:
+def _check_systemd_timeout(
+    config: RoutinesConfig, unit_path: Path
+) -> ConfigFinding | None:
     """If the systemd service unit exists, make sure its TimeoutStartSec covers a tick running
     every enabled job sequentially in the worst case — a unit with too small a value (or the
     tempting `infinity`) can leave a wedged tick blocking every future run forever. Silently
     skipped if the unit file isn't found, since `validate` is also usable before deployment
-    exists."""
+    exists. A unit that covers that but not every agent start of a PR gate is a warning."""
     enabled_jobs = [job for job in config.jobs if job.enabled]
     if not enabled_jobs or not unit_path.exists():
-        return []
+        return None
 
     directive_lines = [
         line
@@ -285,19 +334,21 @@ def _check_systemd_timeout(config: RoutinesConfig, unit_path: Path) -> list[str]
     text = "\n".join(directive_lines)
 
     if re.search(r"^TimeoutStartSec=infinity\s*$", text, re.MULTILINE):
-        return [
-            f"{unit_path}: TimeoutStartSec=infinity is a trap — see docs/plan-v1.md §3"
-        ]
+        return ConfigFinding(
+            "error",
+            f"{unit_path}: TimeoutStartSec=infinity is a trap — see docs/plan-v1.md §3",
+        )
 
     match = _TIMEOUT_START_SEC_RE.search(text)
     if match is None:
-        return [f"{unit_path}: no TimeoutStartSec= line found"]
+        return ConfigFinding("error", f"{unit_path}: no TimeoutStartSec= line found")
 
     unit_timeout_s = _parse_systemd_seconds(match.group("value"))
     if unit_timeout_s is None:
-        return [
-            f"{unit_path}: could not parse TimeoutStartSec={match.group('value')!r}"
-        ]
+        return ConfigFinding(
+            "error",
+            f"{unit_path}: could not parse TimeoutStartSec={match.group('value')!r}",
+        )
 
     # A tick runs every due job sequentially in one service invocation, so the worst case is
     # every enabled job being due at once.
@@ -309,5 +360,23 @@ def _check_systemd_timeout(config: RoutinesConfig, unit_path: Path) -> list[str]
             f"enabled job's start+run timeout ({total_job_seconds:.0f}s, worst case for one "
             f"tick) plus {SYSTEMD_TIMEOUT_MARGIN_SECONDS}s margin = {required_s:.0f}s — bump it"
         )
-        return [message]
-    return []
+        return ConfigFinding("error", message)
+
+    # `tick_budget_ms` counts one agent start for a gated job, and a PR gate starts one per
+    # worker. Only warned about: requiring it would fail configs that pass today.
+    later_starts_s = (
+        sum(
+            (job.max_workers_per_tick - 1) * job.start_timeout_ms
+            for job in enabled_jobs
+            if job.kind == "gated" and job.target == "pr"
+        )
+        / 1000
+    )
+    if unit_timeout_s < required_s + later_starts_s:
+        return ConfigFinding(
+            "warning",
+            f"{unit_path}: TimeoutStartSec={unit_timeout_s:.0f} covers one agent start for "
+            "each PR gate job, not one per worker: with every start a tick may need "
+            f"{required_s + later_starts_s:.0f}s — bump it",
+        )
+    return None

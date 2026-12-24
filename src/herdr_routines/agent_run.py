@@ -11,7 +11,7 @@ caller that keeps the pane while it judges the work (the pipeline's stages).
 import logging
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -82,6 +82,12 @@ def effective_failure_markers(configured: tuple[str, ...] | None) -> tuple[str, 
     documented empty-list opt-out back on.
     """
     return DEFAULT_FAILURE_MARKERS if configured is None else configured
+
+
+def failure_marker_args(markers: Sequence[str]) -> list[str]:
+    """The `--failure-marker` flags that give `pipeline-run` these markers. No marker is
+    sent as one empty value, since `pipeline-run` reads no flag at all as the defaults."""
+    return [arg for marker in markers or ("",) for arg in ("--failure-marker", marker)]
 
 
 # Bound for the one-shot no_report nudge (issue 032): a settled idle/done agent that wrote no

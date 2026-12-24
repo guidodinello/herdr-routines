@@ -12,7 +12,7 @@ from pathlib import Path
 from logger import get_logger
 
 from herdr_routines import pipeline_state
-from herdr_routines.agent_run import effective_failure_markers
+from herdr_routines.agent_run import effective_failure_markers, failure_marker_args
 from herdr_routines.config import (
     Job,
 )
@@ -222,11 +222,10 @@ def _build_pipeline_launch_argv(
     ]
     if job.model:
         argv += ["--model", job.model]
-    # Same default the routine-job watchdog uses (agent_run.DEFAULT_FAILURE_MARKERS) — the
-    # launcher polls the orchestrator's visible screen for this so a quota-exhaustion wedge
-    # fails fast instead of burning the full deadline.
-    for marker in effective_failure_markers(job.failure_markers):
-        argv += ["--failure-marker", marker]
+    # Same default the routine-job watchdog uses (agent_run.DEFAULT_FAILURE_MARKERS). The
+    # launcher only forwards these to `pipeline-run`, which watches each stage's screen for
+    # them so a quota-exhaustion wedge fails fast instead of burning the full deadline.
+    argv += failure_marker_args(effective_failure_markers(job.failure_markers))
     return argv
 
 

@@ -8,12 +8,14 @@ from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from herdr_routines import pipeline_watchdog
+from herdr_routines import cli, pipeline_watchdog
 from herdr_routines import tick as tick_module
+from herdr_routines.agent_run import DEFAULT_FAILURE_MARKERS
 from herdr_routines.auto_fix import GithubEvent, attempt_count_for_pr
 from herdr_routines.config import (
     PIPELINE_CATCH_UP_MINUTES,
@@ -2444,6 +2446,63 @@ def test_reboot_resumes_a_manual_run_with_its_markers_and_trigger(
     # The resumed run is still a manual one, so it did not use up a cron occurrence.
     (summary,) = host.tick(done_at + timedelta(seconds=1))
     assert summary.startswith("nightly-pipeline: dispatched")
+
+
+def _markers_pipeline_run_scans_for(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, launcher_argv: list[str]
+) -> tuple[str, ...]:
+    """What `pipeline-run` watches for, given the `--failure-marker` flags of a
+    `pipeline-launch.sh` command line the tick built. The launcher forwards them as they
+    are (test_pipeline_launch_sh)."""
+    flags = [
+        part
+        for i, arg in enumerate(launcher_argv)
+        if arg == "--failure-marker"
+        for part in (arg, launcher_argv[i + 1])
+    ]
+    monkeypatch.setenv("HERDR_PLUGIN_CONFIG_DIR", str(tmp_path / "no-config"))
+    seen: list[tuple[str, ...]] = []
+
+    def run_pipeline(
+        *, failure_markers: tuple[str, ...], **_kwargs: object
+    ) -> SimpleNamespace:
+        seen.append(failure_markers)
+        return SimpleNamespace(outcome="ok")
+
+    monkeypatch.setattr(cli, "run_pipeline", run_pipeline)
+    paths = ["--state-json", "--report", "--prompts-dir"]
+    argv = ["pipeline-run", "--run-id", "20261224T020000Z"]
+    for flag in paths:
+        argv += [flag, str(tmp_path / flag.strip("-"))]
+    assert cli.main([*argv, *flags]) == 0
+    (markers,) = seen
+    return markers
+
+
+@pytest.mark.parametrize(
+    ("configured", "scanned_for"),
+    [
+        ((), ()),
+        (None, DEFAULT_FAILURE_MARKERS),
+        (("out of credits",), ("out of credits",)),
+    ],
+    ids=["empty_list_turns_it_off", "unset_means_defaults", "configured"],
+)
+def test_pipeline_launch_and_resume_scan_for_the_jobs_failure_markers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    configured: tuple[str, ...] | None,
+    scanned_for: tuple[str, ...],
+) -> None:
+    """`failure_markers: []` used to reach `pipeline-run` as no flag at all, which it
+    reads as "use the defaults", so a pipeline could not turn the quota scan off."""
+    host = _RebootedHost(tmp_path, monkeypatch, failure_markers=configured)
+    assert host.watchdog(host.now) == [True]
+
+    (launch,) = host.launches
+    (resume,) = host.resumes
+    assert _markers_pipeline_run_scans_for(monkeypatch, tmp_path, launch) == scanned_for
+    assert _markers_pipeline_run_scans_for(monkeypatch, tmp_path, resume) == scanned_for
 
 
 @pytest.mark.parametrize(

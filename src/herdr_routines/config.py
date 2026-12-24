@@ -6,6 +6,7 @@ needs a `Job` does not load one.
 
 import os
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, TypedDict
@@ -277,120 +278,324 @@ class JobInvariantError(RuntimeError):
     only fires on a `Job` built without validation (a programming error, not a bad file)."""
 
 
+# A job's kind as its file writes it: `kind: review` loads as a routine (issue 076).
+WrittenKind = JobKind | Literal["review"]
+
+# The `field(metadata=...)` entry that makes a `Job` field a job key.
+JOB_KEY = "job_key"
+
+
 @dataclass(frozen=True, slots=True)
+class JobKey:
+    """What a job file may say about the `Job` field that carries this. A field without one
+    is not a key (`trigger_event`, `ignored_keys`).
+
+    A plain key is read from the declaration alone: its field gives the type, which picks
+    the reader, and the default, unless `config_file` gives a kind its own default. A
+    `resolved` one needs other keys or rules of its own, so the loader computes it, the
+    default included."""
+
+    shared: bool = False  # also accepted in defaults.yaml
+    resolved: bool = False
+    minimum: int = 1  # the lowest value of a plain int key: 1 or 0
+    # The written kinds that read it; None = all of them, or a rule in `validate` speaks
+    # for it. `validate` warns when the job file of another kind gives it a value.
+    kinds: frozenset[WrittenKind] | None = None
+    # Outside `kinds` a plain key is not even checked, so a malformed value still loads.
+    unchecked_elsewhere: bool = False
+    # Written kind -> the rest of "'<key>' ..." when that kind's job file cannot set it.
+    refused: Mapping[WrittenKind, str] = field(default_factory=dict)
+
+    @property
+    def metadata(self) -> dict[str, JobKey]:
+        return {JOB_KEY: self}
+
+
+# Who reads a key that not every kind does.
+_RUNS_AN_AGENT_IN_THE_TICK: frozenset[WrittenKind] = frozenset(
+    {"routine", "gated", "audit", "review"}
+)
+_PIPELINE: frozenset[WrittenKind] = frozenset({"pipeline"})
+_AUDIT: frozenset[WrittenKind] = frozenset({"audit"})
+
+_NOT_ON_REVIEW = (
+    "is not applicable to kind: review (the job has no single checkout or gate; "
+    "per-repo checkouts are discovered at tick time)"
+)
+
+
+# Why a key's value does nothing for a job; `validate` words each. The first two are about a
+# value inherited from `defaults.yaml`, the rest about one the job file gives.
+IgnoredBecause = Literal[
+    "kind_drops_inherited",  # the job's kind does not honor it
+    "agent_kind_drops_inherited",  # the job's agent_kind cannot select a model
+    "kind_does_not_read",
+    "only_defaults_are_read",  # no kind reads it from a job file
+    "base_target_does_not_read",  # a gated job with a base target has one worker
+    "single_target_does_not_read",  # a routine without a multi-target `pick`
+    "event_check_does_not_read",  # a gated job that a `github_event` check starts
+    "only_first_event_is_polled",
+    "cronless_does_not_read",  # no cron occurrence to miss or to catch up on
+    "request_only_does_not_read",  # a run somebody asked for is not retried
+]
+
+
+@dataclass(frozen=True, slots=True)
+class IgnoredKey:
+    """A key whose value does nothing for this job."""
+
+    key: str
+    because: IgnoredBecause
+    kind: WrittenKind  # as the job file spells it: `review` loads as a routine
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class Job:
-    name: str
-    enabled: bool
+    name: str = field(metadata=JobKey(resolved=True).metadata)
+    enabled: bool = field(default=True, metadata=JobKey().metadata)
     # The cron trigger (issue 075); None for a job that only fires on an event or a request.
-    cron: str | None
-    repo: Path
-    workspace: WorkspaceMode
-    base: str
-    agent_kind: str
-    model: str | None
-    prompt: str | None  # None = no prompt set (engine default, or empty for a routine)
-    timeout_ms: int
-    start_timeout_ms: int
-    catch_up_minutes: int
-    timezone: str
-    on_missed: OnMissed
+    cron: str | None = field(metadata=JobKey(resolved=True).metadata)
+    repo: Path = field(
+        metadata=JobKey(resolved=True, refused={"review": _NOT_ON_REVIEW}).metadata
+    )
+    workspace: WorkspaceMode = field(
+        default="worktree",
+        metadata=JobKey(
+            shared=True,
+            refused={
+                "pipeline": "is not applicable to kind: pipeline (the orchestrator "
+                "owns its own worktree, created from the parent clone)",
+                "review": _NOT_ON_REVIEW,
+            },
+        ).metadata,
+    )
+    base: str = field(
+        default="main",
+        metadata=JobKey(
+            kinds=frozenset({"routine", "gated", "pipeline", "audit"})
+        ).metadata,
+    )
+    agent_kind: str = field(
+        default="claude",
+        metadata=JobKey(
+            kinds=_RUNS_AN_AGENT_IN_THE_TICK, shared=True, resolved=True
+        ).metadata,
+    )
+    model: str | None = field(
+        default=None,
+        metadata=JobKey(kinds=_RUNS_AN_AGENT_IN_THE_TICK, resolved=True).metadata,
+    )
+    # None = no prompt set (engine default, or empty for a routine)
+    prompt: str | None = field(
+        default=None,
+        metadata=JobKey(kinds=_RUNS_AN_AGENT_IN_THE_TICK, resolved=True).metadata,
+    )
+    timeout_ms: int = field(
+        default=1_800_000,
+        metadata=JobKey(kinds=_RUNS_AN_AGENT_IN_THE_TICK, shared=True).metadata,
+    )
+    start_timeout_ms: int = field(
+        default=120_000,
+        metadata=JobKey(kinds=_RUNS_AN_AGENT_IN_THE_TICK, shared=True).metadata,
+    )
+    catch_up_minutes: int = field(
+        default=120,
+        metadata=JobKey(
+            shared=True,
+            minimum=0,
+            refused={
+                "pipeline": "is not applicable to kind: pipeline (fixed at "
+                f"PIPELINE_CATCH_UP_MINUTES={PIPELINE_CATCH_UP_MINUTES} — enough to absorb "
+                "ordinary same-night tick delay, not to fire late into the workday; remove "
+                "the key)"
+            },
+        ).metadata,
+    )
+    timezone: str = field(
+        default="UTC", metadata=JobKey(shared=True, resolved=True).metadata
+    )
+    on_missed: OnMissed = field(default="log", metadata=JobKey(shared=True).metadata)
     # Notification policy (issue 009): "always" | "terminal" (default) | "on-finding" |
     # "on-failure". Governs tick.py's terminal-state `_notify()` calls; `on_missed` is
     # unaffected — see tick._notify_gate.
-    notify_policy: NotifyPolicy = "terminal"
+    notify_policy: NotifyPolicy = field(
+        default="terminal", metadata=JobKey(shared=True).metadata
+    )
     # Optional git URL for managed clone lifecycle.
-    repository: str | None = None
+    repository: str | None = field(
+        default=None,
+        metadata=JobKey(resolved=True, refused={"review": _NOT_ON_REVIEW}).metadata,
+    )
     # Screen markers scanned after a failed prompt wait and after a settled opencode run with
     # no report (docs/failure-reaping.md §3.2). None = agent_run.DEFAULT_FAILURE_MARKERS.
-    failure_markers: tuple[str, ...] | None = None
+    failure_markers: tuple[str, ...] | None = field(
+        default=None, metadata=JobKey(shared=True, resolved=True).metadata
+    )
     # Model tried once more when the primary one hits its quota wall: a routine job's second
     # run (routine_flow), or a gated or audit job's second agent
     # (agent_run.run_agent_with_fallback). None = no second attempt. Usually set under
     # `defaults:` so every job sharing a provider's free-tier pool shares one fallback provider.
-    fallback_model: str | None = None
-    # The `fallback_model` inherited from defaults.yaml that this job's agent_kind cannot
-    # select, kept so `validate` can say so.
-    ignored_fallback_model: str | None = None
+    # No `kinds`: whether a job ever uses it depends on more than its kind, and
+    # `validate._why_fallback_is_unused` speaks for every job that cannot.
+    fallback_model: str | None = field(
+        default=None, metadata=JobKey(shared=True, resolved=True).metadata
+    )
     # Unified gate model: ordered checks that gate the fix agent (None = plain job).
-    checks: tuple[GateCheck, ...] | None = None
+    checks: tuple[GateCheck, ...] | None = field(
+        default=None,
+        metadata=JobKey(resolved=True, refused={"review": _NOT_ON_REVIEW}).metadata,
+    )
     # Inferred from check kinds or explicit override: "pr" | "base".
-    target: JobTarget | None = None
+    target: JobTarget | None = field(
+        default=None,
+        metadata=JobKey(
+            kinds=frozenset({"gated", "audit", "review"}), resolved=True
+        ).metadata,
+    )
     # Dispatch cap per tick.
-    max_workers_per_tick: int = 3
+    max_workers_per_tick: int = field(
+        default=3,
+        metadata=JobKey(
+            kinds=frozenset({"gated", "review"}),
+            refused={
+                "audit": "is not applicable to kind: audit (use 'max_findings_per_dispatch')"
+            },
+        ).metadata,
+    )
     # How many targets one routine run acts on (issue 076): one agent per target, in turn,
     # inside the occurrence. Above 1 needs a multi-target selector (`pick: my_open_prs`).
-    max_targets_per_run: int = 1
+    max_targets_per_run: int = field(
+        default=1,
+        metadata=JobKey(
+            kinds=frozenset({"routine"}),
+            refused={
+                "review": "is not applicable to kind: review (its cap is 'max_workers_per_tick')"
+            },
+        ).metadata,
+    )
     # Retry budget keyed per target (per gate branch for base, per PR number for pr).
-    max_attempts_per_target: int = 3
+    max_attempts_per_target: int = field(
+        default=3, metadata=JobKey(kinds=_RUNS_AN_AGENT_IN_THE_TICK).metadata
+    )
     # Scheduling-only mode discriminator (issue 026, unified in 049):
     # "routine" | "gated" | "pipeline" | "audit". kind is the exhaustive single
     # source of truth for how a job is dispatched; it never serializes into history.jsonl
     # (records store job name / state / run_id / outcome extras; status/scheduled join
     # live config + history by job name only — see cli.py:432-434 / cli.py:481).
-    kind: JobKind = "routine"
-    # Prompt source file, read by the pipeline launcher script (not by `config_file.load_config`).
-    # Required for kind: pipeline; a plain routine may also use it as an I/O convenience.
-    prompt_file: str | None = None
+    kind: JobKind = field(default="routine", metadata=JobKey(resolved=True).metadata)
+    # Required for kind: pipeline and checked to exist by `validate`, but read by nobody
+    # since the launcher stopped starting the orchestrator agent (issue 123).
+    prompt_file: str | None = field(
+        default=None, metadata=JobKey(kinds=_PIPELINE, resolved=True).metadata
+    )
     # Orchestrator wall-clock budget in ms, feeding the generated systemd unit's
     # RuntimeMaxSec and the reconcile-staleness bound in tick._process_pipeline_job.
     # Required for kind: pipeline; unused for kind: routine (job.timeout_ms applies instead).
-    deadline_ms: int | None = None
+    deadline_ms: int | None = field(
+        default=None, metadata=JobKey(kinds=_PIPELINE, resolved=True).metadata
+    )
     # The `tmp_hygiene:` block as merged under this job (issue 027), kept for validation
     # only. The tick's reap reads `RoutinesConfig.tmp_hygiene`; a per-job value is
     # ignored because the reap runs once per tick, not per job.
-    tmp_hygiene: TmpHygieneConfig | None = None
+    tmp_hygiene: TmpHygieneConfig | None = field(
+        default=None,
+        metadata=JobKey(kinds=frozenset(), shared=True, resolved=True).metadata,
+    )
     # Per-job retry for transient failures (issue 008): total extra attempts after
     # the first failure. 0 = no retries (default). NOT inheritable via defaults.yaml.
-    retry_attempts: int = 0
+    retry_attempts: int = field(default=0, metadata=JobKey(resolved=True).metadata)
     # Whitelist of RunOutcome.reason values eligible for retry. None = no eligible
     # reasons (so retry_attempts is inert). NOT inheritable via defaults.yaml.
-    retry_on: tuple[str, ...] | None = None
+    retry_on: tuple[str, ...] | None = field(
+        default=None, metadata=JobKey(resolved=True).metadata
+    )
     # -- kind: audit (issue 057) ---------------------------------------------------
     # The audit command/skill and its own timeout. Required for kind: audit, None
     # otherwise. NOT inheritable via defaults.yaml (per-job identity).
-    audit: AuditSpec | None = None
+    audit: AuditSpec | None = field(
+        default=None,
+        metadata=JobKey(
+            resolved=True,
+            refused=dict.fromkeys(
+                ("routine", "gated", "pipeline", "review"), "requires kind: audit"
+            ),
+        ).metadata,
+    )
     # Max findings dispatched for a fix in a single cycle (the rest wait, most severe
     # first). Bounds the PR blast radius of one audit night.
-    max_findings_per_dispatch: int = 10
+    max_findings_per_dispatch: int = field(
+        default=10,
+        metadata=JobKey(kinds=_AUDIT, unchecked_elsewhere=True).metadata,
+    )
     # Resolved-ledger entries older than this are pruned. Open entries are never pruned.
-    ledger_retention_days: int = 90
+    ledger_retention_days: int = field(
+        default=90,
+        metadata=JobKey(kinds=_AUDIT, unchecked_elsewhere=True).metadata,
+    )
     # On a cold start (no ledger): adopt the current findings as the baseline and
     # dispatch nothing. False = treat the first report as the first dispatch set.
-    adopt_baseline: bool = True
+    adopt_baseline: bool = field(
+        default=True,
+        metadata=JobKey(kinds=_AUDIT, unchecked_elsewhere=True).metadata,
+    )
     # The fix worker's prompt template, seeded with $ROUTINE_FINDINGS. None = the
     # built-in default. NOT inheritable via defaults.yaml.
-    fix_prompt: str | None = None
+    fix_prompt: str | None = field(
+        default=None, metadata=JobKey(kinds=_AUDIT, resolved=True).metadata
+    )
     # -- pick: my_open_prs (issues 055, 076) ----------------------------------------
     # Which PR sets to watch: a non-empty, duplicate-free subset of
     # {author, review_requested}. Required for `pick: my_open_prs`, None otherwise.
-    select: tuple[ReviewSelectMode, ...] | None = None
+    select: tuple[ReviewSelectMode, ...] | None = field(
+        default=None, metadata=JobKey(resolved=True).metadata
+    )
     # Opt in to reviewing `auto/*` (pipeline-owned) branches too; default off so a
     # pipeline PR is never reviewed twice.
-    include_auto_branches: bool = False
+    include_auto_branches: bool = field(
+        default=False, metadata=JobKey(resolved=True).metadata
+    )
     # Post-run verify gates (issue 071), run by `runner.execute_run` after the agent settles
     # with a report; any failure makes the run `failed` (`verify_failed:<gate>`). Only a
     # routine job honors it. Inheritable via defaults.yaml; an explicit `[]` opts out.
-    verify: tuple[VerifyGate, ...] = ()
-    # The `verify` a non-routine job inherited from defaults.yaml and does not honor. Kept
-    # so `validate` can say so instead of dropping it silently.
-    ignored_verify: tuple[VerifyGate, ...] = ()
+    verify: tuple[VerifyGate, ...] = field(
+        default=(),
+        metadata=JobKey(
+            shared=True,
+            resolved=True,
+            refused={
+                "review": "is fixed by kind: review (it is [review_posted]); use "
+                "kind: routine with pick: my_open_prs to choose gates"
+            },
+        ).metadata,
+    )
     # Target selector (issue 073), run before dispatch by `tick._run_routine` (the tick
     # and `herdr-routines run` both land there, issue 074): no target skips the run
     # (`no_target`), a target reaches the prompt as $ROUTINE_TARGET and the verify gates.
     # Only a routine job honors it. Inheritable via defaults.yaml; an explicit null opts out.
-    pick: TargetSelector | None = None
-    # The `pick` a non-routine job inherited from defaults.yaml and does not honor, kept so
-    # `validate` can say so instead of dropping it silently.
-    ignored_pick: TargetSelector | None = None
+    pick: TargetSelector | None = field(
+        default=None,
+        metadata=JobKey(
+            shared=True,
+            resolved=True,
+            refused={
+                "review": "is fixed by kind: review (it is my_open_prs); use "
+                "kind: routine with pick: my_open_prs"
+            },
+        ).metadata,
+    )
     # Labels that exempt a PR from `oldest_unreviewed_pr` (issue 101): a PR carrying any
     # of them is skipped, matched case-insensitively by whole name. Empty = no skip, so
     # selection is unchanged. NOT inheritable via defaults.yaml (it needs one exact pick).
-    pick_skip_labels: tuple[str, ...] = ()
+    pick_skip_labels: tuple[str, ...] = field(
+        default=(), metadata=JobKey(resolved=True).metadata
+    )
     # Event trigger (issue 075): a `github_event` query polled every tick, firing the job
     # once per new matching event. Reuses issue 014's check shape and `last_seen_event_ids`.
     trigger_event: GateCheck | None = None
     # Request trigger (issue 075): the job may be started by Telegram `/job <name>`.
     request: bool = False
+    # What the loader dropped or never reads, kept so `validate` can say so.
+    ignored_keys: tuple[IgnoredKey, ...] = ()
 
     @property
     def agent_name(self) -> str:

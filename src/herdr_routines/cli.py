@@ -519,9 +519,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--failure-marker",
         action="append",
         default=None,
-        help="text to watch each stage's screen for (repeatable; default: "
-        "'Free usage exceeded'). Two consecutive sightings of the same marker end the "
-        "run as failed (quota_exhausted) instead of waiting out the deadline",
+        help="text to watch each stage's screen for (repeatable). No flag means "
+        "agent_run.DEFAULT_FAILURE_MARKERS; a single empty value means none. "
+        "Two consecutive sightings of the same marker end that stage's wait as "
+        "quota_exhausted instead of waiting out the stage's timeout: a stage with a "
+        "fallback_model is retried on it, and otherwise the run fails",
     )
     p_pipeline_run.set_defaults(handler=_cmd_pipeline_run)
 
@@ -1352,7 +1354,12 @@ def _cmd_pipeline_run(args: argparse.Namespace) -> int:
         state_json=args.state_json,
         report=args.report,
         prompts_dir=args.prompts_dir,
-        failure_markers=tuple(args.failure_marker or DEFAULT_FAILURE_MARKERS),
+        failure_markers=(
+            DEFAULT_FAILURE_MARKERS
+            if args.failure_marker is None
+            # An empty value is how a sender says "watch for nothing".
+            else tuple(marker for marker in args.failure_marker if marker)
+        ),
         trusted_review_authors=_configured_trusted_review_authors(args),
     )
     if result.outcome == "ok":

@@ -338,6 +338,18 @@ def test_launcher_matches_a_custom_failure_marker(tmp_path: Path) -> None:
     assert _pipeline_run_marker_args(call_log) == ["Custom quota wall", "Rate limited"]
 
 
+def test_launcher_forwards_the_empty_marker_that_turns_the_scan_off(
+    tmp_path: Path,
+) -> None:
+    """`failure_markers: []` arrives as one empty value. Dropped, `pipeline-run` would
+    get no flag and apply the default markers."""
+    _report_path, call_log = _run_launcher(
+        tmp_path, settle_status="idle", failure_markers=("",)
+    )
+
+    assert _pipeline_run_marker_args(call_log) == [""]
+
+
 def test_launcher_hands_pipeline_run_the_tick_computed_deadline(tmp_path: Path) -> None:
     """One deadline, computed once, and it reaches prepare verbatim — the 2026-09-28
     bug was a caller recomputing it as a year in the past. `pipeline-run` then reads it

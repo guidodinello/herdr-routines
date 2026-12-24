@@ -85,13 +85,15 @@ def _attribute_reads() -> set[str]:
 
 def _config_fields() -> list[tuple[str, str]]:
     """Every field of every dataclass defined in config.py, so a new nested config block
-    is covered without editing this test."""
+    is covered without editing this test. `JobKey` is not config: it declares which keys a
+    job file has, and only the loader reads it."""
     return [
         (obj.__name__, f.name)
         for obj in vars(config).values()
         if isinstance(obj, type)
         and dataclasses.is_dataclass(obj)
         and obj.__module__ == config.__name__
+        and obj is not config.JobKey
         for f in dataclasses.fields(obj)
     ]
 
