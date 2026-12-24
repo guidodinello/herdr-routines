@@ -16,12 +16,10 @@ import yaml
 
 from herdr_routines import audit_flow, dispatch_common, tick
 from herdr_routines.auto_fix import consecutive_base_gate_failures
-from herdr_routines.config import (
-    _DEFAULTS_ALLOWED_KEYS,
+from herdr_routines.config import AuditSpec, Job
+from herdr_routines.config_file import (
     VALID_JOB_KINDS,
-    AuditSpec,
     ConfigError,
-    Job,
     load_config,
     load_config_dir,
 )
@@ -236,7 +234,6 @@ def test_audit_job_config_validation(tmp_path: Path) -> None:
     assert _load_jobs(tmp_path, ok).job("audit-type-health").fix_prompt == "fix it"
 
     # ...but not inheritable via defaults.yaml.
-    assert "fix_prompt" not in _DEFAULTS_ALLOWED_KEYS
     jobs_dir = _jobs_d(
         tmp_path,
         {
@@ -244,7 +241,7 @@ def test_audit_job_config_validation(tmp_path: Path) -> None:
             "audit-type-health.yaml": yaml.safe_dump(_base_audit_job()),
         },
     )
-    with pytest.raises(ConfigError, match="fix_prompt"):
+    with pytest.raises(ConfigError, match=r"unknown key.*fix_prompt"):
         load_config_dir(jobs_dir)
 
     assert "audit" in VALID_JOB_KINDS

@@ -9,7 +9,8 @@ from pathlib import Path
 import pytest
 
 from herdr_routines.cli import main
-from herdr_routines.config import GateCheck, Job, RoutinesConfig, load_config
+from herdr_routines.config import GateCheck, Job, RoutinesConfig
+from herdr_routines.config_file import load_config
 from herdr_routines.digest import build_digest, digest_now, render_digest
 from herdr_routines.history import (
     STALE_MARGIN,

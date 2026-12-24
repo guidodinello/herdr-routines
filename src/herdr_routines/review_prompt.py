@@ -1,6 +1,6 @@
 """The review marker and the engine's review prompt (issue 055).
 
-A leaf module: `config` seeds a `kind: review` job's prompt from it at load time, and
+A leaf module: `config_file` seeds a `kind: review` job's prompt from it at load time, and
 the guards that look for the marker read the same definition.
 """
 

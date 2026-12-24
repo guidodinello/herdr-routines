@@ -22,7 +22,8 @@ import pytest
 
 from herdr_routines import cli, runner, tick, verify
 from herdr_routines.auto_fix import build_review_agent_name
-from herdr_routines.config import RoutinesConfig, TmpHygieneConfig, load_config_dir
+from herdr_routines.config import RoutinesConfig, TmpHygieneConfig
+from herdr_routines.config_file import load_config_dir
 from herdr_routines.github import (
     AuthoredText,
     Comment,

@@ -50,6 +50,7 @@ from herdr_routines.tick import run_tick
 from tests.dispatch_modules import patch_dispatch
 from tests.fake_github import FakeGitHub, check, feedback, pr, thread
 from tests.gh_wire import GhWire, wire_pr
+from tests.test_validate import unit_problems
 
 
 def fetch_thread_bodies(gh: Any, **kwargs: Any) -> str:
@@ -474,7 +475,7 @@ def test_auto_fix_logs_history_and_report(tmp_history_path: Path) -> None:
 def test_auto_fix_config_validation(tmp_config_path: Path) -> None:
     """Criterion 8: Config validation rejects invalid check settings and
     applies valid defaults."""
-    from herdr_routines.config import ConfigError, load_config
+    from herdr_routines.config_file import ConfigError, load_config
 
     # Valid config with pr_health checks
     text = """
@@ -965,7 +966,7 @@ def test_auto_fix_gate_config_validation(tmp_config_path: Path) -> None:
     target outside pr|base rejected, explicit target mismatch rejected,
     pr_health+command rejected, per-check timeout_ms positive,
     base non-empty string, checks: [] = plain job."""
-    from herdr_routines.config import ConfigError, load_config
+    from herdr_routines.config_file import ConfigError, load_config
 
     def _write(path: Path, text: str) -> Path:
         path.write_text(text)
@@ -1078,10 +1079,9 @@ def test_auto_fix_gate_branch_and_agent_name() -> None:
 
 
 def test_auto_fix_gate_systemd_timeout_budget(tmp_path: Path) -> None:
-    """Acceptance 7: _check_systemd_timeout general form:
+    """Acceptance 7: the systemd budget's general form:
     start + gate_slop + sum(check.timeout_ms) + (pr ? max_workers : 1) * timeout_ms
     + (pr ? max_workers * sum(check.timeout_ms) : 0), no double-count for base."""
-    from herdr_routines.cli import _check_systemd_timeout
 
     unit = tmp_path / "x.service"
 
@@ -1118,7 +1118,7 @@ def test_auto_fix_gate_systemd_timeout_budget(tmp_path: Path) -> None:
     config = RoutinesConfig(jobs=(base_job,))
     # base: 30 + 60 + 120 + 100 = 310 + 300 = 610
     unit.write_text("[Service]\nTimeoutStartSec=610\n")
-    assert _check_systemd_timeout(config, unit) == []
+    assert unit_problems(config, unit) == []
 
     # PR target with commands: start + gate_slop + sum(checks) + max_workers * timeout_ms
     pr_job = _make_job(
@@ -1132,7 +1132,7 @@ def test_auto_fix_gate_systemd_timeout_budget(tmp_path: Path) -> None:
     config2 = RoutinesConfig(jobs=(pr_job,))
     # pr: 30 + 60 + 60 + 2*100 + 2*60 = 470 + 300 = 770
     unit.write_text("[Service]\nTimeoutStartSec=770\n")
-    assert _check_systemd_timeout(config2, unit) == []
+    assert unit_problems(config2, unit) == []
 
 
 # ---------------------------------------------------------------------------

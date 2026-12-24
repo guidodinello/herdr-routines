@@ -300,7 +300,7 @@ def test_spawn_fails_closed_without_allowlist(tmp_path: Path) -> None:
         assert mod.is_authorized(12345, "") is False
 
     # `validate` errors instead of treating unset as allow-all.
-    from herdr_routines.config import ConfigError, load_config
+    from herdr_routines.config_file import ConfigError, load_config
 
     assert mod  # keep module binding live for the pre-feature failure mode
     import tempfile
@@ -349,7 +349,7 @@ def test_spawn_unknown_target_lists_aliases(tmp_path: Path) -> None:
 
 
 def test_spawn_alias_map_validation(tmp_path: Path) -> None:
-    from herdr_routines.config import ConfigError, load_config
+    from herdr_routines.config_file import ConfigError, load_config
 
     good_repo = _git_repo(tmp_path / "good-repo")
 
@@ -817,7 +817,7 @@ def test_spawn_alias_model_is_validated_and_reaches_the_handler(
     ``SpawnAlias.model`` (``str | None``) reaches the handler as ``None`` when
     omitted and as the configured string per alias otherwise, through the new
     attribute reads (no dict re-flattening in between)."""
-    from herdr_routines.config import ConfigError, load_config
+    from herdr_routines.config_file import ConfigError, load_config
 
     mod = _spawn_module()
     repo = _git_repo(tmp_path / "repo")
@@ -904,7 +904,7 @@ def test_is_authorized_compares_int_and_str_ids_and_fails_closed(
 def test_private_chat_id_is_accepted_at_load(
     tmp_path: Path, allowed: Any, expected: str
 ) -> None:
-    from herdr_routines.config import load_config
+    from herdr_routines.config_file import load_config
 
     repo = _git_repo(tmp_path / "repo")
     cfg_path = tmp_path / "jobs.yaml"
@@ -919,7 +919,7 @@ def test_private_chat_id_is_accepted_at_load(
     [-123456789, -1001234567890, "'-1001234567890'", 0, "true", "abc", "'+123'"],
 )
 def test_non_private_chat_id_is_rejected_at_load(tmp_path: Path, allowed: Any) -> None:
-    from herdr_routines.config import ConfigError, load_config
+    from herdr_routines.config_file import ConfigError, load_config
 
     repo = _git_repo(tmp_path / "repo")
     cfg_path = tmp_path / "jobs.yaml"

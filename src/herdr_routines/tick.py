@@ -1400,7 +1400,7 @@ def _process_job(
 ) -> tuple[str, bool]:
     # kind: pipeline dispatches a detached systemd-run unit and returns immediately —
     # tick must never block on the multi-hour orchestrator run (issue 026). Checked first
-    # since config.py already rejects `checks:` on a pipeline job (mutually exclusive
+    # since config_file.py already rejects `checks:` on a pipeline job (mutually exclusive
     # dispatch paths); the order here is belt-and-braces, not load-bearing.
     if job.kind == "pipeline":
         return _process_pipeline_job(job, history_path, client=client, now=now)

@@ -2,7 +2,6 @@
 when there is nothing. The behaviour tests go through `run_tick` and `cli.main`, so they
 fail when the wiring is broken, not only when a selector function is."""
 
-import argparse
 import json
 import logging
 import subprocess
@@ -15,12 +14,10 @@ import pytest
 import yaml
 
 from herdr_routines import cli, verify
-from herdr_routines.config import (
-    MULTI_TARGET_SELECTORS,
+from herdr_routines.config import MULTI_TARGET_SELECTORS, Job, RoutinesConfig
+from herdr_routines.config_file import (
     VALID_TARGET_SELECTORS,
     ConfigError,
-    Job,
-    RoutinesConfig,
     load_config,
     load_config_dir,
 )
@@ -34,6 +31,7 @@ from herdr_routines.target_selectors import (
     select_target,
 )
 from herdr_routines.tick import run_tick
+from herdr_routines.validate import check_config
 from herdr_routines.verify import VerifyContext
 from tests.dispatch_modules import patch_dispatch
 from tests.fake_github import FakeGitHub, comment, pr
@@ -581,10 +579,8 @@ def test_selector_config_validation(
     # `kind: review` fixes its own selector: the default is overridden, not ignored.
     assert by_name["r"].pick == "my_open_prs"
     assert by_name["r"].ignored_pick is None
-    cli._cmd_validate(
-        argparse.Namespace(config=jobs_dir, systemd_unit=tmp_path / "x.service")
-    )
-    err = capsys.readouterr().err
+    findings = check_config(config, systemd_unit=tmp_path / "x.service")
+    err = "\n".join(f.message for f in findings if f.severity == "warning")
     assert "g: inherits pick from defaults but kind gated does not honor it" in err
     assert "a: inherits pick" not in err
     assert "r: inherits pick" not in err

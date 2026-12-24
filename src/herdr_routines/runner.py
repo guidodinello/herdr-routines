@@ -797,7 +797,7 @@ def execute_run(
     """Runs one job to completion (or failure) against a real or faked HerdrClient. Never
     raises — every failure mode is captured in the returned RunOutcome so `tick.py` can always
     write a terminal history record. (A `job.model` unsupported for `job.agent_kind` would raise
-    `ValueError` from `agent_start`, but `config.py` already rejects that combination at load
+    `ValueError` from `agent_start`, but `config_file.py` already rejects that combination at load
     time, so it can't reach here.)
 
     `placement` (issue 076) is a multi-target run's one target: the caller has already made

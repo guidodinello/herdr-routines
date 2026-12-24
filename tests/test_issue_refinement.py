@@ -6,7 +6,6 @@ selection + the "already refined" guard, the loop cap, frontmatter validation,
 the job file through the real config validator, and pipeline independence.
 """
 
-import argparse
 import json
 import re
 import subprocess
@@ -16,7 +15,7 @@ import pytest
 import yaml
 
 from herdr_routines import cli
-from herdr_routines.config import ConfigError, _build_job
+from herdr_routines.config_file import load_config
 from herdr_routines.issue_refinement import (
     ISSUE_REFINEMENT_CRON,
     MAX_ITERATIONS,
@@ -31,6 +30,7 @@ from herdr_routines.issue_refinement import (
     select_next_bullet,
     validate_issue_frontmatter,
 )
+from herdr_routines.validate import check_config
 
 ROADMAP = """# ROADMAP
 
@@ -115,7 +115,7 @@ def test_issue_refinement_pr_contains_valid_issue_file() -> None:
     assert errs and all("open" in e for e in errs)
 
 
-def test_issue_refinement_job_is_opencode_only() -> None:
+def test_issue_refinement_job_is_opencode_only(tmp_path: Path) -> None:
     job_path = (
         Path(__file__).parent.parent / "deploy" / "jobs.d" / "issue-refinement.yaml"
     )
@@ -126,7 +126,12 @@ def test_issue_refinement_job_is_opencode_only() -> None:
     assert "claude" not in data["prompt"].lower()
 
     # The real config validator accepts the file (schema, cron, agent_kind, …).
-    job = _build_job({**data, "name": "issue-refinement"}, {}, index=0)
+    jobs_dir = tmp_path / "jobs.d"
+    jobs_dir.mkdir()
+    job_file = jobs_dir / "issue-refinement.yaml"
+    job_file.write_text(job_path.read_text())
+    job = load_config(jobs_dir).job("issue-refinement")
+    assert job is not None
     assert job.agent_kind == "opencode"
     assert job.kind == "routine"
     assert job.model is not None and "claude" not in job.model.lower()
@@ -148,10 +153,10 @@ def test_issue_refinement_job_is_opencode_only() -> None:
         )
         is False
     )
-    with pytest.raises(ConfigError):
-        _build_job(
-            {**data, "name": "issue-refinement", "cron": "not-a-cron"}, {}, index=0
-        )
+    job_file.write_text(yaml.safe_dump({**data, "cron": "not-a-cron"}))
+    broken = load_config(jobs_dir)
+    assert broken.jobs == ()
+    assert any("cron" in error for error in broken.errors)
 
 
 # ---------------------------------------------------------------------------
@@ -1046,10 +1051,11 @@ def test_issue_refinement_prompt_runs_the_code_enforced_steps() -> None:
         assert parser.parse_args(argv).handler is cli._cmd_refine_issue
 
 
-def _validate_ns(config_path: Path, tmp_path: Path) -> argparse.Namespace:
-    return argparse.Namespace(
-        config=config_path, systemd_unit=tmp_path / "does-not-exist.service"
+def _findings(config_path: Path, tmp_path: Path, severity: str) -> str:
+    findings = check_config(
+        load_config(config_path), systemd_unit=tmp_path / "does-not-exist.service"
     )
+    return "\n".join(f.message for f in findings if f.severity == severity)
 
 
 def _write_refinement_jobs(tmp_path: Path, **overrides: str) -> Path:
@@ -1064,11 +1070,11 @@ def _write_refinement_jobs(tmp_path: Path, **overrides: str) -> Path:
 
 
 def test_validate_stays_silent_for_the_real_issue_refinement_job(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
 ) -> None:
     config = _write_refinement_jobs(tmp_path)
-    assert cli._cmd_validate(_validate_ns(config, tmp_path)) == 0
-    assert "not opencode-only" not in capsys.readouterr().err
+    assert _findings(config, tmp_path, "error") == ""
+    assert "not opencode-only" not in _findings(config, tmp_path, "warning")
 
 
 @pytest.mark.parametrize(
@@ -1080,14 +1086,14 @@ def test_validate_stays_silent_for_the_real_issue_refinement_job(
     ],
 )
 def test_validate_warns_when_issue_refinement_job_uses_claude(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], overrides: dict[str, str]
+    tmp_path: Path, overrides: dict[str, str]
 ) -> None:
     config = _write_refinement_jobs(tmp_path, **overrides)
     # A warning, not an error: exit code unchanged, same posture as the
     # $ROUTINE_REPORT checks.
-    assert cli._cmd_validate(_validate_ns(config, tmp_path)) == 0
+    assert _findings(config, tmp_path, "error") == ""
     assert "issue-refinement: runs `herdr-routines refine-issue` but is not " in (
-        capsys.readouterr().err
+        _findings(config, tmp_path, "warning")
     )
 
 

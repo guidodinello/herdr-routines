@@ -11,11 +11,10 @@ from typing import Literal, get_origin, get_type_hints
 
 import pytest
 
-from herdr_routines.config import (
-    _DEFAULTS_ALLOWED_KEYS,
+from herdr_routines.config import Job
+from herdr_routines.config_file import (
     VALID_JOB_KINDS,
     ConfigError,
-    Job,
     load_config,
     load_config_dir,
 )
@@ -290,13 +289,13 @@ jobs:
 def test_no_checks_is_not_none_outside_gated_job() -> None:
     """AC 7 supplement: grep src/herdr_routines/ for 'checks is not None' /
     'checks is None' — must only appear in _process_gated_job's two asserts
-    and config.py's checks-presence validation."""
+    and the checks-presence validation of config.py and config_file.py."""
     import re
 
     src_dir = Path(__file__).resolve().parent.parent / "src" / "herdr_routines"
     pattern = re.compile(r"checks is not None|checks is None")
 
-    allowed_files = {"tick.py", "config.py"}
+    allowed_files = {"tick.py", "config.py", "config_file.py"}
     allowed_contexts = {
         # tick.py: _process_gated_job's two asserts (intentional)
         "assert job.checks is not None",
@@ -309,8 +308,8 @@ def test_no_checks_is_not_none_outside_gated_job() -> None:
         for i, line in enumerate(py_file.read_text().splitlines(), 1):
             stripped = line.strip()
             if pattern.search(stripped) and stripped not in allowed_contexts:
-                # config.py: validation/parsing lines are allowed
-                if py_file.name == "config.py" and any(
+                # config.py, config_file.py: validation/parsing lines are allowed
+                if py_file.name in ("config.py", "config_file.py") and any(
                     kw in stripped
                     for kw in (
                         "checks_raw",
@@ -385,7 +384,7 @@ def test_routine_and_gated_regression_unchanged(tmp_path: Path) -> None:
 
 def test_gated_job_jobs_d_roundtrip(tmp_path: Path) -> None:
     """AC 9: a kind: gated job in a jobs.d/<name>.yaml loads with non-empty checks,
-    and neither kind nor checks is in _DEFAULTS_ALLOWED_KEYS."""
+    and neither kind nor checks can be set in defaults.yaml."""
     jobs_dir = _make_jobs_d(
         tmp_path,
         {
@@ -410,9 +409,10 @@ def test_gated_job_jobs_d_roundtrip(tmp_path: Path) -> None:
     assert len(job.checks) == 1
     assert job.checks[0].kind == "pr_health"
 
-    # kind and checks must NOT be in _DEFAULTS_ALLOWED_KEYS
-    assert "kind" not in _DEFAULTS_ALLOWED_KEYS
-    assert "checks" not in _DEFAULTS_ALLOWED_KEYS
+    for shared in ("kind: gated\n", "checks:\n  - pr_health:\n"):
+        (jobs_dir / "defaults.yaml").write_text(shared)
+        with pytest.raises(ConfigError, match="unknown key"):
+            load_config(jobs_dir)
 
 
 # -- AC 10: status renders gated job -------------------------------------------

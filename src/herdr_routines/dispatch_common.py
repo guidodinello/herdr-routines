@@ -523,7 +523,7 @@ def _notify_gate(job: Job, kind: NotifyKind) -> bool:
     says an unattended overnight run should no longer get by default).
 
     Deliberately excludes `on_missed`-triggered notifications: that is its own
-    pre-existing per-job opt-in (config.VALID_ON_MISSED) and stays orthogonal here so
+    pre-existing per-job opt-in (config_file.VALID_ON_MISSED) and stays orthogonal here so
     existing jobs.d/ configs that already set `on_missed: notify` keep exactly their
     current behavior regardless of `notify_policy`."""
     if job.notify_policy == "always":

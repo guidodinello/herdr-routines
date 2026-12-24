@@ -20,12 +20,8 @@ import pytest
 
 from herdr_routines import tick as tick_mod
 from herdr_routines import tmp_hygiene
-from herdr_routines.config import (
-    ConfigError,
-    RoutinesConfig,
-    TmpHygieneConfig,
-    load_config,
-)
+from herdr_routines.config import RoutinesConfig, TmpHygieneConfig
+from herdr_routines.config_file import ConfigError, load_config
 from herdr_routines.tick import TickOutcome, run_tick
 from herdr_routines.tmp_hygiene import reap_tmp
 from tests.test_tick import FakeClient, make_job
