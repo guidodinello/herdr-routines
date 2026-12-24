@@ -1,7 +1,7 @@
 ---
 id: "111"
 title: "One module for a pipeline run's state"
-status: in-progress
+status: done
 priority: medium
 area: pipeline
 ---
@@ -34,3 +34,11 @@ is running". Its callers never see a key name.
 ## Log
 
 - **2026-12-24**: filed from the architecture review of `b774ebb`.
+- **2026-12-24**: done in `pipeline_state.py`. Seven places parsed the file by then (`ps` had
+  stopped, with issue 107). Decided where the copies differed: a run is over when its report is at
+  the recorded path, `pipeline-<run_id>.md` or `<run_id>.md` (`gc` checked only the second, so a run
+  launched by hand with its own `--report` kept its branch and its PR); a state file that is not
+  UTF-8 counts as unreadable instead of ending the whole sweep; a linked worktree directory
+  (issue 045) lists its run once; `gc` and `pick-feature` now log an unreadable file, which still
+  counts as no run for them. A blank report file meaning "over" here and "not yet" to the tick is
+  left to issue 113.
