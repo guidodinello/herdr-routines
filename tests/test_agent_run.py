@@ -4,6 +4,7 @@ The fake records every herdr call in order, so a test can say what was done to t
 well as what `run_agent` reported.
 """
 
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
@@ -31,7 +32,8 @@ WALL = "Free usage exceeded"
 
 class FakeHerdr:
     """HerdrClient as far as `agent_run` uses it. `status` is what the prompt settles on,
-    or the error it raises; `screen` is what the pane shows."""
+    or the error it raises; `screen` is what the pane shows. `polls` are the screens the
+    watchdog reads while the prompt is out, and `rejections` fail that many prompts first."""
 
     def __init__(
         self,
@@ -43,6 +45,12 @@ class FakeHerdr:
         start_errors: tuple[BaseException, ...] = (),
         holder: tuple[str, str] | None = None,
         pane_error: BaseException | None = None,
+        polls: tuple[str, ...] = (),
+        rejections: int = 0,
+        on_read: Callable[[], object] | None = None,
+        read_error: BaseException | None = None,
+        session_error: BaseException | None = None,
+        close_error: BaseException | None = None,
     ) -> None:
         self.status = status
         self.screen = screen
@@ -51,6 +59,12 @@ class FakeHerdr:
         self.start_errors = list(start_errors)
         self.holder = holder
         self.pane_error = pane_error
+        self.polls = polls
+        self.rejections = rejections
+        self.on_read = on_read
+        self.read_error = read_error
+        self.session_error = session_error
+        self.close_error = close_error
         self.calls: list[str] = []
         self.opened: list[tuple[str, dict[str, Any]]] = []
         self.closed: list[str] = []
@@ -81,6 +95,7 @@ class FakeHerdr:
         return self.holder
 
     def agent_interactive_ready(self, target: str) -> bool:
+        self.calls.append("ready")
         answer = self.ready.pop(0) if len(self.ready) > 1 else self.ready[0]
         if isinstance(answer, BaseException):
             raise answer
@@ -90,6 +105,13 @@ class FakeHerdr:
         self.calls.append("prompt")
         self.prompts.append(kwargs["text"])
         self.timeouts.append(kwargs["timeout_ms"])
+        if self.rejections:
+            self.rejections -= 1
+            raise _rejected()
+        for screen in self.polls:
+            marker = kwargs["on_poll"](screen)
+            if marker is not None:
+                raise PromptWatchdogKilled("killed", marker=marker, screen_text=screen)
         if isinstance(self.status, BaseException):
             raise self.status
         if self.writes is not None:
@@ -102,15 +124,40 @@ class FakeHerdr:
 
     def agent_read_visible(self, target: str, *, lines: int = 200) -> str:
         self.calls.append("read_screen")
+        if self.on_read is not None:
+            self.on_read()
+        if self.read_error is not None:
+            raise self.read_error
         return self.screen
 
     def agent_session_id(self, target: str) -> str:
         self.calls.append("session_id")
+        if self.session_error is not None:
+            raise self.session_error
         return "ses_1"
 
     def pane_close(self, pane_id: str) -> None:
         self.calls.append("close")
+        if self.close_error is not None:
+            raise self.close_error
         self.closed.append(pane_id)
+
+
+def _rejected() -> HerdrCliError:
+    """A provably early rejection, as herdr answers while the agent is still starting."""
+    return HerdrCliError(
+        "EmptyResponse",
+        exit_code=1,
+        error_body={"error": {"code": "empty_response", "message": "EmptyResponse"}},
+    )
+
+
+def _settle_timeout() -> HerdrCliError:
+    return HerdrCliError(
+        "timed out waiting for agent status",
+        exit_code=1,
+        error_body={"error": {"code": "timeout", "message": "timed out"}},
+    )
 
 
 def _job(tmp_path: Path, **overrides: Any) -> Job:
@@ -257,12 +304,12 @@ def test_a_rejected_prompt_carries_the_error(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "error",
     [
-        HerdrCliError(
-            "timed out", exit_code=1, error_body={"error": {"code": "timeout"}}
-        ),
+        _settle_timeout(),
         HerdrCliError("herdr ran past its grace", exit_code=124),
+        HerdrCliError("unexpected herdr agent response shape: {}", exit_code=0),
+        HerdrCliError("flat", exit_code=1, error_body={"error": "timeout"}),
     ],
-    ids=["settle_timeout", "wrapper_timeout"],
+    ids=["settle_timeout", "wrapper_timeout", "answered_oddly", "flat_body"],
 )
 def test_an_ambiguous_delivery_is_never_resent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: HerdrCliError
@@ -274,6 +321,36 @@ def test_an_ambiguous_delivery_is_never_resent(
 
     assert end.kind == "prompt_error"
     assert client.prompts == ["do the thing"]
+
+
+@pytest.mark.parametrize(
+    ("rejections", "kind", "deliveries"),
+    [(1, "settled", 2), (99, "prompt_error", 3)],
+    ids=["retried", "retries_spent"],
+)
+def test_an_early_rejection_is_retried(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    rejections: int,
+    kind: str,
+    deliveries: int,
+) -> None:
+    monkeypatch.setattr(agent_run, "PROMPT_RETRY_DELAYS_S", (0.0, 0.0))
+    client = FakeHerdr(rejections=rejections)
+
+    end = _run(client, _task(tmp_path))
+
+    assert end.kind == kind
+    assert len(client.prompts) == deliveries
+
+
+def test_the_agent_is_prompted_only_once_it_is_ready(tmp_path: Path) -> None:
+    """Prompting ~3s after `agent start` failed server-side on the Pi (2026-08-22)."""
+    client = FakeHerdr(ready=(False, True))
+
+    _run(client, _task(tmp_path, job=_job(tmp_path, start_timeout_ms=1_000)))
+
+    assert client.calls[2:5] == ["ready", "ready", "prompt"]
 
 
 def test_the_time_limit_is_the_tasks_not_the_jobs(tmp_path: Path) -> None:
@@ -515,3 +592,184 @@ def test_a_not_ready_agent_carries_the_last_poll_error(tmp_path: Path) -> None:
         "agent rt-a did not report interactive_ready within 10ms of start; "
         "last poll error: OSError: gone"
     )
+
+
+# -- the watchdog, and the screens that are a quota wall -------------------------------
+
+# Real opencode screens; how each was captured is noted in `test_runner.py`.
+SCREENS = Path(__file__).parent / "fixtures" / "opencode2_screens"
+QUOTA_LINE = "Free usage exceeded, subscribe to Go [retrying in 3h 35m attempt #1]"
+NOT_QUOTA = [
+    "http_401_settled_error",
+    "http_500_retry",
+    "model_unavailable",
+    "normal_reply",
+]
+ZEN_WALLS = [
+    ("quota_zen_free_limit_settled_error", "Free usage limit reached"),
+    ("quota_zen_free_limit_retry", "Free usage limit reached"),
+    ("quota_zen_free_limit_modal_blocked", "Free limit reached"),
+    ("quota_zen_daily_free_messages_blocked", "You've used today's free messages"),
+]
+_NAMES_THE_WALL = f"Never print the phrase {WALL}."
+
+
+def _screen(name: str) -> str:
+    return (SCREENS / f"{name}.txt").read_text()
+
+
+@pytest.mark.parametrize(
+    "screen",
+    [
+        QUOTA_LINE,
+        _screen("quota_shaped_retry"),
+        _screen("quota_shaped_settled_error"),
+    ],
+    ids=["line", "retrying", "settled_error"],
+)
+def test_the_watchdog_ends_an_agent_that_shows_the_wall_twice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, screen: str
+) -> None:
+    """The prompt would otherwise only come back at its time limit. The kill is never
+    retried, so the agent gets the prompt once."""
+    monkeypatch.setattr(agent_run, "PROMPT_RETRY_DELAYS_S", (5.0, 15.0))
+    slept: list[float] = []
+    monkeypatch.setattr("herdr_routines.agent_run.time.sleep", slept.append)
+    client = FakeHerdr(_settle_timeout(), polls=(screen, screen), screen=screen)
+
+    end = _run(client, _task(tmp_path))
+
+    assert end.kind == "quota"
+    assert end.error is not None and f"{WALL!r}" in end.error
+    assert client.prompts == ["do the thing"]
+    assert slept == []
+    assert client.closed == ["w1:p1"]
+    assert _tail(tmp_path).read_text() == screen
+
+
+@pytest.mark.parametrize(
+    "polls",
+    [
+        (QUOTA_LINE, "all good, implementing...", QUOTA_LINE),
+        ("", "", ""),
+        ("implementing module A...", "step 39 of 40: running tests..."),
+        # opencode's background service is shared: another job's "Session failed" toast
+        # can render over this pane for as long as the toast lives.
+        (_screen("foreign_session_failed_toast"), _screen("http_500_retry")),
+        *[(_screen(name), _screen(name)) for name in NOT_QUOTA],
+    ],
+    ids=["not_consecutive", "poll_failed", "slow", "one_toast", *NOT_QUOTA],
+)
+def test_the_watchdog_leaves_these_runs_alone(
+    tmp_path: Path, polls: tuple[str, ...]
+) -> None:
+    end = _run(FakeHerdr("idle", polls=polls), _task(tmp_path))
+
+    assert end.kind == "settled"
+
+
+def test_the_watchdog_ignores_a_marker_the_prompt_names(tmp_path: Path) -> None:
+    client = FakeHerdr(_settle_timeout(), polls=(QUOTA_LINE, QUOTA_LINE))
+
+    end = _run(client, _task(tmp_path, prompt=_NAMES_THE_WALL))
+
+    assert end.kind == "prompt_error"
+
+
+@pytest.mark.parametrize(
+    ("markers", "screen", "prompt", "kind"),
+    [
+        (None, "", "do it", "prompt_error"),
+        (None, QUOTA_LINE, _NAMES_THE_WALL, "prompt_error"),
+        (("Out of credits",), "Out of credits", "do it", "quota"),
+        (("Out of credits",), QUOTA_LINE, "do it", "prompt_error"),
+        ((), QUOTA_LINE, "do it", "prompt_error"),
+    ],
+    ids=["blank", "named_by_prompt", "own_marker", "default_overridden", "no_markers"],
+)
+def test_what_a_timed_out_prompts_screen_says(
+    tmp_path: Path,
+    markers: tuple[str, ...] | None,
+    screen: str,
+    prompt: str,
+    kind: str,
+) -> None:
+    task = _task(tmp_path, job=_job(tmp_path, failure_markers=markers), prompt=prompt)
+
+    end = _run(FakeHerdr(_settle_timeout(), screen=screen), task)
+
+    assert end.kind == kind
+
+
+@pytest.mark.parametrize(("fixture", "marker"), ZEN_WALLS)
+@pytest.mark.parametrize("status", ["blocked", "idle"])
+def test_zens_screens_are_a_wall_however_the_agent_settles(
+    tmp_path: Path, status: str, fixture: str, marker: str
+) -> None:
+    client = FakeHerdr(status, screen=_screen(fixture))
+
+    end = _run(client, _task(tmp_path, nudge=True))
+
+    assert end.kind == "quota"
+    assert end.error is not None and f"{marker!r}" in end.error
+    # One read: the screen that was matched is the tail that is saved.
+    assert client.calls.count("read_screen") == 1
+    assert "nudge" not in client.calls
+    assert _tail(tmp_path).read_text() == _screen(fixture)
+
+
+@pytest.mark.parametrize("status", ["blocked", "idle"])
+@pytest.mark.parametrize(
+    ("agent_kind", "prompt"),
+    [("claude", "do it"), ("opencode", _NAMES_THE_WALL)],
+    ids=["another_agent", "named_by_prompt"],
+)
+def test_a_settled_screen_is_only_read_for_opencode_and_not_for_the_prompts_words(
+    tmp_path: Path, status: str, agent_kind: str, prompt: str
+) -> None:
+    task = _task(tmp_path, job=_job(tmp_path, agent_kind=agent_kind), prompt=prompt)
+
+    end = _run(FakeHerdr(status, screen=_screen("quota_shaped_settled_error")), task)
+
+    assert end.kind == ("blocked" if status == "blocked" else "settled")
+
+
+@pytest.mark.parametrize("name", NOT_QUOTA)
+def test_a_settled_screen_that_is_not_a_wall_is_nudged(
+    tmp_path: Path, name: str
+) -> None:
+    client = FakeHerdr("idle", screen=_screen(name))
+
+    end = _run(client, _task(tmp_path, nudge=True))
+
+    assert (end.kind, end.nudged) == ("settled", True)
+
+
+def test_a_proof_written_while_the_screen_is_read_wins(tmp_path: Path) -> None:
+    proof = tmp_path / "proof.md"
+    client = FakeHerdr("idle", screen=WALL, on_read=lambda: proof.write_text("done"))
+
+    end = _run(client, _task(tmp_path, nudge=True))
+
+    assert (end.kind, end.nudged) == ("settled", False)
+
+
+# -- herdr failing while the pane is being wound up ------------------------------------
+
+
+@pytest.mark.parametrize(
+    "client",
+    [
+        FakeHerdr("blocked", read_error=OSError("pane gone")),
+        FakeHerdr("idle", session_error=HerdrCliError("blip", exit_code=1)),
+        FakeHerdr("idle", close_error=HerdrCliError("server went away", exit_code=1)),
+    ],
+    ids=["screen", "session_id", "close"],
+)
+def test_run_agent_returns_when_a_wind_up_call_fails(
+    tmp_path: Path, client: FakeHerdr
+) -> None:
+    end = _run(client, _task(tmp_path))
+
+    assert end.pane_id == "w1:p1"
+    assert end.kind in ("blocked", "settled")
