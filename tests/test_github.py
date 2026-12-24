@@ -3,7 +3,6 @@ returns, and that a reply with no answer in it raises instead of reading as empt
 
 import ast
 import json
-import logging
 import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
@@ -22,7 +21,7 @@ from herdr_routines.github import (
     ReviewThread,
     TrustedAuthors,
 )
-from tests.gh_wire import GhWire, read_wire, wire_pr
+from tests.gh_wire import GhWire, newest_issues, read_wire, wire_pr
 
 TRUSTED = TrustedAuthors.of(["Reviewer"], viewer_login="me")
 T1 = datetime(2026, 10, 24, 1, 0, 0, tzinfo=UTC)
@@ -264,17 +263,40 @@ def test_open_issues(monkeypatch: pytest.MonkeyPatch) -> None:
         "author": {"login": "me"},
         "labels": {"nodes": [{"name": "bug"}]},
     }
-    gh = Recorded(monkeypatch, _graphql(search={"nodes": [node, {}]}))
+    Recorded(monkeypatch, _issue_page([node, {}], cursor=None))
 
     (issue,) = RealGhClient().open_issues(owner="o", repo="r")
 
     assert (issue.number, issue.author, issue.labels) == (4, "me", ("bug",))
     assert issue.title.text_from(TRUSTED) == "It breaks"
-    assert "searchQuery=repo:o/r is:issue is:open sort:created-desc" in gh.argvs[0]
 
 
-@pytest.mark.parametrize("reply", [{}, _graphql(), _graphql(search={})])
-def test_a_shapeless_issue_search_raises(
+def _issue_page(nodes: list[object], *, cursor: str | None) -> object:
+    page = {"hasNextPage": cursor is not None, "endCursor": cursor}
+    return _graphql(repository={"issues": {"pageInfo": page, "nodes": nodes}})
+
+
+def test_open_issues_reads_every_page() -> None:
+    wire = GhWire(issues=newest_issues(*range(1, 251)))
+
+    issues = read_wire(wire, lambda gh: gh.open_issues(owner="o", repo="r"))
+
+    assert [issue.number for issue in issues] == list(range(250, 0, -1))
+    assert len(wire.argvs) == 3
+
+
+@pytest.mark.parametrize("cursor", ["", "c1"], ids=["no-cursor", "cursor-not-moving"])
+def test_open_issues_never_returns_part_of_the_list(
+    monkeypatch: pytest.MonkeyPatch, cursor: str
+) -> None:
+    Recorded(monkeypatch, _issue_page([{"number": 1}], cursor=cursor))
+
+    with pytest.raises(GitHubError, match="next page"):
+        RealGhClient().open_issues(owner="o", repo="r")
+
+
+@pytest.mark.parametrize("reply", [{}, _graphql(), _graphql(repository={"issues": {}})])
+def test_a_shapeless_issue_list_raises(
     monkeypatch: pytest.MonkeyPatch, reply: object
 ) -> None:
     Recorded(monkeypatch, reply)
@@ -695,18 +717,6 @@ def test_a_repository_that_cannot_be_read_raises(
 
     with pytest.raises(GitHubError):
         RealGhClient().repo_info(owner="o", repo="r")
-
-
-def test_a_full_issue_search_is_warned_about(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    nodes = [{"number": n} for n in range(50)]
-    Recorded(monkeypatch, _graphql(search={"nodes": nodes}))
-
-    with caplog.at_level(logging.WARNING):
-        RealGhClient().open_issues(owner="o", repo="r")
-
-    assert "open issues" in caplog.text
 
 
 def _untrusted_text_readers() -> set[str]:

@@ -12,7 +12,7 @@ import json
 import logging
 import re
 import subprocess
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Literal, Protocol, Self
@@ -47,7 +47,6 @@ REVIEW_SEARCH_QUALIFIERS: dict[str, str] = {
 
 # The most entries one read asks for. A list that comes back full is warned about.
 OPEN_PRS_LIMIT = 100
-OPEN_ISSUES_LIMIT = 50
 _REVIEW_SUMMARIES_LIMIT = 100
 _CHECK_RUNS_LIMIT = 100
 
@@ -98,8 +97,9 @@ class AuthoredText:
 
     def text_from_anyone(self) -> str:
         """The text whoever wrote it. Never for a prompt or an eligibility decision,
-        unless the job's `match.author` names that author: that is the owner's own
-        decision to act on them."""
+        with two exceptions where the poll has already settled the author: the job's
+        `match.author` names them (the owner's own decision to act on them), or it is an
+        issue event, which the poll limits to trusted authors otherwise."""
         return self._text
 
 
@@ -258,7 +258,8 @@ class GhClient(Protocol):
         ...
 
     def open_issues(self, *, owner: str, repo: str) -> tuple[Issue, ...]:
-        """The newest `OPEN_ISSUES_LIMIT` open issues, newest first."""
+        """Every open issue, newest first. Raises when a page cannot be read: an issue
+        left out would later look new."""
         ...
 
     def pull_request(
@@ -368,16 +369,16 @@ query($owner: String!, $repo: String!) {{
 }}
 """
 
-_OPEN_ISSUES_QUERY = f"""
-query($searchQuery: String!) {{
-  search(query: $searchQuery, type: ISSUE, first: {OPEN_ISSUES_LIMIT}) {{
-    nodes {{
-      ... on Issue {{
-        number title author {{ login }} labels(first: 10) {{ nodes {{ name }} }}
-      }}
-    }}
-  }}
-}}
+_OPEN_ISSUES_QUERY = """
+query($owner: String!, $repo: String!, $after: String) {
+  repository(owner: $owner, name: $repo) {
+    issues(states: OPEN, first: 100, after: $after,
+           orderBy: {field: CREATED_AT, direction: DESC}) {
+      pageInfo { hasNextPage endCursor }
+      nodes { number title author { login } labels(first: 10) { nodes { name } } }
+    }
+  }
+}
 """
 
 # `gh api repos/.../threads` 404s (verified against a live PR): GraphQL is the only route to
@@ -493,6 +494,29 @@ class RealGhClient:
             raise GitHubError(f"gh api graphql returned errors: {payload['errors']}")
         return _object(payload.get("data"), "GraphQL reply data")
 
+    def _pages(
+        self, query: str, *, path: tuple[str, ...], **variables: str
+    ) -> Iterator[tuple[Mapping[str, object], list[object]]]:
+        """Each page of the connection at `path` under `data`, as the object holding it
+        and its nodes. It ends or raises, so reading to the end is reading every page."""
+        *parents, name = path
+        after: str | None = None
+        used: set[str] = set()
+        while True:
+            holder = self._graphql(query, after=after, **variables)
+            for key in parents:
+                holder = _object(holder.get(key), key)
+            connection = _object(holder.get(name), name)
+            yield holder, _list(connection.get("nodes"), name)
+            page = _object(connection.get("pageInfo"), f"{name} page")
+            if page.get("hasNextPage") is False:
+                return
+            after = _str(page.get("endCursor"))
+            # A cursor seen before would read the same pages for ever.
+            if page.get("hasNextPage") is not True or not after or after in used:
+                raise GitHubError(f"cannot follow to the next page of {name}")
+            used.add(after)
+
     def api_user(self) -> str:
         login = self._gh(
             ["gh", "api", "user", "--jq", ".login"], what="gh auth"
@@ -542,14 +566,13 @@ class RealGhClient:
         return tuple(failed)
 
     def open_issues(self, *, owner: str, repo: str) -> tuple[Issue, ...]:
-        data = self._graphql(
+        pages = self._pages(
             _OPEN_ISSUES_QUERY,
-            # Newest first, which the `issues:opened` backlog rule relies on.
-            searchQuery=f"repo:{owner}/{repo} is:issue is:open sort:created-desc",
+            path=("repository", "issues"),
+            owner=owner,
+            repo=repo,
         )
-        nodes = _nodes(data.get("search"), "search")
-        _warn_if_full(len(nodes), OPEN_ISSUES_LIMIT, "open issues", f"{owner}/{repo}")
-        issues = (_issue(node) for node in nodes)
+        issues = (_issue(node) for _, nodes in pages for node in nodes)
         return tuple(issue for issue in issues if issue is not None)
 
     def pull_request(self, *, owner: str, repo: str, number: int) -> PullRequestDetail:
@@ -616,20 +639,14 @@ class RealGhClient:
     def review_feedback(self, *, owner: str, repo: str, number: int) -> ReviewFeedback:
         threads: list[ReviewThread] = []
         summaries: list[object] | None = None
-        after: str | None = None
-        used: set[str] = set()
-        while True:
-            data = self._graphql(
-                _REVIEW_FEEDBACK_QUERY,
-                after=after,
-                owner=owner,
-                repo=repo,
-                number=str(number),
-            )
-            repository = _object(data.get("repository"), "repository")
-            pull_request = _object(
-                repository.get("pullRequest"), f"pull request #{number}"
-            )
+        for pull_request, nodes in self._pages(
+            _REVIEW_FEEDBACK_QUERY,
+            path=("repository", "pullRequest", "reviewThreads"),
+            owner=owner,
+            repo=repo,
+            number=str(number),
+        ):
+            threads.extend(_thread(node) for node in nodes)
             if summaries is None:
                 summaries = _nodes(pull_request.get("reviews"), "reviews")
                 _warn_if_full(
@@ -638,18 +655,6 @@ class RealGhClient:
                     "review summaries",
                     f"{owner}/{repo}#{number}",
                 )
-            found = _object(pull_request.get("reviewThreads"), "reviewThreads")
-            threads.extend(_thread(t) for t in _list(found.get("nodes"), "threads"))
-            page = _object(found.get("pageInfo"), "reviewThreads page")
-            if page.get("hasNextPage") is False:
-                break
-            after = _str(page.get("endCursor"))
-            # A cursor seen before would read the same pages for ever.
-            if page.get("hasNextPage") is not True or not after or after in used:
-                raise GitHubError(
-                    f"PR #{number}: cannot follow to the next page of review threads"
-                )
-            used.add(after)
         return ReviewFeedback(
             threads=tuple(threads),
             summaries=tuple(
@@ -657,7 +662,7 @@ class RealGhClient:
                     comment=_comment(node, stamp="submittedAt"),
                     state=_str(node.get("state")),
                 )
-                for node in (_object(s, "review") for s in summaries)
+                for node in (_object(s, "review") for s in summaries or [])
             ),
         )
 

@@ -4,9 +4,7 @@ the verify gates on that worker's result.
 Split out of `tick.py` (issue 060).
 """
 
-import re
 import subprocess
-from collections.abc import Iterable, Iterator
 from datetime import datetime
 from pathlib import Path
 from typing import Literal
@@ -74,63 +72,26 @@ from herdr_routines.verify import VerifyContext, VerifyTarget
 
 log = get_logger(__name__)
 
-_ISSUE_EVENT_ID = re.compile(r"evt-issue-(\d+)")
-
-
-def _watermarks(
-    records: Iterable[HistoryRecord], query: str | None
-) -> Iterator[list[str]]:
-    """The `last_seen_event_ids` of each record that carries one for `query`, in the
-    order given. A record that names no query counts for any."""
-    for record in records:
-        extra = record.extra or {}
-        ids = extra.get("last_seen_event_ids")
-        if isinstance(ids, list) and extra.get("query") in (None, query):
-            yield [e for e in ids if isinstance(e, str)]
-
 
 def _last_seen_event_ids(
     history_path: Path, job_name: str, query: str | None
 ) -> list[str] | None:
-    """The event IDs the most recent poll of `query` already handled: the watermark of
-    the latest record that carries one (a failed poll carries none and leaves it where it
-    was). None when no such poll has ever succeeded, which is not the same as an empty
-    watermark. A job whose query was changed has none for the new one yet.
+    """The event IDs the most recent poll of `query` already handled: the
+    `last_seen_event_ids` of the latest record that carries them (a failed poll carries
+    none and leaves the watermark where it was). A record that names another query is
+    not this one's, so a job whose query was changed starts afresh; one that names none
+    counts. None when no poll has ever succeeded, which is not the same as an empty
+    watermark.
 
     The latest watermark, not a union over all history: an event that clears and
     comes back (CI red again on the same PR, a label removed and re-added) is absent
     from the poll in between, so it drops out of the watermark and fires again."""
-    return next(_watermarks(reversed(read_job(history_path, job_name)), query), None)
-
-
-def _backlog_ids(
-    history_path: Path,
-    job_name: str,
-    query: str | None,
-    events: list[GithubEvent],
-    seen: set[str],
-) -> set[str]:
-    """The polled issues that are old backlog, not news. Empty for any other query.
-
-    The `issues:opened` read returns only the newest open issues, so closing one brings
-    an older one, never seen, into the answer. It is backlog when it is older than every
-    seen issue still there, and no newer than the newest one the oldest watermark holds.
-    The second half keeps an issue opened since then, and left over by the worker cap or
-    a failed worker, from being taken for backlog: issue numbers only grow. The oldest
-    watermark is the baseline until `prune history` removes it, and after that still says
-    which issues existed then."""
-    if query != "issues:opened":
-        return set()
-    oldest_seen = min((e.number for e in events if e.event_id in seen), default=0)
-    adopted = next(_watermarks(read_job(history_path, job_name), query), [])
-    newest_adopted = max(
-        (int(m[1]) for i in adopted if (m := _ISSUE_EVENT_ID.fullmatch(i))), default=0
-    )
-    return {
-        e.event_id
-        for e in events
-        if e.number < oldest_seen and e.number <= newest_adopted
-    }
+    for record in reversed(read_job(history_path, job_name)):
+        extra = record.extra or {}
+        ids = extra.get("last_seen_event_ids")
+        if isinstance(ids, list) and extra.get("query") in (None, query):
+            return [e for e in ids if isinstance(e, str)]
+    return None
 
 
 def _previous_poll_failed(history_path: Path, job_name: str) -> bool:
@@ -333,7 +294,6 @@ def _process_event_target(
         return f"{job.name}: done (baseline, {len(events)} open issues adopted)", False
 
     seen = set(last_seen or [])
-    seen |= _backlog_ids(history_path, job.name, check.query, events, seen)
     new_events = [e for e in events if e.event_id not in seen]
     # The watermark is the polled events that need nothing more: already seen, or
     # handled this tick (worker done, or budget exhausted). An over-cap event or one

@@ -50,13 +50,13 @@ def wire_pr(number: int, **overrides: object) -> Json:
     return pr | overrides
 
 
-def wire_issue(number: int) -> Json:
+def wire_issue(number: int, *labels: str) -> Json:
     """One open issue of `test/repo`, opened by the viewer."""
     return {
         "number": number,
         "title": f"Issue {number}",
         "author": {"__typename": "User", "login": "testuser"},
-        "labels": {"nodes": []},
+        "labels": {"nodes": [{"name": name} for name in labels]},
     }
 
 
@@ -187,21 +187,24 @@ class GhWire:
         number = next(a for a in argv if a.startswith("number="))
         return self.threads.get(int(number.removeprefix("number=")), [])
 
-    def _page(self, threads: list[Json], query: str, argv: list[str]) -> Json:
-        size = re.search(r"reviewThreads\(first: (\d+)", query)
+    def _page(self, name: str, items: list[Json], query: str, argv: list[str]) -> Json:
+        """One page of the connection `name`, of the size the query asks for."""
+        size = re.search(rf"{name}\([^)]*first: (\d+)", query)
         assert size
         after = [a.removeprefix("after=") for a in argv if a.startswith("after=")]
         start = int(after[0]) if after else 0
         end = start + int(size[1])
-        page = {"hasNextPage": end < len(threads), "endCursor": str(end)}
-        return {"pageInfo": page, "nodes": threads[start:end]}
+        page = {"hasNextPage": end < len(items), "endCursor": str(end)}
+        return {"pageInfo": page, "nodes": items[start:end]}
 
     def _graphql(self, query: str, selection: Selection, argv: list[str]) -> object:
         if self.graphql_reply is not None:
             return self.graphql_reply
         if "reviewThreads" in query:
             pull_request: Json = {
-                "reviewThreads": self._page(self._threads(argv), query, argv),
+                "reviewThreads": self._page(
+                    "reviewThreads", self._threads(argv), query, argv
+                ),
                 "reviews": {"nodes": []},
             }
             data: Json = {"repository": {"pullRequest": pull_request}}
@@ -211,8 +214,9 @@ class GhWire:
         elif "timelineItems(" in query:
             activity: Json = {"comments": {"nodes": []}, "timelineItems": {"nodes": []}}
             data = {"repository": {"issue": activity}}
-        elif "... on Issue" in query:
-            data = {"search": {"nodes": self.issues}}
+        elif "issues(states: OPEN" in query:
+            issues = self._page("issues", self.issues, query, argv)
+            data = {"repository": {"issues": issues}}
         else:
             raise AssertionError(f"GhWire cannot answer {query}")
         return {"data": _asked(data, selection)}
