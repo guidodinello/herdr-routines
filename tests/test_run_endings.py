@@ -493,6 +493,31 @@ def test_a_raise_of_a_run_served_again_is_recorded_and_told(
     assert [body for _, body, _ in client.notifications] == ["unexpected_error"]
 
 
+def test_a_routines_started_raise_is_not_what_a_later_silence_counts_from(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every raise of a started run is told, so it starts the next streak over."""
+    config, history_path = _daily_routine(tmp_path, monkeypatch, cron="*/5 * * * *")
+    patch_dispatch(monkeypatch, "execute_run", _boom)
+
+    class _StopsAnswering(FakeClient):
+        answers = True
+
+        def agent_statuses(self) -> dict[str, str]:
+            if not self.answers:
+                raise RuntimeError("boom")
+            return super().agent_statuses()
+
+    client = _StopsAnswering()
+    run_tick(config, history_path, client=client, now=CRON_AT)  # type: ignore[arg-type]
+    client.answers = False
+    run_tick(config, history_path, client=client, now=CRON_AT + TICK_INTERVAL)  # type: ignore[arg-type]
+
+    records = read_job(history_path, config.jobs[0].name)
+    assert _states(records) == ["registered", "running", "failed", "failed"]
+    assert len(client.notifications) == 2
+
+
 def _fail_lock_releases(monkeypatch: pytest.MonkeyPatch) -> None:
     real = tick_module.job_lock
 

@@ -539,10 +539,14 @@ def _started(records: list[HistoryRecord]) -> set[str]:
     return {r.run_id for r in records if r.state == "running" and r.run_id is not None}
 
 
-def _raises(records: list[HistoryRecord]) -> Iterator[datetime | None]:
-    """The raises of a job and the runs that finished, for `_due_to_tell`."""
+def _raises(
+    records: list[HistoryRecord], *, always_told: set[str]
+) -> Iterator[datetime | None]:
+    """The raises of a job and the runs that finished, for `_due_to_tell`. A raise of a
+    run in `always_told` was told whatever the streak, so it ends one."""
     for record in records:
-        if (record.extra or {}).get("reason") == "unexpected_error":
+        unexpected = (record.extra or {}).get("reason") == "unexpected_error"
+        if unexpected and record.run_id not in always_told:
             yield record.ts
         elif (
             record.run_id is not None
@@ -587,10 +591,11 @@ def _record_unexpected(
     if trigger is not None:
         extra["trigger"] = trigger
     # A gated job runs every few minutes, so what keeps raising is told once a day.
+    always_told = set() if job.kind == "gated" else _started(records)
     tell = (
         trigger in PERSON_TRIGGERS
-        or (job.kind != "gated" and (held or own) in _started(records))
-        or _due_to_tell(_raises(records), now=now)
+        or (held or own) in always_told
+        or _due_to_tell(_raises(records, always_told=always_told), now=now)
     )
     _write(
         job,
