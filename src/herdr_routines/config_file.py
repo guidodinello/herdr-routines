@@ -936,8 +936,8 @@ def _build_models(
     raw_job: Mapping[str, object],
     label: str,
     agent_kind: object,
-) -> tuple[str | None, str | None]:
-    """Resolve `(model, fallback_model)`."""
+) -> tuple[str | None, str | None, str | None]:
+    """Resolve `(model, fallback_model, ignored_fallback_model)`."""
     model = merged["model"]
     if model is not None and not isinstance(model, str):
         raise ConfigError(f"{label}: 'model' must be a string or null")
@@ -952,6 +952,7 @@ def _build_models(
     fallback_model = merged["fallback_model"]
     if fallback_model is not None and not isinstance(fallback_model, str):
         raise ConfigError(f"{label}: 'fallback_model' must be a string or null")
+    ignored_fallback_model: str | None = None
     if fallback_model is not None and agent_kind not in MODEL_SELECTABLE_KINDS:
         if "fallback_model" in raw_job:
             # The job itself asked for this — an explicit mistake, not something a shared
@@ -964,12 +965,12 @@ def _build_models(
         # (unlike `model`) so one entry can cover a whole provider's job set. A job whose
         # agent_kind doesn't support model selection at all shouldn't fail to load just
         # because the default doesn't apply to it — it's simply inert here.
-        fallback_model = None
+        ignored_fallback_model, fallback_model = fallback_model, None
     if fallback_model is not None and (
         bad := _check_model_form(fallback_model, agent_kind)
     ):
         raise ConfigError(f"{label}: 'fallback_model': {bad}")
-    return model, fallback_model
+    return model, fallback_model, ignored_fallback_model
 
 
 def _build_prompt(
@@ -1681,7 +1682,9 @@ def _build_job(
     if not isinstance(enabled, bool):
         raise ConfigError(f"{label}: 'enabled' must be a boolean")
 
-    model, fallback_model = _build_models(merged, raw_job, label, agent_kind)
+    model, fallback_model, ignored_fallback_model = _build_models(
+        merged, raw_job, label, agent_kind
+    )
     prompt = _build_prompt(merged, label, name, review_sugar)
 
     timezone = merged["timezone"]
@@ -1828,6 +1831,7 @@ def _build_job(
         agent_kind=agent_kind,
         model=model,
         fallback_model=fallback_model,
+        ignored_fallback_model=ignored_fallback_model,
         prompt=prompt,
         timeout_ms=timeout_ms,
         start_timeout_ms=start_timeout_ms,

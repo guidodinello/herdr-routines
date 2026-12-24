@@ -581,3 +581,42 @@ def test_importing_the_job_types_loads_no_parser() -> None:
         timeout=30,
     )
     assert loaded.stdout == "[]\n"
+
+
+def test_validate_warns_about_a_fallback_model_that_is_never_used(
+    tmp_path: Path,
+) -> None:
+    """Issue 109: each of these jobs would look covered against a quota wall and is not.
+    A warning only: `self-update` runs `validate` before it deploys."""
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    (repo / "spec.md").write_text("spec")
+    routine = f"cron: '0 3 * * *'\nrepo: {repo}\nprompt: write $ROUTINE_REPORT\n"
+    files = {
+        "defaults.yaml": "agent_kind: opencode\nfallback_model: vendor/second\n",
+        "pipe.yaml": f"name: pipe\ncron: '0 3 * * *'\nrepo: {repo}\nkind: pipeline\n"
+        "prompt_file: spec.md\ndeadline_ms: 3600000\n",
+        "many.yaml": "name: many\nkind: review\nselect: [author]\ncron: '0 3 * * *'\n",
+        "same.yaml": "name: same\nmodel: vendor/second\n" + routine,
+        "blind.yaml": "name: blind\nfailure_markers: []\n" + routine,
+        "other.yaml": "name: other\nagent_kind: gemini\n" + routine,
+        "works.yaml": "name: works\nmodel: vendor/first\n" + routine,
+    }
+    jobs_dir = tmp_path / "jobs.d"
+    jobs_dir.mkdir()
+    for name, content in files.items():
+        (jobs_dir / name).write_text(content)
+
+    findings = _check(jobs_dir)
+
+    assert _errors(findings) == ""
+    warnings = _warnings(findings)
+    for expected in (
+        "pipe: fallback_model is never used: kind pipeline",
+        "many: fallback_model is never used: pick my_open_prs",
+        "same: fallback_model is never used: it is the job's own model",
+        "blind: fallback_model is never used: failure_markers is empty",
+        "other: inherits fallback_model from defaults but agent_kind gemini",
+    ):
+        assert expected in warnings
+    assert "works:" not in warnings

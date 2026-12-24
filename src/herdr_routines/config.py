@@ -338,12 +338,16 @@ class Job:
     # Optional git URL for managed clone lifecycle.
     repository: str | None = None
     # Screen markers scanned after a failed prompt wait and after a settled opencode run with
-    # no report (docs/failure-reaping.md §3.2). None = runner.DEFAULT_FAILURE_MARKERS.
+    # no report (docs/failure-reaping.md §3.2). None = agent_run.DEFAULT_FAILURE_MARKERS.
     failure_markers: tuple[str, ...] | None = None
-    # Model retried once, under a fresh run_id, when the primary run fails with reason
-    # "quota_exhausted" (tick._process_job). None = no fallback attempt. Usually set under
+    # Model tried once more when the primary one hits its quota wall: a routine job's second
+    # run (routine_flow), or a gated or audit job's second agent
+    # (agent_run.run_agent_with_fallback). None = no second attempt. Usually set under
     # `defaults:` so every job sharing a provider's free-tier pool shares one fallback provider.
     fallback_model: str | None = None
+    # The `fallback_model` inherited from defaults.yaml that this job's agent_kind cannot
+    # select, kept so `validate` can say so.
+    ignored_fallback_model: str | None = None
     # Unified gate model: ordered checks that gate the fix agent (None = plain job).
     checks: tuple[GateCheck, ...] | None = None
     # Inferred from check kinds or explicit override: "pr" | "base".

@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from herdr_routines.config import RoutinesConfig
+from herdr_routines.config import MULTI_TARGET_SELECTORS, Job, RoutinesConfig
 from herdr_routines.issue_refinement import job_is_opencode_only
 from herdr_routines.repos import is_repo_less
 from herdr_routines.schedule import tick_budget_ms
@@ -53,6 +53,19 @@ _SYSTEMD_TIME_UNIT_SECONDS = {
 }
 
 _TIME_SPAN_TOKEN_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([a-zA-Z]*)")
+
+
+def _why_fallback_is_unused(job: Job) -> str | None:
+    """Why a set `fallback_model` can never start a second agent for `job`, or None."""
+    if job.kind == "pipeline":
+        return "kind pipeline picks each stage's models itself"
+    if job.pick in MULTI_TARGET_SELECTORS:
+        return f"pick {job.pick} gives each target one attempt"
+    if job.fallback_model == job.model:
+        return "it is the job's own model"
+    if job.failure_markers == ():
+        return "failure_markers is empty, so no quota wall is ever seen"
+    return None
 
 
 def _parse_systemd_seconds(value: str) -> float | None:
@@ -188,6 +201,15 @@ def check_config(config: RoutinesConfig, *, systemd_unit: Path) -> list[ConfigFi
             warnings.append(
                 f"{job.name}: inherits verify from defaults but kind {job.kind} does "
                 f"not honor it yet (issue 071 phase A)"
+            )
+        if job.ignored_fallback_model:
+            warnings.append(
+                f"{job.name}: inherits fallback_model from defaults but agent_kind "
+                f"{job.agent_kind} has no model selection (issue 109)"
+            )
+        if job.fallback_model and (why := _why_fallback_is_unused(job)):
+            warnings.append(
+                f"{job.name}: fallback_model is never used: {why} (issue 109)"
             )
         if (
             job.enabled
