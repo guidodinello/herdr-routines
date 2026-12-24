@@ -966,9 +966,19 @@ def _retry_pending_dispatch(
     if job.retry_attempts <= 0:
         return None
     pending = pending_retry(read_job(history_path, job.name))
-    if pending is None:
+    # A live agent is left to the caller's guard before anything is decided: its skip
+    # consumes the cron occurrence, which would otherwise look owed and drop the retry. The
+    # other kinds guard before reaching here; a pipeline guards after.
+    if pending is None or live_check(client, job):
         return None
-    decision = retry_decision(pending, cron=job.cron, timezone=job.timezone, now=now)
+    last = last_scheduled_terminal_run(history_path, job.name)
+    decision = retry_decision(
+        pending,
+        cron=job.cron,
+        timezone=job.timezone,
+        since=pending.failed_at if last is None else last.ts,
+        now=now,
+    )
     if decision == "wait":
         return f"{job.name}: retry pending", False
     if decision == "drop":

@@ -48,6 +48,8 @@ second attempt succeeds.
 - **2026-12-24**: filed from the architecture review of `b774ebb`.
 - **2026-12-24**: fixed. The retry number comes from the dispatched occurrence; a pipeline reads it,
   and its trigger, from the launch's `running` record (the first one for the run, since a watchdog
-  resume writes neither). Beyond the description: a pending retry is now dropped once the next cron
-  fire has passed, even one that came after the retry was due (host off, agent or checkout busy), so
-  it never takes that occurrence's place.
+  resume writes neither). Beyond the description: a pending retry is dropped only while a newer cron
+  occurrence is still owed (one after the job's last scheduled terminal record), even one that came
+  after the retry was due (host off, checkout busy), so it never takes that occurrence's place. A
+  fire that a live agent's skip already consumed does not drop it, and the retry of an event run is
+  never dropped by a cron fire.

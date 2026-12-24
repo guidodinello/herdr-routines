@@ -26,6 +26,7 @@ from herdr_routines.config import (
 from herdr_routines.dispatch_common import Occurrence
 from herdr_routines.history import (
     TRIGGER_CRON,
+    TRIGGER_EVENT,
     TRIGGER_MANUAL,
     TRIGGER_REQUEST,
     HistoryExtra,
@@ -1315,3 +1316,76 @@ def test_failed_fallback_run_schedules_one_retry(
     ]
     markers = _scheduled_retries(records)
     assert [(r.extra or {}).get("retry_of") for r in markers] == [failed[1].run_id]
+
+
+@pytest.mark.parametrize("kind", ["routine", "pipeline"])
+def test_retry_outlasts_a_cron_fire_that_a_live_agent_consumed(
+    kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An hourly job fails at 05:00 and its agent is live across the 06:00 fire, so that
+    occurrence is already skipped when the agent goes: the retry is still the one to run."""
+    history_path = tmp_path / "state" / "history.jsonl"
+    if kind == "pipeline":
+        job, _ = _pipeline_job(tmp_path, monkeypatch)
+    else:
+        job = _sync_kind_job(kind, tmp_path, monkeypatch)
+    job = replace(job, cron="0 * * * *", retry_attempts=2)
+    client: Any = _BusyClient()
+    _patch_ensure_repo(monkeypatch, _always_fail_ensure_repo)
+    config = RoutinesConfig(jobs=(job,))
+    run_tick(config, history_path, client=client, now=REGISTER_AT)
+    run_tick(config, history_path, client=client, now=CRON_AT)
+
+    client.agent = job.agent_name
+    for step in range(1, 13):  # 05:05 to 06:00
+        at = CRON_AT + step * TICK_INTERVAL
+        run_tick(config, history_path, client=client, now=at)
+    client.agent = None
+    for step in range(13, 36):  # 06:05 to 07:55
+        at = CRON_AT + step * TICK_INTERVAL
+        run_tick(config, history_path, client=client, now=at)
+
+    records = read_job(history_path, job.name)
+    assert [f"{r.ts:%H:%M}" for r in _failed(records)] == [
+        "05:00",
+        "06:05",
+        "06:15",
+        "07:00",
+        "07:05",
+        "07:15",
+    ], _states(records)
+    assert _marker_attempts(records) == [1, 2, 1, 2]
+
+
+def test_cron_fire_does_not_drop_the_retry_of_an_event_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The event is not polled again, so dropping its retry would lose it. The retry takes
+    no cron occurrence's place: that runs too, on the following tick."""
+    history_path = tmp_path / "state" / "history.jsonl"
+    job = replace(
+        _sync_kind_job("routine", tmp_path, monkeypatch), trigger_event=EVENT_CHECK
+    )
+    _poll_returns(monkeypatch, [_event("evt-1")])
+    patch_dispatch(monkeypatch, "ensure_repo", lambda job: job.repo)
+    monkeypatch.setattr(
+        "herdr_routines.runner.ensure_repo", _flaky_ensure_repo(fail_times=1)
+    )
+    config = RoutinesConfig(jobs=(job,))
+    client: Any = FakeClient()
+
+    # The event fires before the 05:00 cron fire; the next tick comes after it.
+    for minutes in (-20, -15, 5, 10):
+        at = CRON_AT + timedelta(minutes=minutes)
+        run_tick(config, history_path, client=client, now=at)
+
+    records = read_job(history_path, job.name)
+    assert [
+        ((r.extra or {}).get("trigger"), r.state)
+        for r in records
+        if r.run_id is not None and r.state in {"failed", "done"}
+    ] == [
+        (TRIGGER_EVENT, "failed"),
+        (TRIGGER_EVENT, "done"),
+        (TRIGGER_CRON, "done"),
+    ], _states(records)
