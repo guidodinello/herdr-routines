@@ -100,7 +100,8 @@ class HistoryExtra(TypedDict, total=False):
     `ReviewSelectMode` so the write-side schema cannot drift from the validated set.
     """
 
-    # why/where. Typed so that a new reason without a rule does not pass the type checker.
+    # why/where. Typed so that a new name has to be listed in `reasons.Reason`. A test checks
+    # that each name there has a rule.
     reason: Reason | ReasonText
     error: str | None
     gate: str

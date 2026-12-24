@@ -892,8 +892,9 @@ def _poll_event_trigger(
 
 
 # Why a dispatch that was decided did not start (issue 079). Each writes a `skipped`
-# record stamped with the occurrence's trigger; a manual or request run maps any of them
-# to a refusal (rc 1, plus a notification for `request`), never to a quiet success.
+# record stamped with the occurrence's trigger, except a scheduled `already_running`: its
+# record would use up the occurrence. A manual or request run maps any of them to a refusal
+# (rc 1, plus a notification for `request`), never to a quiet success.
 DispatchRefusal = Literal[
     "dispatch_in_flight",
     "already_running",
@@ -1596,9 +1597,10 @@ def _decide_pipeline_job(
                 extra=HistoryExtra(reason="no_report", pipeline_run_id=bare_run_id),
             ),
         )
-        # Safe beside a dead run only: `_pipeline_run_is_live` said so above. The dead
-        # run's worktree keeps its issue claimed until the watchdog writes a report, so a
-        # retry that comes before that can pick another issue, or end `no_feature`.
+        # The run is past its deadline, and `_pipeline_run_is_live` (above) found it dead,
+        # or done with a report that cannot be read, or could not look. A dead run's
+        # worktree keeps its issue claimed until the watchdog writes a report, so a retry
+        # that comes before that can pick another issue, or end `no_feature`.
         _maybe_schedule_retry(
             job,
             history_path,

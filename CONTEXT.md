@@ -120,7 +120,7 @@ error.
 _Avoid_: retry
 
 **Reason**:
-Why a run ended or did not start, as a fixed name that decides what follows.
+Why a run ended or did not start, as a name that decides what follows.
 _Avoid_: error, status
 
 **Attempt**:

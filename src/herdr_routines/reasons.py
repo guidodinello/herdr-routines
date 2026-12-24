@@ -219,6 +219,8 @@ _RULES: Final[dict[Reason, Rule]] = {
     "collapsed_earlier_occurrences": _STILL_OWED,
     "outside_catch_up_window": _DEFAULT,
     "retry_pending": _DEFAULT,
+    # The one row that leaves the occurrence owed and still ends the pending retry
+    # (`retry.pending_retry`).
     "retry_dropped": _STILL_OWED,
     "fallback_retry": _DEFAULT,
     "event_baseline": _DEFAULT,

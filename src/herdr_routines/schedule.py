@@ -12,7 +12,8 @@ What a caller must know:
   (`interrupted_unknown`), read again before `decide`, because the new record moves the base.
 - Which records use up a cron occurrence: any terminal record of a cron run, or one with no
   trigger, uses up every occurrence up to its time; `agent_name_live` and `missed` do. Skips
-  leaves the occurrence owed (`reasons.rule`) do not, nor does any off-schedule run.
+  whose reason leaves the occurrence owed (`reasons.rule`) do not, nor does any off-schedule
+  run.
 - "Ends its run" is a separate rule: a `checkout_busy` skip with a `run_id` ends the run and
   leaves the occurrence owed.
 - A pending retry (`retry.py`) goes before the cron answer. While an event run's retry waits
