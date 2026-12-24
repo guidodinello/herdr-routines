@@ -44,6 +44,7 @@ from herdr_routines.auto_fix import (
 from herdr_routines.config import ConfigError, GateCheck, Job, RoutinesConfig
 from herdr_routines.dispatch_common import _WorkerFailed, _WorkerResult, _WorkerSettled
 from herdr_routines.gated_event_flow import _verify_event_worker
+from herdr_routines.herdr import HerdrCliError
 from herdr_routines.history import HistoryRecord, append, read_job
 from herdr_routines.tick import run_tick
 from tests.dispatch_modules import patch_dispatch
@@ -1594,6 +1595,81 @@ def test_event_worktree_reuse_not_clean_does_not_consume_attempt(
     assert str(retained) in (blocked[0][1] or "")
 
 
+class _RelabelledGh(EventGhClient):
+    """PR #42 with a label that changes: each one is a new event on the same branch."""
+
+    label = EVENT_LABEL
+
+    def pr_list(
+        self, *, owner: str, repo: str, state: str, limit: int
+    ) -> list[dict[str, object]]:
+        [pr] = super().pr_list(owner=owner, repo=repo, state=state, limit=limit)
+        return [pr | {"labels": [{"name": self.label}]}]
+
+
+def _refusals(history_path: Path, job: Job) -> list[str]:
+    return [
+        str(_extra(r)["event_id"])
+        for r in read_job(history_path, job.name)
+        if _extra(r).get("reason") == "worktree_reuse_not_clean"
+    ]
+
+
+def _dirty_event_worktree(tmp_path: Path) -> tuple[Path, Path]:
+    """A repo and its worktree of the event's branch, with an uncommitted file."""
+    repo = _init_repo(tmp_path)
+    _git("branch", EVENT_BRANCH, cwd=repo)
+    worktree = repo / ".worktrees" / "retained"
+    _git("worktree", "add", str(worktree), EVENT_BRANCH, cwd=repo)
+    (worktree / "leftover.txt").write_text("edited, never committed\n")
+    return repo, worktree
+
+
+def test_a_worktree_that_goes_dirty_again_is_reported_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, worktree = _dirty_event_worktree(tmp_path)
+    job = _make_event_job(repo)
+    client = _DirtyWorktreeClient(repo, fails=True)
+    history_path, tick = _gated_ticks(
+        job, tmp_path, monkeypatch, _HeadShaGh(["sha-before"]), client
+    )
+    tick(1)
+    assert _refusals(history_path, job) == [EVENT_ID]
+
+    (worktree / "leftover.txt").unlink()
+    tick(2)
+    [attempt] = _gate_attempt_records(history_path, job.name)
+    assert _extra(attempt)["reason"] == "agent_prompt_failed"
+    for minute in (3, 4):
+        tick(minute)
+
+    assert _refusals(history_path, job) == [EVENT_ID, EVENT_ID]
+    assert len([n for n in client.notifications if "blocked" in n[0]]) == 2
+
+
+def test_each_event_on_a_dirty_worktree_is_reported_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, _worktree = _dirty_event_worktree(tmp_path)
+    job = _make_event_job(repo)
+    gh = _RelabelledGh()
+    client = RecordingHerdrClient()
+    history_path, tick = _gated_ticks(job, tmp_path, monkeypatch, gh, client)
+
+    for minute in (1, 2):
+        tick(minute)
+    gh.label = "needs-docs"
+    for minute in (3, 4):
+        tick(minute)
+
+    assert _refusals(history_path, job) == [
+        f"evt-pr-{EVENT_NUMBER}-{EVENT_LABEL}",
+        f"evt-pr-{EVENT_NUMBER}-needs-docs",
+    ]
+    assert client.prompts == []
+
+
 # -- issue 078: verified gates for event-target fix workers ----------------------
 #
 # Maps 1:1 to the `## Acceptance criteria` in
@@ -1639,9 +1715,10 @@ class _DirtyWorktreeClient(RecordingHerdrClient):
     """The worker's agent run edits files it never commits: every worktree under
     repo/.worktrees is dirty when the agent settles."""
 
-    def __init__(self, repo: Path) -> None:
+    def __init__(self, repo: Path, *, fails: bool = False) -> None:
         super().__init__()
         self.repo = repo
+        self.fails = fails
 
     def agent_prompt_wait_with_watchdog(
         self,
@@ -1658,6 +1735,8 @@ class _DirtyWorktreeClient(RecordingHerdrClient):
             for wt in worktrees.iterdir():
                 if wt.is_dir():
                     (wt / "leftover.txt").write_text("edited, never committed\n")
+        if self.fails:
+            raise HerdrCliError("agent prompt: timed out", exit_code=1)
         return "idle"
 
 

@@ -32,6 +32,7 @@ from herdr_routines.config import (
     VerifyGate,
 )
 from herdr_routines.dispatch_common import (
+    DIRTY_WORKTREE_REASONS,
     QUOTA_WAIT_REASON,
     _dirty_worktree_already_reported,
     _find_existing_worktree,
@@ -353,18 +354,21 @@ def _process_event_target(
         e.event_id: attempt_count_for_event(history_path, job.name, e.event_id)
         for e in new_events
     }
-    # One pass over the job's history for every exhausted event this tick, instead of
-    # re-scanning the whole file once per budget-exhausted event (issue 078).
+    # One pass over the job's history for what was already reported about each event,
+    # instead of re-scanning the whole file once per event (issue 078).
     exhausted_reported: set[str] = set()
+    # Event id -> the dirty worktree its latest record names. A worker that ran since
+    # started on a clean tree, so finding it dirty again is news.
+    blocked_reported: dict[str, object] = {}
     for record in read_job(history_path, job.name):
         extra = record.extra
         event_id = extra.get("event_id") if extra else None
-        if (
-            extra is not None
-            and extra.get("reason") == "max_attempts_exceeded"
-            and isinstance(event_id, str)
-        ):
+        if extra is None or not isinstance(event_id, str):
+            continue
+        if extra.get("reason") == "max_attempts_exceeded":
             exhausted_reported.add(event_id)
+        is_blocked = extra.get("reason") in DIRTY_WORKTREE_REASONS
+        blocked_reported[event_id] = extra.get("worktree_path") if is_blocked else None
     candidates: list[GithubEvent] = []
     for event in new_events:
         attempt = attempts[event.event_id]
@@ -525,9 +529,7 @@ def _process_event_target(
             and worker_outcome.worktree_path is not None
         ):
             wt = worker_outcome.worktree_path
-            if on_demand or not _dirty_worktree_already_reported(
-                history_path, job.name, wt
-            ):
+            if on_demand or blocked_reported.get(event.event_id) != wt:
                 append(
                     history_path,
                     HistoryRecord.new(

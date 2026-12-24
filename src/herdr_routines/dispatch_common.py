@@ -428,7 +428,7 @@ def _cleanup_worktree(repo: Path, wt_path: Path) -> None:
 
 
 # Reasons whose record carries a dirty worktree a human has to deal with.
-_DIRTY_WORKTREE_REASONS = frozenset(
+DIRTY_WORKTREE_REASONS = frozenset(
     {"worktree_reuse_not_clean", verify.REASON_LEFT_UNCOMMITTED}
 )
 
@@ -441,7 +441,7 @@ def _dirty_worktree_already_reported(
     run there since makes the next dirty finding a new detection."""
     for record in reversed(read_job(history_path, job_name)):
         if record.extra and record.extra.get("worktree_path") == worktree_path:
-            return record.extra.get("reason") in _DIRTY_WORKTREE_REASONS
+            return record.extra.get("reason") in DIRTY_WORKTREE_REASONS
     return False
 
 
