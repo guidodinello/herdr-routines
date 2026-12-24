@@ -26,7 +26,7 @@ from herdr_routines.auto_fix import (
     build_review_agent_prefix,
     review_target_hash,
 )
-from herdr_routines.config import Job, RoutinesConfig
+from herdr_routines.config import GateCheck, Job, RoutinesConfig
 from herdr_routines.findings import ledger_path, load_ledger
 from herdr_routines.herdr import HerdrCliError, PromptWatchdogKilled
 from herdr_routines.history import STALE_MARGIN, HistoryRecord, append, read_job
@@ -44,6 +44,7 @@ from tests.test_review_scan import (
     _review_job,
     _setup_repo,
 )
+from tests.test_tick import make_job
 
 NOW = datetime(2026, 10, 12, 9, 0, 0, tzinfo=UTC)
 # One cron fire (08:30 UTC) lies between REGISTERED and NOW, 30 minutes late.
@@ -1488,3 +1489,33 @@ def test_two_walled_audit_agents_give_one_quota_row(
     assert (record.state, extra["reason"]) == ("failed", "quota_exhausted")
     assert extra["fallback_model"] == "vendor/second"
     assert [a.name for a in client.agents].count(walled) == 2
+
+
+@pytest.mark.parametrize("name_length", [21, 22, 23, 24])
+def test_a_reboot_closes_the_gate_worker_of_a_long_named_job(
+    tmp_path: Path, history: Path, monkeypatch: pytest.MonkeyPatch, name_length: int
+) -> None:
+    """The 32-character cap left no hash in the name of a 23 or 24 character job's gate
+    worker, so the tick did not take the agent for the job's own after a reboot."""
+    name = "a" * name_length
+    job = make_job(
+        tmp_path,
+        name=name,
+        kind="gated",
+        target="base",
+        checks=(GateCheck(kind="command", command="true"),),
+        workspace="worktree",
+        cron="0 0 1 1 *",
+    )
+    run_id = f"{name}-20261001T070000Z"
+    _seed(
+        history, job, running_age_ms=job.timeout_ms + STALE_MARGIN_MS * 2, run_id=run_id
+    )
+    patch_dispatch(monkeypatch, "system_boot_epoch", lambda: NOW.timestamp())
+    worker = build_gate_worker_agent_name(name, run_id)
+    client = GuardClient(panes={worker: ("blocked", "w3:p1")})
+
+    _tick_audit(job, history, client)  # type: ignore[arg-type]
+
+    assert client.closed == ["w3:p1"]
+    assert worker != build_gate_worker_agent_name(name, f"{name}-20261008T070000Z")

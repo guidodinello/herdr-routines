@@ -410,8 +410,8 @@ def test_audit_live_agent_prefix_guard(repo: Path, tmp_path: Path) -> None:
     audit_name = build_audit_agent_name(long_name, RUN_ID)
     fix_name = build_gate_worker_agent_name(long_name, RUN_ID)
     assert len(audit_name) <= 32 and len(fix_name) <= 32
-    # The 32-char cap leaves the fix worker no hash at all for a 24-char job.
-    assert fix_name == f"rt-{long_name}-gate"
+    # Too long for `-gate-` and a hash under the 32-char cap, so the shorter form.
+    assert fix_name.startswith(f"rt-{long_name}-g") and len(fix_name) == 32
 
     other_run = "aaaaaaaaaaaaaaaaaaaaaaaa-20261005T040000Z"
     for live in (

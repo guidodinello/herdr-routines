@@ -3659,6 +3659,10 @@ def test_is_job_agent_matches_own_and_worker_names_only(tmp_path: Path) -> None:
     assert not _is_job_agent("rt-babysit-prs-nightly", job)
     assert not _is_job_agent("rt-babysit", job)
     assert not _is_job_agent("pl-1-20261001t050000z", job)
+    # A job named `foo-gab` is not job `foo`'s gate worker in its short `-g<hash>` form,
+    # which is only ever as long as the cap.
+    foo = make_job(tmp_path, name="foo", workspace="worktree")
+    assert not _is_job_agent("rt-foo-gab", foo)
 
 
 def test_reap_closes_a_pre_boot_runs_agents(tmp_path: Path) -> None:

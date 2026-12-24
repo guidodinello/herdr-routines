@@ -25,6 +25,7 @@ from herdr_routines.auto_fix import (
     build_audit_fix_prompt,
     build_audit_prompt,
     build_gate_worker_agent_name,
+    gate_worker_name_prefix,
     run_checks,
 )
 from herdr_routines.config import (
@@ -704,14 +705,13 @@ def _diff_and_fix(
 
 def _live_audit_agent_exists(client: HerdrClient, job: Job) -> bool:
     """An audit job's cross-tick double-dispatch guard: a live audit agent
-    (`rt-<job>-au<h>`) or fix worker (`rt-<job>-gate-<h>`). Matched by prefix, because the
-    32-char cap truncates a 24-char job's fix-worker name to `rt-<job>-gate` with no hash
-    at all. A prefix can also match another job named `<job>-au…`; for a guard that only
-    costs a skipped tick, which is why this is not used for reaping. Fails open on a
-    HerdrCliError, like `_live_agent_exists`."""
+    (`rt-<job>-au<h>`) or fix worker (`gate_worker_name_prefix`). Matched by prefix, because
+    any past run's agent counts. A prefix can also match another job named `<job>-au…`; for
+    a guard that only costs a skipped tick, which is why this is not used for reaping. Fails
+    open on a HerdrCliError, like `_live_agent_exists`."""
     prefixes = (
         f"rt-{job.name}-au"[:32].lower(),
-        f"rt-{job.name}-gate"[:32].lower(),
+        gate_worker_name_prefix(job.name).lower(),
     )
     try:
         statuses = client.agent_statuses()

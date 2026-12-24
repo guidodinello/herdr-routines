@@ -462,6 +462,9 @@ def _notify_gate(job: Job, kind: NotifyKind) -> bool:
 # What follows `rt-<job>` in a worker agent name: auto_fix's `build_worker_agent_name`
 # (`-pr<n>` or `-pr<n>-<tail>`) and `build_gate_worker_agent_name` (`-gate-<hash>`).
 _WORKER_NAME_SUFFIX_RE = re.compile(r"-pr\d+(?:-[0-9a-z]+)?|-gate-[0-9a-f]+")
+# The gate worker of a long job name (`gate_worker_name_prefix`). Such a name fills the
+# 32-char cap; a shorter match is another job, as `foo-gab` is to job `foo`.
+_SHORT_GATE_SUFFIX_RE = re.compile(r"-g[0-9a-f]+")
 
 
 def _is_job_agent(name: str, job: Job) -> bool:
@@ -471,8 +474,11 @@ def _is_job_agent(name: str, job: Job) -> bool:
     name, agent = name.lower(), job.agent_name.lower()
     if name == agent:
         return True
-    return name.startswith(agent) and bool(
-        _WORKER_NAME_SUFFIX_RE.fullmatch(name.removeprefix(agent))
+    if not name.startswith(agent):
+        return False
+    suffix = name.removeprefix(agent)
+    return bool(_WORKER_NAME_SUFFIX_RE.fullmatch(suffix)) or (
+        len(name) == 32 and bool(_SHORT_GATE_SUFFIX_RE.fullmatch(suffix))
     )
 
 
