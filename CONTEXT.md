@@ -5,6 +5,22 @@ requests on GitHub.
 
 ## Language
 
+**Job**:
+One scheduled piece of work, declared in a job file.
+_Avoid_: task, routine (which is one kind of **Job**)
+
+**Job key**:
+A setting a job file may give for its **Job**.
+_Avoid_: field, option
+
+**Shared default**:
+A value in `defaults.yaml` that every **Job** inherits unless it sets its own.
+_Avoid_: global setting
+
+**Config finding**:
+One error or warning `validate` reports about a loaded config.
+_Avoid_: problem, lint
+
 **Fact**:
 Something read from GitHub, as this tool understands it rather than as GitHub spells it. A
 **Fact** that could not be read is an error, never an empty one.
@@ -64,6 +80,7 @@ _Avoid_: internal PR
 
 ## Relationships
 
+- A **Job** takes each **Job key** it does not set from a **Shared default**, when that key may be one
 - A PR has zero or more **Checks** and zero or more **Review threads**
 - A **Review thread** has one **Root comment** and zero or more **Replies**
 - **Root comments**, **Replies** and **Review summaries** are **Authored text**

@@ -32,3 +32,7 @@ module that takes a loaded config and returns findings, which the CLI prints.
 ## Log
 
 - **2026-12-24**: filed from the architecture review of `b774ebb`.
+- **2026-12-24**: first of two PRs, the moves, with no behaviour change. The job types stay in
+  `config.py`, the loader is `config_file.py`, and the rules of `validate` are
+  `validate.check_config`, which returns `ConfigFinding`s. Still to do: declare each job key once,
+  as metadata on its `Job` field.

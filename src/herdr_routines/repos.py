@@ -129,7 +129,7 @@ def ensure_repo(job: Job) -> Path:
     must already exist, it is never cloned): fetch + fast-forward on every
     run, same as ``repository:`` jobs.
 
-    ``job.repo`` is already the resolved checkout path (``config.py`` resolves
+    ``job.repo`` is already the resolved checkout path (``config_file.py`` resolves
     it against ``default_repos_dir()`` for ``repository:`` jobs at load time),
     so no separate ``repos_dir`` parameter is needed here.
 

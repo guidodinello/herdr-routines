@@ -16,11 +16,11 @@ run history format, and test strategy.
 
 ![Layered architecture: an imperative shell of cli.py, tick.py, and runner.py above a pure core of config.py, schedule.py, and history.py, with runner.py calling the herdr.py adapter, which forks to either a real subprocess or a FakeRunner used in tests.](docs/diagrams/architecture-layers.svg)
 
-A core with no subprocess/network I/O (`config.py` / `schedule.py` / `history.py` — the latter
-two do read/write the YAML config and the JSONL history file, but neither shells out or talks to
-Herdr) sits under an imperative shell
+A core with no subprocess/network I/O (`config.py` / `config_file.py` / `schedule.py` /
+`history.py`: the job types, the loader that reads them from YAML, the due decision and the JSONL
+history file; none of them shells out or talks to Herdr) sits under an imperative shell
 (`cli.py` / `tick.py` / `runner.py`); `herdr.py` is the one adapter that shells out to `herdr`,
-behind a seam that's faked in tests. `tick.py` keeps the tick loop, the locks and the per-job
+behind a seam that's faked in tests. The rules of `validate` live in `validate.py`. `tick.py` keeps the tick loop, the locks and the per-job
 dispatch decision; each job kind's run lives in its own `*_flow.py` module (`audit_flow`,
 `gated_pr_flow`, `gated_event_flow`, `gated_base_flow`, `routine_flow`, `routine_targets_flow`,
 `pipeline_flow`), over the helpers they share in `dispatch_common.py`. See

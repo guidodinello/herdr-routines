@@ -112,9 +112,9 @@ Three figures, referenced from the sections below. Source SVGs are in
 ![Layered architecture: an imperative shell of cli.py, tick.py, and runner.py above a pure core of config.py, schedule.py, and history.py, with runner.py calling the herdr.py adapter, which forks to either a real subprocess or a FakeRunner used in tests.](diagrams/architecture-layers.svg)
 
 **Fig. A — layers and the adapter seam.** The split discussed in §1: a core with no
-subprocess/network I/O (`config.py`/`schedule.py` read no files themselves beyond `config.py`
-parsing the one YAML config; `history.py` reads/writes the JSONL history file — none of the
-three shells out or talks to Herdr), an imperative shell around it, and `herdr.py` as the one
+subprocess/network I/O (the only files read or written are the YAML config, parsed by
+`config_file.py`, and the JSONL history file, owned by `history.py`; none of the core shells
+out or talks to Herdr), an imperative shell around it, and `herdr.py` as the one
 adapter that shells out — with two implementations, real and faked, behind the same
 `HerdrClient` interface.
 
@@ -143,7 +143,9 @@ Python 3.13, this repo's uv setup. Convert the virtual project to a packaged one
 ```
 src/herdr_routines/
   __init__.py
-  config.py      # YAML -> Job dataclasses, validation                (pure)
+  config.py      # the job types: Job, RoutinesConfig                  (pure)
+  config_file.py # YAML -> job types, load errors                      (pure-ish, file I/O)
+  validate.py    # the rules of `validate`: loaded config -> findings  (reads disk)
   schedule.py    # cron expansion, due/missed/skip decision            (pure)
   history.py     # JSONL append + read-back, last-run, staleness       (pure-ish, file I/O)
   herdr.py       # thin typed wrapper over the herdr CLI (subprocess)  (impure, only place)
@@ -527,7 +529,7 @@ which is the point of the §1 layering.
   missed occurrences collapsing to one record with the right count; `catch_up_minutes: 0`;
   and a fall-back DST date in a zone that *has* DST (e.g. `Europe/Madrid`) asserting exactly one
   fire — deliberately testing a zone we don't deploy in, because Montevideo can't exercise it.
-- `config.py`: valid file, unknown key, bad cron, name too long, duplicate names, defaults merge.
+- `config_file.py`: valid file, unknown key, bad cron, name too long, duplicate names, defaults merge.
 - `history.py`: append/read round-trip, `last terminal run` selection ignoring non-terminal
   states, staleness rule promoting an orphaned `running` to `interrupted_unknown`.
 

@@ -46,7 +46,7 @@ on_missed: notify # a starved night (tick busy dispatching other jobs past
     # every-5-minutes retry.
 
 # No `workspace:`, no `timeout_ms:`, no `catch_up_minutes:` — all three are rejected
-# outright for kind: pipeline (config.py), even when a shared defaults.yaml sets them
+# outright for kind: pipeline (config_file.py), even when a shared defaults.yaml sets them
 # for every other job:
 #   - workspace: the orchestrator manages its own worktree; there is nothing for
 #     `workspace: worktree|root` to mean here.

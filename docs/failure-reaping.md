@@ -188,7 +188,7 @@ behavior is already verified.
 
 - `Job.failure_markers: tuple[str, ...] | None` — default `None` (= use
   DEFAULT_FAILURE_MARKERS).
-- Added to `_DEFAULTS_ALLOWED_KEYS`, `_JOB_ALLOWED_KEYS`, `_JOB_DEFAULTS`; validated as a
+- Added to `_DEFAULTS_ALLOWED_KEYS`, `_JOB_ALLOWED_KEYS`, `_JOB_DEFAULTS` (`config_file.py`); validated as a
   list of non-empty strings when present.
 - `jobs.yaml` on the Pi needs no change; the key exists so a future job can carry
   provider-specific markers (and so the §8 provider-switch hook has somewhere to hang).
@@ -199,7 +199,7 @@ behavior is already verified.
 - `src/herdr_routines/herdr.py` — add `agent_read_visible`.
 - `src/herdr_routines/runner.py` — `_reap_failed_run_pane`, `_capture_visible_tail`,
   `_matched_failure_marker`, DEFAULT_FAILURE_MARKERS, reap call sites, marker-skip guard.
-- `src/herdr_routines/config.py` — `failure_markers` plumbing/validation.
+- `src/herdr_routines/config.py`, `config_file.py` — `failure_markers` plumbing/validation.
 - `tests/test_herdr.py` — argv assertion for `--source visible`; ""-on-error contract.
 - `tests/test_runner.py` — reap matrix (one test per row of §3.1's table, including the two
   negative rows); tail-before-close ordering; close-failure-swallowed (never-raises);
