@@ -52,7 +52,6 @@ from herdr_routines.herdr import (
     HerdrClient,
 )
 from herdr_routines.history import (
-    NOT_A_RUN_REASONS,
     PERSON_TRIGGERS,
     TERMINAL_STATES,
     TRIGGER_CRON,
@@ -75,6 +74,7 @@ from herdr_routines.pipeline_flow import (
 from herdr_routines.pipeline_watchdog import (
     system_boot_epoch,
 )
+from herdr_routines.reasons import Reason, rule
 from herdr_routines.repos import (
     CheckoutBusy,
     checkout_lock,
@@ -754,7 +754,7 @@ def _poll_event_trigger(
     event_target = _event_target(check)
     previously_failed = _last_event_poll_failed(history_path, job.name)
 
-    def _poll_failed(reason: str, error: str) -> tuple[str, bool]:
+    def _poll_failed(reason: Reason, error: str) -> tuple[str, bool]:
         append(
             history_path,
             HistoryRecord.new(
@@ -818,7 +818,7 @@ def _poll_event_trigger(
     last_seen = _last_seen_event_ids(history_path, job.name, check.query)
 
     def _poll_record(
-        watermark: list[str], reason: str, *, new: int, dispatched: int
+        watermark: list[str], reason: Reason, *, new: int, dispatched: int
     ) -> HistoryRecord:
         return HistoryRecord.new(
             ts=now,
@@ -891,10 +891,10 @@ def _poll_event_trigger(
     )
 
 
-# Why a dispatch that was decided did not start (issue 079). Every one but
-# `already_running` writes a `skipped` record stamped with the occurrence's trigger; a
-# manual or request run maps any of them to a refusal (rc 1, plus a notification for
-# `request`), never to a quiet success.
+# Why a dispatch that was decided did not start (issue 079). Each writes a `skipped`
+# record stamped with the occurrence's trigger, except a scheduled `already_running`: its
+# record would use up the occurrence. A manual or request run maps any of them to a refusal
+# (rc 1, plus a notification for `request`), never to a quiet success.
 DispatchRefusal = Literal[
     "dispatch_in_flight",
     "already_running",
@@ -939,10 +939,7 @@ def _maybe_schedule_retry(job: Job, history_path: Path, occ: Occurrence) -> None
         or pending_retry(records) is not None
     ):
         return
-    append(
-        history_path,
-        schedule_record(job, failed, attempt + 1, trigger=trigger),
-    )
+    append(history_path, schedule_record(job, failed, attempt + 1, occurrence=occ))
 
 
 def _retry_pending_dispatch(
@@ -1076,7 +1073,7 @@ def _deferral_skip_recorded(
         if record.state == "running":
             return False
         if record.state in TERMINAL_STATES:
-            if extra.get("reason") not in NOT_A_RUN_REASONS:
+            if rule(extra.get("reason")).owed != "occurrence":
                 return False
             if extra.get("reason") == reason and extra.get("trigger") == trigger:
                 return True
@@ -1091,7 +1088,7 @@ def _dispatch_pending(
 
     Losing the non-blocking lock is skip-not-queue: the loser records `skipped`
     (`dispatch_in_flight`) so a starved firing is visible in history, but that reason never
-    consumes a cron occurrence (`history.NOT_A_RUN_REASONS`): the winner's terminal record
+    consumes a cron occurrence (`reasons.rule`): the winner's terminal record
     does.
 
     The tick and `run` / `/job` both come through here, the one place that knows the
@@ -1512,7 +1509,7 @@ def _decide_pipeline_job(
         if report_path.exists():
             try:
                 report_text = report_path.read_text()
-            except OSError:
+            except OSError, ValueError:
                 report_text = ""
 
         if report_text.strip():
@@ -1599,6 +1596,15 @@ def _decide_pipeline_job(
                 run_id=run.run_id,
                 extra=HistoryExtra(reason="no_report", pipeline_run_id=bare_run_id),
             ),
+        )
+        # The run is past its deadline, and `_pipeline_run_is_live` (above) found it dead,
+        # or done with a report that cannot be read, or could not look. A dead run's
+        # worktree keeps its issue claimed until the watchdog writes a report, so a retry
+        # that comes before that can pick another issue, or end `no_feature`.
+        _maybe_schedule_retry(
+            job,
+            history_path,
+            dispatched_occurrence(read_job(history_path, job.name), run.run_id),
         )
         if _notify_gate(job, "failure"):
             _notify(

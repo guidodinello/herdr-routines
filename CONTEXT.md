@@ -119,6 +119,14 @@ A second attempt on another model after a **Quota wall**, and in the pipeline af
 error.
 _Avoid_: retry
 
+**Reason**:
+Why a run ended or did not start, as a name that decides what follows.
+_Avoid_: error, status
+
+**Attempt**:
+One try at a PR, event or review target that uses up its budget.
+_Avoid_: retry, run
+
 **Tail**:
 The last screen of an **Agent run**, saved for diagnosis.
 _Avoid_: log, transcript

@@ -27,6 +27,7 @@ from herdr_routines.herdr import (
     HerdrCliError,
     PromptWatchdogKilled,
 )
+from herdr_routines.reasons import Reason, ReasonText
 from herdr_routines.wait_loop import (
     PROMPT_RETRY_DELAYS_S,
     drain_opencode_background,
@@ -221,7 +222,7 @@ class AgentEnd:
 
     kind: AgentEndKind
     # The history reason; None only for `settled`.
-    reason: str | None = None
+    reason: Reason | ReasonText | None = None
     # None if the prompt never settled, or it settled on a status herdr's schema lacks.
     status: AgentStatus | None = None
     # For `not_ready`: the last poll error, or None.
@@ -264,7 +265,7 @@ class StartFailed:
     tmp: TmpDiagnosis | None = None
 
 
-_START_FAILED_REASONS: Final[dict[StartFailedKind, str]] = {
+_START_FAILED_REASONS: Final[dict[StartFailedKind, Reason]] = {
     "no_pane": "pane_creation_failed",
     "start_failed": "agent_start_failed",
     "not_ready": "agent_not_interactive",
@@ -733,7 +734,7 @@ def _prompt_agent(client: HerdrClient, task: AgentTask, *, tail_path: Path) -> A
         status=status,
         reason="unsettled_status_unrecognized"
         if status is None
-        else f"unsettled_status_{status}",
+        else ReasonText(f"unsettled_status_{status}"),
     )
 
 

@@ -14,7 +14,6 @@ from logger import get_logger
 from herdr_routines import pipeline_state
 from herdr_routines.agent_run import effective_failure_markers
 from herdr_routines.config import (
-    PRE_AGENT_RETRY_REASONS,
     Job,
 )
 from herdr_routines.dispatch_common import (
@@ -45,6 +44,7 @@ from herdr_routines.pipeline_watchdog import (
     recorded_pipeline_deadlines,
     system_boot_epoch,
 )
+from herdr_routines.reasons import Reason, ReasonText
 from herdr_routines.repos import (
     CheckoutBusy,
     ensure_repo,
@@ -118,7 +118,9 @@ def _waiting_for_watchdog_after_reboot(bare_run_id: str, *, now: datetime) -> bo
     )
 
 
-def _classify_pipeline_outcome(report_text: str) -> tuple[HistoryState, str | None]:
+def _classify_pipeline_outcome(
+    report_text: str,
+) -> tuple[HistoryState, Reason | ReasonText | None]:
     """(history_state, reason) from a terminal report's first `## Outcome:` line.
 
     `partial (deadline exceeded)` is tolerated content-wise (the orchestrator is
@@ -141,25 +143,22 @@ def _classify_pipeline_outcome(report_text: str) -> tuple[HistoryState, str | No
         return "done", None
     if status.startswith("skipped"):
         reason_match = _SKIP_REASON_RE.match(status)
-        return "skipped", reason_match.group("reason") if reason_match else None
+        reason = ReasonText(reason_match.group("reason")) if reason_match else None
+        return "skipped", reason
     if status.startswith("partial"):
         return "failed", "partial_deadline"
     if status.startswith("failed"):
-        if "resume_failed" in status:
-            return "failed", "resume_failed"
-        if "watchdog" in status:
+        # Read from the line as written, not the lowercased one. A report may come from a
+        # checkout a day older or newer than this one, so a name this version does not know
+        # is recorded as it is.
+        named_match = re.search(r"\(([^)]+)\)", outcome)
+        named = named_match.group(1).strip() if named_match else ""
+        if not named:
+            return "failed", "orchestrator_failed"
+        # The watchdog words its outcome as a sentence.
+        if named.startswith("watchdog"):
             return "failed", "watchdog_killed"
-        if "quota_exhausted" in status:
-            return "failed", "quota_exhausted"
-        if "ci_check_failed" in status:
-            return "failed", "ci_check_failed"
-        reason_match = re.search(r"\(([^)]+)\)", status)
-        if (
-            reason_match is not None
-            and reason_match.group(1) in PRE_AGENT_RETRY_REASONS
-        ):
-            return "failed", reason_match.group(1)
-        return "failed", "orchestrator_failed"
+        return "failed", ReasonText(named)
     return "interrupted_unknown", "outcome_marker_unrecognized"
 
 

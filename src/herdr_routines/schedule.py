@@ -12,7 +12,8 @@ What a caller must know:
   (`interrupted_unknown`), read again before `decide`, because the new record moves the base.
 - Which records use up a cron occurrence: any terminal record of a cron run, or one with no
   trigger, uses up every occurrence up to its time; `agent_name_live` and `missed` do. Skips
-  in `history.NOT_A_RUN_REASONS` do not, nor does any off-schedule run.
+  whose reason leaves the occurrence owed (`reasons.rule`) do not, nor does any off-schedule
+  run.
 - "Ends its run" is a separate rule: a `checkout_busy` skip with a `run_id` ends the run and
   leaves the occurrence owed.
 - A pending retry (`retry.py`) goes before the cron answer. While an event run's retry waits
@@ -34,12 +35,12 @@ from croniter import croniter
 
 from herdr_routines.config import MULTI_TARGET_SELECTORS, GateCheck, Job
 from herdr_routines.history import (
-    NOT_A_RUN_REASONS,
     STALE_MARGIN,
     TERMINAL_STATES,
     TRIGGER_CRON,
     HistoryRecord,
 )
+from herdr_routines.reasons import rule
 
 # How far past `deadline_ms` tick waits for a terminal report before declaring a silently
 # dead orchestrator itself. Deliberately generous — pipeline_watchdog.py is the fast path
@@ -200,7 +201,7 @@ def _last_scheduled_run(records: Sequence[HistoryRecord]) -> HistoryRecord | Non
     before it" keeps `run --run-id <scheduled run_id>` from un-counting that run's original
     scheduled terminal record.
 
-    Records whose reason is in `NOT_A_RUN_REASONS` are ignored (issue 079). A
+    Records whose reason leaves the occurrence owed are ignored (issue 079). A
     `collapsed_earlier_occurrences` record reports occurrences skipped *before* the one now
     being dispatched; a `dispatch_in_flight` or `checkout_busy` skip reports that a
     dispatcher lost a lock, and a `quota_wait` skip that the model cannot be asked yet.
@@ -215,7 +216,7 @@ def _last_scheduled_run(records: Sequence[HistoryRecord]) -> HistoryRecord | Non
             else:
                 off_schedule_run_ids.discard(record.run_id)
         elif record.state in TERMINAL_STATES:
-            if (record.extra or {}).get("reason") in NOT_A_RUN_REASONS:
+            if rule((record.extra or {}).get("reason")).owed == "occurrence":
                 continue
             off_schedule = _is_off_schedule(record) or (
                 record.run_id is not None and record.run_id in off_schedule_run_ids

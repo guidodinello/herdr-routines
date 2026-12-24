@@ -1926,7 +1926,7 @@ def test_pipeline_run_classifies_an_unreadable_herdr_start_as_failed(
     outcome, _client, _gh = _run(prepared, client=BrokenHerdr(SESSION_IDS))
 
     assert outcome.outcome == "failed"
-    assert outcome.reason == "agent_start_failed"
+    assert outcome.reason == "stage_agent_start_failed"
     assert "## Outcome: failed" in prepared.report.read_text()
 
 

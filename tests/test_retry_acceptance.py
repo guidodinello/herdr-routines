@@ -119,7 +119,7 @@ def test_retry_defaults_and_explicit_overrides(tmp_config_path: Path) -> None:
     """Criterion 1: absent retry keys resolve to one attempt over the five pre-agent
     reasons; explicit 0 opts out, explicit post-agent retry_on opts in, an explicit empty
     retry_on with attempts > 0 is a ConfigError, and directly built Jobs keep 0/None."""
-    from herdr_routines.config import PRE_AGENT_RETRY_REASONS
+    from herdr_routines.reasons import retried_by_default
 
     base = """
 version: 1
@@ -132,7 +132,7 @@ jobs:
     job = load_config(write(tmp_config_path, base)).job("a")
     assert job is not None
     assert job.retry_attempts == 1
-    assert job.retry_on == tuple(sorted(PRE_AGENT_RETRY_REASONS))
+    assert job.retry_on == tuple(sorted(retried_by_default()))
 
     job = load_config(
         write(

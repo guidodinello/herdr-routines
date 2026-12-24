@@ -70,6 +70,7 @@ from herdr_routines.history import (
     append,
     default_reports_dir,
 )
+from herdr_routines.reasons import Reason, ReasonText
 from herdr_routines.repos import (
     CheckoutBusy,
     ensure_repo,
@@ -187,7 +188,7 @@ class _AuditPaths:
         )
 
 
-def _agent_failure_reason(end: AgentEnd) -> str | None:
+def _agent_failure_reason(end: AgentEnd) -> Reason | ReasonText | None:
     """Why an audit's agent run counts as failed, or None when it settled. An audit has no
     pane to tell apart from a failed start, and no person to answer a blocked agent."""
     if end.kind == "settled":
@@ -207,7 +208,7 @@ def _record_audit_failure(
     now: datetime,
     run_id: str,
     paths: _AuditPaths,
-    reason: str,
+    reason: Reason | ReasonText,
     extra: HistoryExtra | None = None,
 ) -> tuple[str, bool]:
     if _notify_gate(job, _AUDIT_GATE_NOTIFY_KIND["failed"]):
@@ -277,7 +278,9 @@ def _run_audit(
     audit, so only 127 (the binary is missing) is a failure."""
     audit = job.require_audit()
 
-    def _fail(reason: str, extra: HistoryExtra) -> tuple[tuple[str, bool], None]:
+    def _fail(
+        reason: Reason | ReasonText, extra: HistoryExtra
+    ) -> tuple[tuple[str, bool], None]:
         failure = _record_audit_failure(
             job,
             history_path,
@@ -297,7 +300,7 @@ def _run_audit(
         # `skipped`/`checkout_busy` record under the occurrence's trigger.
         raise
     except (RuntimeError, OSError) as e:
-        reason = (
+        reason: Reason = (
             "clone_failed" if not (job.repo / ".git").exists() else "repo_sync_failed"
         )
         return _fail(reason, HistoryExtra(error=str(e)))
@@ -518,7 +521,7 @@ def _diff_and_fix(
     `fallback_model` is the audit agent's."""
     job.require_audit()  # fail before the ledger is written, not in the dispatch
 
-    def _fail(reason: str) -> tuple[str, bool]:
+    def _fail(reason: Reason) -> tuple[str, bool]:
         return _record_audit_failure(
             job,
             history_path,
@@ -702,7 +705,7 @@ def _diff_and_fix(
         }
     )
 
-    reason: str | None
+    reason: Reason | ReasonText | None
     if isinstance(worker, AgentEnd):
         reason = _agent_failure_reason(worker)
         extra.update(

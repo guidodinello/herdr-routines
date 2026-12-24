@@ -37,3 +37,10 @@ retry decision, whether an attempt was used up, and the summary line.
 ## Log
 
 - **2026-12-24**: filed from the architecture review of `b774ebb`.
+- **2026-12-24**: done in two steps. The first makes reasons data: `reasons.py` holds each
+  reason's rule, the pipeline's own reason reaches history, `retry_on: [no_report]` relaunches a
+  pipeline, and the retry of an event run keeps its event. A blank report is not a report, for
+  `pipeline_state` as for the tick; a report that cannot be read counts as one for
+  `pipeline_state`, so that the watchdog does not resume a finished run. Still open: one module
+  that writes the record and decides the notification, the second step. Both attempt budgets stay
+  as they were; [121](121-attempts-that-never-started-an-agent.md) holds that question.

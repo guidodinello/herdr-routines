@@ -6,31 +6,27 @@ intervals (`TICK_INTERVAL_SECONDS`), so a retry costs a later tick rather than b
 the current one on a sleep while the global lock is held.
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Literal
+from typing import Final, Literal
 
 from herdr_routines.config import Job
 from herdr_routines.dispatch_common import Occurrence
 from herdr_routines.history import (
-    NOT_A_RUN_REASONS,
     TERMINAL_STATES,
     TRIGGER_CRON,
     TRIGGER_EVENT,
     HistoryExtra,
     HistoryRecord,
 )
+from herdr_routines.reasons import rule
 from herdr_routines.runner import make_run_id
 from herdr_routines.schedule import Due, ScheduleResult
 
 TICK_INTERVAL_SECONDS = 300
-RETRY_PENDING_REASON = "retry_pending"
-RETRY_DROPPED_REASON = "retry_dropped"
-# Contention says "the retry is still owed", so it must not consume a pending retry.
-# `agent_name_live` is not in NOT_A_RUN_REASONS: unlike the skips that are, it does consume
-# the cron occurrence (`schedule.decide` counts from it).
-CONTENTION_REASONS = NOT_A_RUN_REASONS | {"agent_name_live"}
-
+RETRY_PENDING_REASON: Final = "retry_pending"
+RETRY_DROPPED_REASON: Final = "retry_dropped"
 RetryDecision = Literal["drop", "due", "wait"]
 
 
@@ -45,6 +41,20 @@ class PendingRetry:
     reason: str
     failed_at: datetime
     due_at: datetime
+    # `event_id` and `event_number` of an event run, empty for any other.
+    event: HistoryExtra
+
+
+def _event_of(extra: Mapping[str, object]) -> HistoryExtra:
+    """The event a run is about, read back from one of its rows."""
+    event = HistoryExtra()
+    event_id = extra.get("event_id")
+    number = extra.get("event_number")
+    if isinstance(event_id, str):
+        event["event_id"] = event_id
+    if isinstance(number, int):
+        event["event_number"] = number
+    return event
 
 
 def retry_due_at(failed_at: datetime, attempt_index: int) -> datetime:
@@ -80,6 +90,7 @@ def pending_retry(records: list[HistoryRecord]) -> PendingRetry | None:
                 reason=eligible if isinstance(eligible, str) else "",
                 failed_at=record.ts,
                 due_at=datetime.fromisoformat(due),
+                event=_event_of(extra),
             )
             continue
         if pending is None:
@@ -88,7 +99,7 @@ def pending_retry(records: list[HistoryRecord]) -> PendingRetry | None:
             record.state == "skipped"
             and reason == RETRY_DROPPED_REASON
             or record.state in TERMINAL_STATES
-            and (not isinstance(reason, str) or reason not in CONTENTION_REASONS)
+            and rule(reason).owed == "nothing"
         ):
             pending = None
     return pending
@@ -110,6 +121,7 @@ def dispatched_occurrence(records: list[HistoryRecord], run_id: str) -> Occurren
     attempt = extra.get("attempt")
     if isinstance(attempt, int):
         occurrence_extra["attempt"] = attempt
+    occurrence_extra.update(_event_of(extra))
     return Occurrence(run_id, occurrence_extra)
 
 
@@ -134,29 +146,30 @@ def retry_decision(
 
 
 def schedule_record(
-    job: Job, failed: HistoryRecord, attempt: int, *, trigger: str
+    job: Job, failed: HistoryRecord, attempt: int, *, occurrence: Occurrence
 ) -> HistoryRecord:
-    """Build the non-terminal `scheduled` marker for the next attempt."""
+    """Build the non-terminal `scheduled` marker for the next attempt of the `occurrence`
+    that ended as `failed`."""
     extra = HistoryExtra(
         reason=RETRY_PENDING_REASON,
-        trigger=trigger,
+        trigger=occurrence.extra.get("trigger") or TRIGGER_CRON,
         attempt=attempt,
         max_retries=job.retry_attempts,
         retry_of=failed.run_id,
         retry_eligible_reason=str((failed.extra or {}).get("reason")),
         retry_due_at=retry_due_at(failed.ts, attempt - 1).isoformat(),
     )
+    extra.update(_event_of(occurrence.extra))
     return HistoryRecord.new(ts=failed.ts, job=job.name, state="scheduled", extra=extra)
 
 
 def retry_occurrence(job: Job, pending: PendingRetry, *, now: datetime) -> Occurrence:
     """Build the ordinary occurrence a due retry dispatches through."""
-    return Occurrence(
-        make_run_id(job.name, now),
-        HistoryExtra(
-            trigger=pending.trigger,
-            attempt=pending.attempt,
-            max_retries=pending.max_retries,
-            retried_from_run_id=pending.run_id or "",
-        ),
+    extra = HistoryExtra(
+        trigger=pending.trigger,
+        attempt=pending.attempt,
+        max_retries=pending.max_retries,
+        retried_from_run_id=pending.run_id or "",
     )
+    extra.update(pending.event)
+    return Occurrence(make_run_id(job.name, now), extra)

@@ -26,7 +26,6 @@ from logger import get_logger
 from herdr_routines.config import (
     DEFAULT_MAX_AGE_S,
     DEFAULT_REPORTS_MAX_AGE_DAYS,
-    DEFAULT_RETRY_ATTEMPTS,
     DEFAULT_TMP_DIR,
     DEFAULT_TRUSTED_REVIEW_AUTHORS,
     MODEL_SELECTABLE_KINDS,
@@ -34,9 +33,7 @@ from herdr_routines.config import (
     NAME_RE,
     OPENCODE_KIND,
     PIPELINE_CATCH_UP_MINUTES,
-    PRE_AGENT_RETRY_REASONS,
     VALID_AGENT_KINDS,
-    VALID_RETRY_REASONS,
     AuditSpec,
     GateCheck,
     GateCheckKind,
@@ -59,9 +56,13 @@ from herdr_routines.config import (
     split_provider_model,
 )
 from herdr_routines.github import ReviewSelectMode
+from herdr_routines.reasons import retried_by_default, retryable
 from herdr_routines.review_prompt import build_review_prompt
 
 log = get_logger(__name__)
+
+# Retries happen on later ticks, so one extra attempt is a low-cost default.
+_DEFAULT_RETRY_ATTEMPTS: Final = 1
 
 
 def _check_model_form(model: str, agent_kind: object) -> str | None:
@@ -1431,7 +1432,7 @@ def _build_retry(
     else:
         # A retry could post a second review of the same target. Multi-target jobs
         # therefore default to one attempt, while every other kind gets one retry.
-        retry_attempts = 0 if multi_target else DEFAULT_RETRY_ATTEMPTS
+        retry_attempts = 0 if multi_target else _DEFAULT_RETRY_ATTEMPTS
 
     if "retry_on" in raw_job:
         retry_on_raw = merged["retry_on"]
@@ -1446,16 +1447,14 @@ def _build_retry(
                     raise ConfigError(
                         f"{label}: 'retry_on[{ri}]' must be a non-empty string"
                     )
-                if reason not in VALID_RETRY_REASONS:
+                if reason not in retryable():
                     raise ConfigError(
                         f"{label}: 'retry_on' contains unknown reason {reason!r} — "
-                        f"valid reasons: {sorted(VALID_RETRY_REASONS)}"
+                        f"valid reasons: {sorted(retryable())}"
                     )
             retry_on = tuple(retry_on_raw) if retry_on_raw else None
     else:
-        retry_on = (
-            tuple(sorted(PRE_AGENT_RETRY_REASONS)) if retry_attempts > 0 else None
-        )
+        retry_on = tuple(sorted(retried_by_default())) if retry_attempts > 0 else None
 
     # retry_attempts > 0 with an explicit empty/null retry_on is a hard error
     if retry_attempts > 0 and "retry_on" in raw_job and not retry_on:

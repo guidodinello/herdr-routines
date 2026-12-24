@@ -95,6 +95,7 @@ from herdr_routines.pipeline_stages import (
 )
 from herdr_routines.pipeline_state import RunState, write_report
 from herdr_routines.pipeline_watchdog import heartbeat_log_path
+from herdr_routines.reasons import Reason, ReasonText
 from herdr_routines.review_post import (
     REVIEW_FILE_NAME,
     REVIEWED_LABEL,
@@ -122,16 +123,6 @@ EXIT_OK = 0
 EXIT_PARTIAL_OR_FAILED = 1
 
 Outcome = Literal["ok", "partial", "failed"]
-
-# The exact strings `tick._classify_pipeline_outcome` parses. `reason` is folded into the
-# marker line because the classifier matches on the whole parenthetical — emitting a bare
-# `## Outcome: failed` for a quota wedge would file it as `orchestrator_failed`, and the
-# morning history would lose that it was quota, not the pipeline.
-_REPORT_OUTCOME: dict[tuple[Outcome, str | None], str] = {
-    ("partial", "partial_deadline"): "partial (deadline exceeded)",
-    ("failed", "quota_exhausted"): "failed (quota_exhausted)",
-    ("failed", "ci_check_failed"): "failed (ci_check_failed)",
-}
 
 # How long a git/gh command may take inside a stage. Long enough for a push of a real
 # branch, short enough that the deadline check still runs on a human timescale.
@@ -178,7 +169,7 @@ class _Abort(Exception):
 
     def __init__(
         self,
-        reason: str,
+        reason: Reason | ReasonText,
         *,
         detail: str | None = None,
         lines: list[str] | None = None,
@@ -201,7 +192,7 @@ class RunOutcome:
 
     outcome: Outcome
     run_id: str
-    reason: str | None = None
+    reason: Reason | ReasonText | None = None
     error: str | None = None
     stage: int | None = None
 
@@ -674,7 +665,7 @@ QUOTA_KILLED_STATUS: Final = "quota_exhausted"
 _StageStatus = AgentStatus | None | Literal["quota_exhausted"]
 
 
-def _settle_outcome(status: _StageStatus) -> tuple[bool, str | None]:
+def _settle_outcome(status: _StageStatus) -> tuple[bool, Reason | None]:
     """Map a settled agent status onto (continue?, reason).
 
     `idle`/`done` is `herdr.SETTLED_AGENT_STATUSES`, the same set `agent_run` treats as
@@ -773,7 +764,7 @@ def _issue_committed_done(state: RunState, runner: Runner) -> tuple[bool, str]:
 # ---------------------------------------------------------------------------
 
 
-def _git_out(state: RunState, runner: Runner, *args: str, what: str) -> str:
+def _git_out(state: RunState, runner: Runner, *args: str, what: Reason) -> str:
     """stdout of `git -C <worktree> <args>`; `_Abort(what)` when git fails."""
     code, stdout, stderr = runner(
         ["git", "-C", str(state.worktree), *args], timeout_s=GIT_TIMEOUT_S
@@ -1518,10 +1509,12 @@ def _start_and_prompt(
         session_id=session_id,
     )
     if isinstance(started, StartFailed):
+        # `stage_` names: `retry_on` holds the unprefixed ones by default, and a relaunch
+        # after a stage has pushed would redo the whole run.
         if started.kind == "no_pane":
-            raise _Abort("pane_creation_failed", detail=started.error)
+            raise _Abort("stage_pane_creation_failed", detail=started.error)
         if started.kind == "start_failed":
-            raise _Abort("agent_start_failed", detail=started.error)
+            raise _Abort("stage_agent_start_failed", detail=started.error)
         raise _Abort(
             "stage_agent_not_interactive",
             detail=not_ready_message(agent_name, spec.start_timeout_ms, started.error),
@@ -1755,6 +1748,17 @@ def _post_review(
 # ---------------------------------------------------------------------------
 
 
+def _outcome_line(outcome: Outcome, reason: Reason | ReasonText | None) -> str:
+    """What follows `## Outcome:` in the report, the text `tick._classify_pipeline_outcome`
+    reads. A failed run names its reason there; the tick records whatever it says."""
+    if outcome == "failed":
+        return f"failed ({reason})"
+    if outcome == "partial":
+        # The one `partial`: the deadline arrived first.
+        return "partial (deadline exceeded)"
+    return outcome
+
+
 def _gate_for_stage(
     spec: StageSpec,
     state: RunState,
@@ -1852,7 +1856,7 @@ def run_pipeline(
 
     def finish(
         outcome: Outcome,
-        reason: str | None,
+        reason: Reason | ReasonText | None,
         *,
         error: str | None = None,
         stage: int | None = None,
@@ -1868,7 +1872,7 @@ def run_pipeline(
         write_report(
             report,
             run_id=run_id,
-            outcome=_REPORT_OUTCOME.get((outcome, reason), outcome),
+            outcome=_outcome_line(outcome, reason),
             lines=detail,
             title="pipeline-run report",
         )
@@ -1893,7 +1897,7 @@ def run_pipeline(
         write_report(
             report,
             run_id=run_id,
-            outcome="failed",
+            outcome=_outcome_line("failed", "state_unreadable"),
             lines=[f"error: {e}"],
             title="pipeline-run report",
         )
@@ -2087,7 +2091,7 @@ def run_pipeline(
             notify(f"pipeline {run_id}: gate {spec.stage} failed")
             return finish(
                 "failed",
-                f"gate_{spec.stage}_failed",
+                ReasonText(f"gate_{spec.stage}_failed"),
                 stage=spec.stage,
                 lines=[
                     f"gate {spec.stage} failed: {verdict.reason}",
@@ -2107,7 +2111,7 @@ def run_pipeline(
             notify(f"pipeline {run_id}: session layout unverifiable")
             return finish(
                 "failed",
-                f"stage_sessions_invalid_{spec.stage}",
+                ReasonText(f"stage_sessions_invalid_{spec.stage}"),
                 stage=spec.stage,
                 lines=[f"stage_sessions: {issue}"],
             )

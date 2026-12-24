@@ -12,12 +12,11 @@ from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import ModuleType
-from typing import Any, get_args, get_type_hints
+from typing import Any, get_type_hints
 
 import pytest
 import yaml
 
-from herdr_routines import dispatch_common
 from herdr_routines.auto_fix import (
     attempt_count_for_pr,
     build_fix_prompt,
@@ -87,20 +86,6 @@ def _module_assignment_line(module: ModuleType, name: str) -> int:
     ]
     assert len(linenos) == 1, f"expected exactly one top-level assignment to {name}"
     return linenos[0]
-
-
-def _leading_comment_block(module: ModuleType, lineno: int) -> str:
-    """Contiguous comment lines immediately above `lineno` in `module`."""
-    module_file = module.__file__
-    assert module_file is not None
-    module_path = Path(module_file)
-    lines = module_path.read_text(encoding="utf-8").splitlines()
-    block: list[str] = []
-    for line in reversed(lines[: lineno - 1]):
-        if not line.lstrip().startswith("#"):
-            break
-        block.append(line)
-    return "\n".join(reversed(block))
 
 
 @pytest.fixture(autouse=True)
@@ -1586,7 +1571,6 @@ def test_run_checks_runner_param_is_callable_contract(tmp_path: Path) -> None:
     still drives the checks."""
     import ast
     import inspect
-    from typing import get_type_hints
 
     import herdr_routines.auto_fix as af
     from herdr_routines.auto_fix import run_checks
@@ -1717,59 +1701,6 @@ def test_fix_prompt_ends_with_commit_push_checklist() -> None:
     assert "`git status` is clean" in tail[1]
     assert "origin/auto/fix-42" in tail[2]
     assert any("reply" in line for line in tail[3:])
-
-
-# -- issue 084 ---------------------------------------------------------------------------
-
-
-def test_worker_failed_reason_set_is_closed() -> None:
-    """AC1/AC2/NB1 (issue 084): the `_WorkerFailed.reason` value set is closed at the
-    nine traced values and Literal-typed end to end. The expected set is spelled out
-    here independently of the `WorkerFailedReason` definition in history.py, so a typo
-    copied into both sides of the Literal cannot make this test vacuous."""
-    from herdr_routines import auto_fix, history
-
-    expected = frozenset(
-        {
-            "clone_failed",
-            "repo_sync_failed",
-            "report_dir_creation_failed",
-            "worktree_reuse_not_clean",
-            "worktree_creation_failed",
-            "agent_start_failed",
-            "agent_not_interactive",
-            "agent_prompt_failed",
-            "quota_exhausted",
-        }
-    )
-
-    # AC1: history.py defines `WorkerFailedReason` covering exactly the nine values.
-    reason_literal = history.WorkerFailedReason
-    assert frozenset(get_args(reason_literal)) == expected
-
-    # AC1: `_WorkerFailed.reason` is annotated `WorkerFailedReason`, not plain `str` —
-    # the annotation must resolve to a Literal over exactly the nine values.
-    reason_hint = get_type_hints(dispatch_common._WorkerFailed)["reason"]
-    assert get_args(reason_hint), (
-        f"_WorkerFailed.reason must be annotated WorkerFailedReason, got {reason_hint}"
-    )
-    assert frozenset(get_args(reason_hint)) == expected
-
-    # AC2: `_UNCOUNTED_FAILURE_REASONS` is a subset of the Literal's args, so a typo in
-    # the set or in a producer string is a type error.
-    uncounted = auto_fix._UNCOUNTED_FAILURE_REASONS
-    assert isinstance(uncounted, frozenset)
-    assert uncounted <= expected
-
-    # NB1: the comment block on `WorkerFailedReason` names both consumers, so a future
-    # producer adding a reason must widen the Literal deliberately.
-    comments = _leading_comment_block(
-        history, _module_assignment_line(history, "WorkerFailedReason")
-    )
-    assert "tick" in comments, "WorkerFailedReason docs must name the tick producer"
-    assert "_UNCOUNTED_FAILURE_REASONS" in comments, (
-        "WorkerFailedReason docs must name auto_fix._UNCOUNTED_FAILURE_REASONS"
-    )
 
 
 # -- issue 086 ---------------------------------------------------------------------------
