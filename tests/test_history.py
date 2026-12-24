@@ -235,8 +235,15 @@ def test_mistyped_core_field_skips_only_that_line(
 
 @pytest.mark.parametrize(
     "bad_line",
-    [b"\xff\xfe garbage", b"123", b"[1, 2]", b"null", b'"text"'],
-    ids=["not_utf8", "number", "list", "null", "string"],
+    [
+        b"\xff\xfe garbage",
+        b'{"ts": "2026-08-22T06:00:00Z", "job": "a", "state": "running", "run_id": "r\xff"}',
+        b"123",
+        b"[1, 2]",
+        b"null",
+        b'"text"',
+    ],
+    ids=["not_utf8", "bad_byte_in_a_string", "number", "list", "null", "string"],
 )
 def test_a_line_that_is_no_record_at_all_skips_only_that_line(
     tmp_history_path: Path, bad_line: bytes
