@@ -49,8 +49,9 @@ class DigestRow:
 
 
 def _recorded_report(record: HistoryRecord) -> Path | None:
-    """The report `record` names, if it still exists. Pipeline records use `report`, the
-    others `report_path`, and an audit record can name a file that was never written."""
+    """The report `record` names, if it still exists. Pipeline and plain routine records
+    use `report`, the others `report_path`, and an audit record can name a file that was
+    never written."""
     extra = record.extra or {}
     for key in ("report", "report_path"):
         value = extra.get(key)
