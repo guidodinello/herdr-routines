@@ -31,16 +31,17 @@ be re-refined. Any ``gh`` failure fails *safe* — no pick that run — never
 fail-open into a duplicate PR every night of a GitHub outage.
 """
 
-import json
 import re
 import subprocess
 import sys
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, TextIO, TypeIs
 
 import yaml
+
+from herdr_routines.github import GitHubError, open_pr_paths, own_open_prs
 
 # Cap per spec: at most 3 author->reviewer passes.
 MAX_ITERATIONS = 3
@@ -238,63 +239,25 @@ def refinement_open_pr_slugs(repo: Path) -> frozenset[str] | None:
     job writes; PR-title tokens are a fallback when the marker is absent.
     """
     try:
-        proc = subprocess.run(
-            [
-                "gh",
-                "pr",
-                "list",
-                "--state",
-                "open",
-                "--author",
-                "@me",
-                "--json",
-                "headRefName,title,body,isCrossRepository",
-            ],
-            cwd=repo,
-            capture_output=True,
-            text=True,
-            timeout=GH_TIMEOUT_SECONDS,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        print(f"warning: gh pr list failed: {exc}", file=sys.stderr)
-        return None
-    if proc.returncode != 0:
-        print(f"warning: gh pr list failed: {proc.stderr.strip()}", file=sys.stderr)
-        return None
-    try:
-        data = json.loads(proc.stdout)
-    except json.JSONDecodeError:
-        print("warning: gh pr list returned invalid JSON", file=sys.stderr)
-        return None
-    if not isinstance(data, list):
-        print("warning: gh pr list returned an unexpected shape", file=sys.stderr)
+        prs = own_open_prs(repo)
+    except GitHubError as exc:
+        print(f"warning: {exc}", file=sys.stderr)
         return None
 
     slugs: set[str] = set()
-    for item in data:
-        # Same rule as `github.PullRequest.in_this_repo`, mirrored here: only an explicit
-        # ``isCrossRepository: false`` counts, so a fork PR never covers a bullet.
-        if not isinstance(item, dict) or item.get("isCrossRepository") is not False:
-            continue
-        head = item.get("headRefName")
-        if not isinstance(head, str) or not head.startswith(
-            ISSUE_REFINEMENT_HEAD_PREFIX
-        ):
+    for pr in prs:
+        if not pr.head_ref.startswith(ISSUE_REFINEMENT_HEAD_PREFIX):
             continue  # a non-refinement open PR never covers a bullet
-        raw_body = item.get("body")
-        body = raw_body if isinstance(raw_body, str) else ""
-        marker = _PR_MARKER_RE.search(body)
+        marker = _PR_MARKER_RE.search(pr.body)
         if marker:
             slugs.add(marker.group(1).lower())
             continue
-        raw_title = item.get("title")
-        if isinstance(raw_title, str) and raw_title:
-            slugs.add(slugify(raw_title))
+        if pr.title:
+            slugs.add(slugify(pr.title))
     return frozenset(slugs)
 
 
-def _issue_numbers_in_paths(paths: list[str]) -> set[int]:
+def _issue_numbers_in_paths(paths: Iterable[str]) -> set[int]:
     """Issue numbers carried by ``docs/process/issues/NNN-*`` paths, as integers.
 
     Compared as integers so ``071``, ``71`` and ``0071`` are the same number —
@@ -369,59 +332,17 @@ def open_pr_issue_numbers(repo: Path) -> frozenset[int] | None:
     A refinement PR (or a pipeline PR) already carries its number until it
     merges; counting only this account's PRs would miss the pipeline bot's. A
     fork PR is deliberately not counted (spec 080's ``isCrossRepository: false``
-    gate): it carries no number until merged, so a number a soon-to-merge fork
+    gate, see `github.open_pr_paths`): it carries no number until merged, so a number a soon-to-merge fork
     carries can still collide — an accepted trade-off. Every changed path counts
     (added, modified, renamed), which only errs toward reserving more numbers.
     ``None`` means "unknown" and the
     caller must fail safe, exactly like ``refinement_open_pr_slugs``.
     """
     try:
-        proc = subprocess.run(
-            [
-                "gh",
-                "pr",
-                "list",
-                "--state",
-                "open",
-                "--limit",
-                "200",
-                "--json",
-                "headRefName,files,isCrossRepository",
-            ],
-            cwd=repo,
-            capture_output=True,
-            text=True,
-            timeout=GH_TIMEOUT_SECONDS,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        print(f"warning: gh pr list failed: {exc}", file=sys.stderr)
+        paths = open_pr_paths(repo)
+    except GitHubError as exc:
+        print(f"warning: {exc}", file=sys.stderr)
         return None
-    if proc.returncode != 0:
-        print(f"warning: gh pr list failed: {proc.stderr.strip()}", file=sys.stderr)
-        return None
-    try:
-        data = json.loads(proc.stdout)
-    except json.JSONDecodeError:
-        print("warning: gh pr list returned invalid JSON", file=sys.stderr)
-        return None
-    if not isinstance(data, list):
-        print("warning: gh pr list returned an unexpected shape", file=sys.stderr)
-        return None
-
-    paths: list[str] = []
-    for item in data:
-        if not isinstance(item, dict) or item.get("isCrossRepository") is not False:
-            continue
-        files = item.get("files")
-        if not isinstance(files, list):
-            continue
-        for entry in files:
-            if not isinstance(entry, dict):
-                continue
-            path = entry.get("path")
-            if isinstance(path, str):
-                paths.append(path)
     return frozenset(_issue_numbers_in_paths(paths))
 
 

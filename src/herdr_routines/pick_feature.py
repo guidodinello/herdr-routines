@@ -17,7 +17,6 @@ in-flight pipeline run still references it — see `reclaim_stale_claims`.
 
 import json
 import re
-import subprocess
 import sys
 from collections.abc import Callable, Mapping
 from contextlib import nullcontext
@@ -34,6 +33,7 @@ from herdr_routines.claims import (
     load_claims,
     locked_claims,
 )
+from herdr_routines.github import GitHubError, own_open_prs
 
 FRONTMATTER_DELIM = "---"
 OPEN_STATUS = "open"
@@ -47,7 +47,6 @@ PRIORITY_ORDER = {"high": 0, "medium": 1, "low": 2}
 # enough that a genuinely dead run does not orphan its issue for days.
 LEASE_HOURS = 12.0
 
-GH_TIMEOUT_SECONDS = 30
 PIPELINE_WORKTREE_GLOB = "auto-pipeline-*"
 PIPELINE_STATE_JSON_NAME = "state.json"
 
@@ -56,18 +55,6 @@ PIPELINE_STATE_JSON_NAME = "state.json"
 # (keyed by issue id) and a PR (which is not otherwise linked to the issue). Matched
 # as an int so "041" (a claim's issue id) and a differently-padded "41" in prose agree.
 _ISSUE_REF_PATTERN = re.compile(r"issues?\s+(\d+)", re.IGNORECASE)
-
-# Only PRs opened by the authenticated gh account (the one the pipeline opens its own
-# PRs as) are scanned: anyone can open a PR whose title or body says "issue 12", and
-# that must not hold issue 12's claim or keep it from being picked.
-_OWN_OPEN_PRS_ARGV = ("gh", "pr", "list", "--state", "open", "--author", "@me")
-
-
-def _is_same_repo_pr(item: Mapping[str, object]) -> bool:
-    """Same rule as `github.PullRequest.in_this_repo`, mirrored here: only an explicit
-    ``isCrossRepository: false`` counts, so a fork PR — or a payload that does not
-    say — never vouches for a claim."""
-    return item.get("isCrossRepository") is False
 
 
 class IssueParseError(Exception):
@@ -177,7 +164,7 @@ def _default_pipeline_reports_dir() -> Path:
 
 def open_pr_issue_ids(repo: Path) -> frozenset[int] | None:
     """Issue ids referenced by the title or body of a currently-open PR this account
-    opened from a branch in this repository (see `_OWN_OPEN_PRS_ARGV`), via one batched
+    opened from a branch in this repository (see `github.own_open_prs`), via one batched
     `gh pr list` call (flat cost regardless of how many claims need checking).
 
     Returns `None` on any `gh` failure — not an empty set. A claim's reclaim check
@@ -187,29 +174,12 @@ def open_pr_issue_ids(repo: Path) -> frozenset[int] | None:
     merge review.
     """
     try:
-        proc = subprocess.run(
-            [*_OWN_OPEN_PRS_ARGV, "--json", "number,title,body,isCrossRepository"],
-            cwd=repo,
-            capture_output=True,
-            text=True,
-            timeout=GH_TIMEOUT_SECONDS,
-            check=False,
-        )
-    except OSError, subprocess.TimeoutExpired:
-        return None
-    if proc.returncode != 0:
-        return None
-    try:
-        data = json.loads(proc.stdout)
-    except json.JSONDecodeError:
-        return None
-    if not isinstance(data, list):
+        prs = own_open_prs(repo)
+    except GitHubError:
         return None
     refs: set[int] = set()
-    for item in data:
-        if not isinstance(item, dict) or not _is_same_repo_pr(item):
-            continue
-        text = f"{item.get('title', '')}\n{item.get('body', '')}"
+    for pr in prs:
+        text = f"{pr.title}\n{pr.body}"
         refs.update(int(m.group(1)) for m in _ISSUE_REF_PATTERN.finditer(text))
     return frozenset(refs)
 
@@ -221,7 +191,7 @@ def pipeline_open_pr_issue_ids(
 ) -> frozenset[int] | None:
     """Issue ids referenced by open `auto/pipeline-*` PRs this account opened from a
     branch in this repository, via a single batched `gh pr list` call (issue 028,
-    re-scoped; author/fork scoping per `_OWN_OPEN_PRS_ARGV`).
+    re-scoped; author/fork scoping per `github.own_open_prs`).
 
     The exclusion is unconditional and fail-open: a `gh` failure warns to stderr
     and returns ``None`` so the caller can pick anyway, rather than bricking the
@@ -238,42 +208,18 @@ def pipeline_open_pr_issue_ids(
     Any `gh` failure returns ``None`` (unknown), not an empty set.
     """
     try:
-        proc = subprocess.run(
-            [
-                *_OWN_OPEN_PRS_ARGV,
-                "--json",
-                "headRefName,number,title,body,isCrossRepository",
-            ],
-            cwd=repo,
-            capture_output=True,
-            text=True,
-            timeout=GH_TIMEOUT_SECONDS,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        print(f"warning: gh pr list failed: {exc}", file=sys.stderr)
-        return None
-    if proc.returncode != 0:
-        print(f"warning: gh pr list failed: {proc.stderr.strip()}", file=sys.stderr)
-        return None
-    try:
-        data = json.loads(proc.stdout)
-    except json.JSONDecodeError:
-        print("warning: gh pr list returned invalid JSON", file=sys.stderr)
-        return None
-    if not isinstance(data, list):
-        print("warning: gh pr list returned unexpected shape", file=sys.stderr)
+        prs = own_open_prs(repo)
+    except GitHubError as exc:
+        print(f"warning: {exc}", file=sys.stderr)
         return None
 
     resolved_worktrees_root = worktrees_root or _default_pipeline_worktrees_root()
 
     refs: set[int] = set()
     pipeline_prefix = "auto/pipeline-"
-    for item in data:
-        if not isinstance(item, dict) or not _is_same_repo_pr(item):
-            continue
-        head = item.get("headRefName")
-        if not isinstance(head, str) or not head.startswith(pipeline_prefix):
+    for pr in prs:
+        head = pr.head_ref
+        if not head.startswith(pipeline_prefix):
             continue  # non-pipeline open PR never excludes (028 criterion 3)
 
         # Structural path: headRefName -> run_id -> state.json -> feature_source -> issue id
@@ -311,7 +257,7 @@ def pipeline_open_pr_issue_ids(
 
         # Fallback: PR title/body prose convention — less reliable, so only when
         # no structural record exists (see docstring).
-        text = f"{item.get('title', '')}\n{item.get('body', '')}"
+        text = f"{pr.title}\n{pr.body}"
         refs.update(int(m.group(1)) for m in _ISSUE_REF_PATTERN.finditer(text))
     return frozenset(refs)
 

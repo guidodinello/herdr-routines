@@ -4,7 +4,9 @@ returns, and that a reply with no answer in it raises instead of reading as empt
 import ast
 import json
 import subprocess
+from collections.abc import Callable
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -15,11 +17,17 @@ from herdr_routines.github import (
     Check,
     Comment,
     GitHubError,
+    MergedPr,
+    OwnPR,
     PullRequest,
     RealGhClient,
     RepositoryInfo,
     ReviewThread,
     TrustedAuthors,
+    has_open_pr,
+    merged_prs,
+    open_pr_paths,
+    own_open_prs,
 )
 from tests.gh_wire import GhWire, newest_issues, read_wire, wire_pr
 
@@ -766,3 +774,120 @@ def test_only_these_read_text_without_naming_who_is_trusted() -> None:
         "cli._review_scan_json_rows",
         "gates._body",
     }
+
+
+# -- reads made from a checkout ---------------------------------------------------------
+
+
+def _gh_prints(
+    monkeypatch: pytest.MonkeyPatch, stdout: str, *, returncode: int = 0
+) -> list[tuple[list[str], object]]:
+    """`gh` answers `stdout`; the returned list records each argv and its directory."""
+    calls: list[tuple[list[str], object]] = []
+
+    def run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append((argv, kwargs["cwd"]))
+        return subprocess.CompletedProcess(argv, returncode, stdout, "boom")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    return calls
+
+
+def test_own_open_prs_are_this_accounts_from_this_repository(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    mine = {"headRefName": "auto/a", "title": "A", "body": None}
+    calls = _gh_prints(
+        monkeypatch,
+        json.dumps(
+            [
+                mine | {"isCrossRepository": False},
+                mine | {"isCrossRepository": True},
+                mine,
+                "not a PR",
+            ]
+        ),
+    )
+
+    assert own_open_prs(tmp_path) == (OwnPR(head_ref="auto/a", title="A", body=""),)
+    [(argv, cwd)] = calls
+    assert argv[argv.index("--author") + 1] == "@me"
+    assert cwd == tmp_path
+
+
+def test_open_pr_paths_leaves_out_forks(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _gh_prints(
+        monkeypatch,
+        json.dumps(
+            [
+                {"isCrossRepository": False, "files": [{"path": "a"}, {}, "x"]},
+                {"isCrossRepository": True, "files": [{"path": "b"}]},
+                {"isCrossRepository": False},
+            ]
+        ),
+    )
+
+    assert open_pr_paths(tmp_path) == frozenset({"a"})
+
+
+def test_merged_prs_keeps_every_pr_of_a_branch_name(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _gh_prints(
+        monkeypatch,
+        json.dumps(
+            [
+                {"headRefName": "auto/a", "headRefOid": "1", "mergedAt": "t"},
+                {"headRefName": "auto/a", "headRefOid": None},
+                {"headRefOid": "2"},
+            ]
+        ),
+    )
+
+    assert merged_prs(tmp_path) == {
+        "auto/a": [MergedPr("1", "t"), MergedPr(None, None)]
+    }
+
+
+@pytest.mark.parametrize(("stdout", "expected"), [("[]", False), ("[{}]", True)])
+def test_has_open_pr(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stdout: str, expected: bool
+) -> None:
+    _gh_prints(monkeypatch, stdout)
+
+    assert has_open_pr(tmp_path, "auto/a") is expected
+
+
+@pytest.mark.parametrize(
+    ("stdout", "returncode"),
+    [("[]", 1), ("not json", 0), ("{}", 0)],
+    ids=["gh-fails", "not-json", "not-a-list"],
+)
+@pytest.mark.parametrize(
+    "read",
+    [own_open_prs, open_pr_paths, merged_prs, partial(has_open_pr, branch="b")],
+    ids=["own", "paths", "merged", "has-open"],
+)
+def test_a_checkout_read_without_an_answer_raises(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    read: Callable[[Path], object],
+    stdout: str,
+    returncode: int,
+) -> None:
+    _gh_prints(monkeypatch, stdout, returncode=returncode)
+
+    with pytest.raises(GitHubError):
+        read(tmp_path)
+
+
+def test_a_full_list_of_own_prs_is_warned_about(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    _gh_prints(monkeypatch, json.dumps([{"isCrossRepository": False}] * 30))
+
+    own_open_prs(tmp_path)
+
+    assert "own open PRs stops at 30" in caplog.text

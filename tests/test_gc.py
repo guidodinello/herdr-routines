@@ -1730,7 +1730,11 @@ def test_fetch_merged_pr_heads_parses_canned_gh_output(
 
 @pytest.mark.parametrize("stdout", ["not json", '{"headRefName": "auto/a"}', "null"])
 def test_fetch_merged_pr_heads_tolerates_a_malformed_payload(
-    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stdout: str
+    repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stdout: str,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     bin_dir = tmp_path / "fake-bin"
     bin_dir.mkdir()
@@ -1739,7 +1743,11 @@ def test_fetch_merged_pr_heads_tolerates_a_malformed_payload(
     gh.chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
 
+    monkeypatch.setattr(gc, "fetch_merged_pr_heads", _real_fetch_merged_pr_heads)
+
     assert gc.fetch_merged_pr_heads(repo) == {}
+    # "Could not read" is said, so it never passes for "nothing merged".
+    assert "gh pr list --state merged" in capsys.readouterr().err
 
 
 def test_merged_pr_without_a_head_commit_vouches_for_nothing(repo: Path) -> None:

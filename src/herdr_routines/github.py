@@ -5,6 +5,9 @@ check shapes and the login shapes stay inside this module. A read that has no an
 `GitHubError`: "could not read" never looks like "nothing there". Text somebody wrote on
 GitHub is an `AuthoredText`, so reaching it means saying whose text is accepted.
 
+`GhClient` reads are named by owner and repository. The reads at the end of the module are
+for callers that have a checkout instead, where `gh` picks the repository from it.
+
 A leaf module (it imports no sibling), so any module can depend on it.
 """
 
@@ -15,6 +18,7 @@ import subprocess
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Literal, Protocol, Self
 
 log = logging.getLogger(__name__)
@@ -49,6 +53,12 @@ REVIEW_SEARCH_QUALIFIERS: dict[str, str] = {
 OPEN_PRS_LIMIT = 100
 _REVIEW_SUMMARIES_LIMIT = 100
 _CHECK_RUNS_LIMIT = 100
+# `gh pr list`'s own default, for the listing that passes no `--limit`.
+_OWN_PRS_LIMIT = 30
+_OPEN_PR_PATHS_LIMIT = 200
+_MERGED_PRS_LIMIT = 500
+
+_TIMEOUT_S = 30.0
 
 # A thread is replied to when it holds the root comment and at least one more.
 MIN_REPLIED_COMMENT_COUNT = 2
@@ -442,41 +452,60 @@ _REVIEW_NODE_FIELDS = (
 )
 
 
+def _run_gh(
+    argv: list[str],
+    *,
+    timeout_s: float,
+    stdin: str | None = None,
+    cwd: Path | None = None,
+) -> tuple[int, str, str]:
+    try:
+        proc = subprocess.run(
+            argv,
+            input=stdin,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+            cwd=cwd,
+        )
+    except subprocess.TimeoutExpired:
+        return 124, "", "gh timed out"
+    except OSError as e:
+        return 127, "", f"could not run gh: {e}"
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def _output(result: tuple[int, str, str], what: str) -> str:
+    exit_code, stdout, stderr = result
+    if exit_code != 0:
+        raise GitHubError(f"{what} failed: {stderr.strip()}")
+    return stdout
+
+
+def _decoded(stdout: str, what: str) -> object:
+    try:
+        return json.loads(stdout)
+    except json.JSONDecodeError as e:
+        raise GitHubError(f"{what} returned undecodable JSON: {e}") from e
+
+
 class RealGhClient:
     """`GhClient` over the `gh` CLI."""
 
-    def __init__(self, *, timeout_s: float = 30) -> None:
+    def __init__(self, *, timeout_s: float = _TIMEOUT_S) -> None:
         self._timeout_s = timeout_s
 
     def _run(
         self, argv: list[str], *, stdin: str | None = None
     ) -> tuple[int, str, str]:
-        try:
-            proc = subprocess.run(
-                argv,
-                input=stdin,
-                capture_output=True,
-                text=True,
-                timeout=self._timeout_s,
-                check=False,
-            )
-        except subprocess.TimeoutExpired:
-            return 124, "", "gh timed out"
-        except OSError as e:
-            return 127, "", f"could not run gh: {e}"
-        return proc.returncode, proc.stdout, proc.stderr
+        return _run_gh(argv, timeout_s=self._timeout_s, stdin=stdin)
 
     def _gh(self, argv: list[str], *, what: str) -> str:
-        exit_code, stdout, stderr = self._run(argv)
-        if exit_code != 0:
-            raise GitHubError(f"{what} failed: {stderr.strip()}")
-        return stdout
+        return _output(self._run(argv), what)
 
     def _json(self, argv: list[str], *, what: str) -> object:
-        try:
-            return json.loads(self._gh(argv, what=what))
-        except json.JSONDecodeError as e:
-            raise GitHubError(f"{what} returned undecodable JSON: {e}") from e
+        return _decoded(self._gh(argv, what=what), what)
 
     def _graphql(
         self, query: str, *, after: str | None = None, **variables: str | int
@@ -961,6 +990,12 @@ def _timestamp(value: object) -> datetime | None:
     return stamp if stamp.tzinfo is not None else stamp.replace(tzinfo=UTC)
 
 
+def _in_this_repo(node: Mapping[str, object]) -> bool:
+    """Only an explicit ``isCrossRepository: false`` counts, so a fork's PR, and a reply
+    that does not say, never pass for this repository's."""
+    return node.get("isCrossRepository") is False
+
+
 def _login(node: Mapping[str, object]) -> str | None:
     """``node["author"]["login"]``. None for a deleted account, which GitHub sends as
     ``author: null``."""
@@ -1024,7 +1059,7 @@ def _pull_request(node: object) -> PullRequest | None:
         author=login,
         author_is_bot=_is_bot(node),
         is_draft=node.get("isDraft") is True,
-        in_this_repo=node.get("isCrossRepository") is False,
+        in_this_repo=_in_this_repo(node),
         labels=_labels(node.get("labels")),
     )
 
@@ -1066,7 +1101,7 @@ def _review_pr(node: object, mode: ReviewSelectMode) -> ReviewPR | None:
         head_ref=head_ref,
         author=login,
         repo=repo,
-        in_this_repo=node.get("isCrossRepository") is False,
+        in_this_repo=_in_this_repo(node),
         mode=mode,
     )
 
@@ -1164,3 +1199,133 @@ def _rollup_failed(rollup: object) -> bool:
     return (
         page.get("hasNextPage") is not False and node.get("state") in FAILING_CI_STATES
     )
+
+
+# -- reads made from a checkout ---------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class OwnPR:
+    """One open PR the authenticated account opened from a branch of the checkout's
+    repository. Title and body are plain strings: the listing is limited to
+    ``--author @me``, so the question of whose text to accept is already answered."""
+
+    head_ref: str
+    title: str
+    body: str
+
+
+@dataclass(frozen=True, slots=True)
+class MergedPr:
+    """One merged PR. A None `head_oid` or `merged_at` is one GitHub did not give."""
+
+    head_oid: str | None
+    merged_at: str | None
+
+
+def _list_in_checkout(checkout: Path, argv: list[str], *, what: str) -> list[object]:
+    stdout = _output(_run_gh(argv, timeout_s=_TIMEOUT_S, cwd=checkout), what)
+    return _list(_decoded(stdout, what), what)
+
+
+def own_open_prs(checkout: Path) -> tuple[OwnPR, ...]:
+    """The open PRs this account opened in the checkout's repository. Anyone can open a
+    PR that names an issue, so another author's and a fork's are never returned."""
+    entries = _list_in_checkout(
+        checkout,
+        [
+            "gh",
+            "pr",
+            "list",
+            "--state",
+            "open",
+            "--author",
+            "@me",
+            "--json",
+            "headRefName,number,title,body,isCrossRepository",
+        ],
+        what="gh pr list",
+    )
+    _warn_if_full(len(entries), _OWN_PRS_LIMIT, "own open PRs", str(checkout))
+    return tuple(
+        OwnPR(
+            head_ref=_str(entry.get("headRefName")) or "",
+            title=_str(entry.get("title")) or "",
+            body=_str(entry.get("body")) or "",
+        )
+        for entry in entries
+        if isinstance(entry, dict) and _in_this_repo(entry)
+    )
+
+
+def open_pr_paths(checkout: Path) -> frozenset[str]:
+    """Every path changed by an open PR from a branch of the checkout's repository, by
+    any author."""
+    entries = _list_in_checkout(
+        checkout,
+        [
+            "gh",
+            "pr",
+            "list",
+            "--state",
+            "open",
+            "--limit",
+            str(_OPEN_PR_PATHS_LIMIT),
+            "--json",
+            "headRefName,files,isCrossRepository",
+        ],
+        what="gh pr list",
+    )
+    _warn_if_full(len(entries), _OPEN_PR_PATHS_LIMIT, "open PRs", str(checkout))
+    paths: set[str] = set()
+    for entry in entries:
+        if not isinstance(entry, dict) or not _in_this_repo(entry):
+            continue
+        files = entry.get("files")
+        for changed in files if isinstance(files, list) else []:
+            path = changed.get("path") if isinstance(changed, dict) else None
+            if isinstance(path, str):
+                paths.add(path)
+    return frozenset(paths)
+
+
+def merged_prs(checkout: Path) -> dict[str, list[MergedPr]]:
+    """Head branch name -> every merged PR that used it. A name is not an identity: it
+    can be reused, or shared with a fork's PR, so the caller matches on the commit."""
+    what = "gh pr list --state merged"
+    entries = _list_in_checkout(
+        checkout,
+        [
+            "gh",
+            "pr",
+            "list",
+            "--state",
+            "merged",
+            "--limit",
+            str(_MERGED_PRS_LIMIT),
+            "--json",
+            "headRefName,headRefOid,mergedAt",
+        ],
+        what=what,
+    )
+    _warn_if_full(len(entries), _MERGED_PRS_LIMIT, "merged PRs", str(checkout))
+    found: dict[str, list[MergedPr]] = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        head_ref = entry.get("headRefName")
+        if isinstance(head_ref, str):
+            found.setdefault(head_ref, []).append(
+                MergedPr(_str(entry.get("headRefOid")), _str(entry.get("mergedAt")))
+            )
+    return found
+
+
+def has_open_pr(checkout: Path, branch: str) -> bool:
+    """Whether `branch` has an open PR in the checkout's repository."""
+    entries = _list_in_checkout(
+        checkout,
+        ["gh", "pr", "list", "--head", branch, "--state", "open", "--json", "number"],
+        what=f"gh pr list for {branch}",
+    )
+    return bool(entries)
