@@ -1,6 +1,6 @@
-"""Orchestrates one job run: creates the pane, starts the agent, sends the prompt, verifies the
-result, and writes the terminal history record. See docs/plan-v1.md §6 for the report-file
-contract and the post-run verification rationale.
+"""Orchestrates one job run: runs its agent in a pane (`agent_run`), verifies the result, and
+returns the outcome the history record is written from. See docs/plan-v1.md §6 for the
+report-file contract and the post-run verification rationale.
 """
 
 import logging
@@ -364,7 +364,7 @@ def execute_run(
     # A recurring job reuses one agent name, and every settled terminal path below now closes
     # its own pane eagerly (pane-lifecycle v2 for routine jobs — a human can resume-and-inspect
     # via the captured session_id instead of the pane needing to stay open, see
-    # _capture_session_id). This pre-run check is now just a defensive fallback for panes that
+    # agent_run._capture_session_id). This pre-run check is now just a defensive fallback for panes that
     # outlived that eager close (a close that itself failed, or a pane from before this fix):
     # only when its agent is settled to idle/done (never working/blocked/unknown), never
     # for workspace:root jobs (their tab lives in the shared ambient workspace), and

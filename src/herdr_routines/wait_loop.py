@@ -1,7 +1,7 @@
 """The one shared "prompt under a failure-marker watchdog, with bounded retries" wait
 loop (issue 056, spec §4).
 
-`runner.py` and `pipeline_run.py` both need exactly this primitive, and it already
+`agent_run.py` and `pipeline_run.py` both need exactly this primitive, and it already
 existed twice: once in `runner._prompt_with_watchdog`, once as the bash
 marker-poll loop inside `scripts/pipeline-launch.sh`. This module is the surviving
 copy, lifted out of `runner.py` unchanged at issue 056 so the routine-job path's
@@ -37,7 +37,7 @@ log = logging.getLogger(__name__)
 
 # How often the mid-run watchdog polls the visible screen while the prompt child
 # waits. Mirrors herdr.py's PROMPT_WATCHDOG_POLL_S default; module-level so tests can
-# adjust it, same style as runner.READY_POLL_INTERVAL_S.
+# adjust it, same style as agent_run.READY_POLL_INTERVAL_S.
 WATCHDOG_POLL_INTERVAL_S = 30.0
 
 # Issue 094: how long to wait between polls while an opencode session still has background
@@ -108,7 +108,7 @@ def settled_screen_marker(
 ) -> tuple[str | None, str]:
     """Issue 091: classify a screen that is only visible AFTER the prompt wait has settled.
 
-    Reads `agent_read_visible(target, lines=200)` (tail-equivalent with runner's
+    Reads `agent_read_visible(target, lines=200)` (tail-equivalent with agent_run's
     `_capture_visible_tail`) once and returns the marker that matches, with the marker-in-
     prompt guard unchanged. One read is enough: a settled screen is static, so a second read
     would see the same text (the in-flight watchdog's two-poll gate exists for a screen that

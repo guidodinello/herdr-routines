@@ -223,8 +223,9 @@ def _build_pipeline_launch_argv(
     ]
     if job.model:
         argv += ["--model", job.model]
-    # Same default the routine-job watchdog uses (runner.DEFAULT_FAILURE_MARKERS) — the
-    # launcher polls the orchestrator's visible screen for this so a quota-exhaustion wedge fails fast instead of burning the full deadline.
+    # Same default the routine-job watchdog uses (agent_run.DEFAULT_FAILURE_MARKERS) — the
+    # launcher polls the orchestrator's visible screen for this so a quota-exhaustion wedge
+    # fails fast instead of burning the full deadline.
     for marker in effective_failure_markers(job.failure_markers):
         argv += ["--failure-marker", marker]
     return argv

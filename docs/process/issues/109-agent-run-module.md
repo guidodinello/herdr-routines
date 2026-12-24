@@ -9,9 +9,9 @@ area: runner
 ## Description
 
 Open a pane, start the agent, wait until it is ready, send the prompt, wait for it to settle, work
-out how it ended, save the screen, close the pane. That sequence is written five times: in
-`runner` (with `dispatch_common`), `gated_pr_flow`, `gated_event_flow`, `gated_base_flow` and
-`pipeline_run`.
+out how it ended, save the screen, close the pane. That sequence is written six times: in
+`runner`, `gated_pr_flow`, `gated_event_flow`, `gated_base_flow`, `dispatch_common` (the audit
+agents) and `pipeline_run`.
 
 The copies drift. #300 and #309 each had to edit five or six files for one change. Two start-race
 fixes made in the runner on 2026-08-22 reached the pipeline on 2026-10-07 and 2026-11-28. Issue
@@ -44,3 +44,9 @@ ignored. Multi-target runs keep their recorded rule of one attempt and no fallba
 ## Log
 
 - **2026-12-24**: filed from the architecture review of `b774ebb`.
+- **2026-12-24**: first PR. The sequence was written six times, and all six now go through
+  `agent_run`. `pipeline_run` joins for start and readiness only (`start_agent`): a full join
+  would also need a pane that stays open until the stage's gate has passed, a heartbeat hook, a
+  provider error read from the session export, a fallback without markers and its own `stage_*`
+  reasons. One behaviour change: an audit agent or audit fix worker stopped by a quota wall now
+  records `quota_exhausted`. `fallback_model` follows in the second PR.
