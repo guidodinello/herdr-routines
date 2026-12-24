@@ -2209,9 +2209,10 @@ def test_failure_markers_have_one_source_of_truth(
     helper_call = re.compile(r"effective_failure_markers\(\s*job\.failure_markers\s*\)")
     for name in call_sites:
         source = (SRC_ROOT / name).read_text()
-        assert name in delegating or helper_call.search(source), (
-            f"{name} does not use the shared helper"
-        )
+        if name in delegating:
+            assert "failure_markers" not in source, f"{name} resolves its own markers"
+        else:
+            assert helper_call.search(source), f"{name} does not use the shared helper"
         assert "job.failure_markers or" not in source, (
             f"{name} still has an `or` fallback"
         )

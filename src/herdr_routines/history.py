@@ -99,9 +99,10 @@ class VerifyRecord(TypedDict):
 # imports auto_fix and auto_fix must be able to type its consumer set without a cycle;
 # history.py is the write-side schema home for `extra` keys.
 #
-# Producers: the two mirrored worker functions in tick.py (`_dispatch_event_worker` and
-# `_dispatch_fix_worker`) are the only `_WorkerFailed` construction sites. Consumers: the
-# `worktree_reuse_not_clean` comparisons in tick.py and
+# Producers: the two mirrored worker functions (`_dispatch_event_worker` and
+# `_dispatch_fix_worker`) and the prompt step they share
+# (`dispatch_common._prompt_fix_worker`) are the only `_WorkerFailed` construction sites.
+# Consumers: the `worktree_reuse_not_clean` comparisons in the gated flows and
 # auto_fix._UNCOUNTED_FAILURE_REASONS, which decides whether a `failed` record consumes a
 # PR's retry budget. A new producer reason must widen this Literal deliberately; the
 # value set is closed, so nothing flows in from herdr error codes (those land in
