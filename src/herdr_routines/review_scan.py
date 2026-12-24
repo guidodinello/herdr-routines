@@ -11,7 +11,7 @@ aggregate report.
 
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 from logger import get_logger
@@ -22,6 +22,7 @@ from herdr_routines.auto_fix import (
     ReviewPR,
     attempt_count_for_target,
     has_trusted_marker,
+    last_quota_walls,
     review_marker,
 )
 from herdr_routines.config import Job, ReviewSelectMode
@@ -42,6 +43,7 @@ SKIP_DISPOSITIONS = frozenset(
         "review_already_posted",
         "over_cap",
         "agent_live",
+        "quota_held_back",
         "skipped",
     }
 )
@@ -216,10 +218,12 @@ def apply_attempt_budget(
 def cap_candidates(
     candidates: Sequence[Candidate], max_workers: int
 ) -> tuple[list[Candidate], list[Candidate]]:
-    """Keep the oldest *max_workers* candidates; the rest are ``over_cap``.
+    """Keep the first *max_workers* candidates; the rest are ``over_cap``.
 
-    Candidates are already oldest-first, so the cap starves the newest, never the
-    backlog."""
+    Candidates arrive oldest-first, with those that hit a remembered quota wall moved
+    back, so the cap starves the newest, never the backlog. A walled one comes back once
+    its wall is a day old and another target has finished without one since
+    (`auto_fix.last_quota_walls`), so it cannot hold the others back on every run."""
     kept = list(candidates[:max_workers])
     over = [replace(c, skip_reason="over_cap") for c in candidates[max_workers:]]
     return kept, over
@@ -255,23 +259,24 @@ def classify_review_candidates(
     history_path: Path,
     trusted_authors: frozenset[str],
     limit: int = REVIEW_SEARCH_MAX_RESULTS,
+    now: datetime | None = None,
 ) -> Classification | None:
     """Run the whole selector pipeline once and return its pre-dispatch verdicts.
 
     The stage order is load-bearing and must stay: ``scan_review_targets`` (``None`` →
     ``None``, fail closed — an unknown search answer never reads as "nothing to
     review") → ``apply_attempt_budget`` (a local history read, the cheapest guard) →
+    ``last_quota_walls`` order (a target that hit a quota wall goes back, before any cap) →
     ``apply_marker_guard`` (one ``gh pr view`` per check) → ``cap_candidates`` against
     ``job.max_targets_per_run``. The routine fan-out dispatches what comes back and
     ``review-scan`` only reports it — neither re-runs a stage.
 
-    The marker guard is spent on the cap window (the oldest ``max_targets_per_run``
-    budget survivors) and nothing else: everything past the window is ``over_cap`` by
-    definition and can never dispatch this tick, so it must not cost an API call. The
-    cap itself still runs last, over ``marker survivors + everything past the window``,
-    so the rows, the fallback strings and the newest-first starvation order are exactly
-    what the tick has always produced — a marker skip inside the window just lets the
-    next survivor up into the kept set."""
+    The marker guard is spent on the cap window (the first ``max_targets_per_run``
+    budget survivors, in that order) and nothing else: everything past the window is
+    ``over_cap`` by definition and can never dispatch this tick, so it must not cost an
+    API call. The cap itself still runs last, over ``marker survivors + everything past
+    the window``, so a marker skip inside the window just lets the next survivor up into
+    the kept set."""
     outcome = scan_review_targets(gh, job, login=login, limit=limit)
     if outcome is None:
         return None
@@ -289,6 +294,11 @@ def classify_review_candidates(
     rows.extend(
         (cand, cand.skip_reason or "max_attempts_exceeded") for cand in budget_skipped
     )
+
+    walls = last_quota_walls(
+        history_path, job.name, field="target_key", now=now or datetime.now(UTC)
+    )
+    budgeted = sorted(budgeted, key=lambda c: walls[c.target_key])
 
     window = budgeted[: job.max_targets_per_run]
     checked, marker_skipped = apply_marker_guard(

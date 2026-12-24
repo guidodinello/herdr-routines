@@ -19,7 +19,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Literal, TypedDict, TypeIs, get_args
+from typing import Final, Literal, TypedDict, TypeIs, get_args
 
 from logger import get_logger
 
@@ -47,6 +47,12 @@ TRIGGER_CRON = "cron"
 TRIGGER_EVENT = "event"
 TRIGGER_REQUEST = "request"
 TRIGGER_MANUAL = "manual"
+# Triggers a person asked for. Their dispatch trusts the job lock alone for "is a run
+# in flight", like issue 074's manual run did under the old global lock: a fresh `running`
+# record with the lock free belongs to a dead process, and refusing a retry for it would
+# strand the operator until the record goes stale. For the same reason they ignore the
+# wait after a quota wall, and they always hear about a wall they hit (issue 105).
+PERSON_TRIGGERS: Final = frozenset({TRIGGER_MANUAL, TRIGGER_REQUEST})
 
 # Terminal-state records that report *contention*, not a finished run (issue 079). They
 # never feed `schedule.decide`: the occurrence they describe is still owed, and is consumed
@@ -55,12 +61,14 @@ TRIGGER_MANUAL = "manual"
 #   - `dispatch_in_flight`: a dispatcher lost the job's non-blocking dispatch lock.
 #   - `checkout_busy`: a `workspace: root` dispatch lost its checkout's lock to another job.
 #   - `retry_dropped`: a pending retry lost to the next cron occurrence (issue 088).
+#   - `quota_wait`: a scheduled gated dispatch met the wait after a quota wall (issue 105).
 NOT_A_RUN_REASONS: frozenset[str] = frozenset(
     {
         "collapsed_earlier_occurrences",
         "dispatch_in_flight",
         "checkout_busy",
         "retry_dropped",
+        "quota_wait",
     }
 )
 
@@ -94,14 +102,18 @@ class VerifyRecord(TypedDict):
     reason: str | None
 
 
-# `WorkerFailedReason`: the closed set of `reason` values a fix worker writes when it
-# never gets an agent to settle (issue 084). Defined here, not in tick.py, because tick
-# imports auto_fix and auto_fix must be able to type its consumer set without a cycle;
-# history.py is the write-side schema home for `extra` keys.
+# `WorkerFailedReason`: the closed set of `reason` values a fix worker writes when there
+# is no settled run to verify: no agent started, or its prompt failed or met the model's
+# quota wall (issue 084). An agent may still have worked before a failed prompt. A settled
+# agent whose screen shows the wall records `quota_exhausted` too, but is not a
+# `_WorkerFailed`. Defined here, not in tick.py, because tick imports auto_fix and
+# auto_fix must be able to type its consumer set without a cycle; history.py is the
+# write-side schema home for `extra` keys.
 #
-# Producers: the two mirrored worker functions in tick.py (`_dispatch_event_worker` and
-# `_dispatch_fix_worker`) are the only `_WorkerFailed` construction sites. Consumers: the
-# `worktree_reuse_not_clean` comparisons in tick.py and
+# Producers: the two mirrored worker functions (`_dispatch_event_worker` and
+# `_dispatch_fix_worker`) and the prompt step they share
+# (`dispatch_common._prompt_fix_worker`) are the only `_WorkerFailed` construction sites.
+# Consumers: the `worktree_reuse_not_clean` comparisons in the gated flows and
 # auto_fix._UNCOUNTED_FAILURE_REASONS, which decides whether a `failed` record consumes a
 # PR's retry budget. A new producer reason must widen this Literal deliberately; the
 # value set is closed, so nothing flows in from herdr error codes (those land in
@@ -115,6 +127,7 @@ WorkerFailedReason = Literal[
     "agent_start_failed",
     "agent_not_interactive",
     "agent_prompt_failed",
+    "quota_exhausted",
 ]
 
 
@@ -516,7 +529,7 @@ def last_scheduled_terminal_run(path: Path, job_name: str) -> HistoryRecord | No
     Records whose reason is in `NOT_A_RUN_REASONS` are ignored (issue 079). A
     `collapsed_earlier_occurrences` record reports occurrences skipped *before* the one now
     being dispatched; a `dispatch_in_flight` or `checkout_busy` skip reports that a
-    dispatcher lost a lock. Counting any of them would let contention, or a refused manual
+    dispatcher lost a lock, and a `quota_wait` skip that the model cannot be asked yet. Counting any of them would let contention, or a refused manual
     run, consume a cron occurrence that no run has served."""
     off_schedule_run_ids: set[str] = set()
     scheduled: HistoryRecord | None = None

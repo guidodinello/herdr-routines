@@ -27,6 +27,7 @@ from herdr_routines.config import (
     RoutinesConfig,
 )
 from herdr_routines.dispatch_common import (
+    QUOTA_WAIT_REASON,
     Occurrence,
     _append_running,
     _live_agent_exists,
@@ -34,6 +35,7 @@ from herdr_routines.dispatch_common import (
     _notify_gate,
     _occurrence_extra,
     _reap_agents_of_rebooted_run,
+    quota_wait_until,
 )
 from herdr_routines.gated_base_flow import (
     _process_base_target,
@@ -53,11 +55,10 @@ from herdr_routines.herdr import (
 )
 from herdr_routines.history import (
     NOT_A_RUN_REASONS,
+    PERSON_TRIGGERS,
     TERMINAL_STATES,
     TRIGGER_CRON,
     TRIGGER_EVENT,
-    TRIGGER_MANUAL,
-    TRIGGER_REQUEST,
     HistoryExtra,
     HistoryRecord,
     append,
@@ -903,14 +904,13 @@ def _poll_event_trigger(
 # manual or request run maps any of them to a refusal (rc 1, plus a notification for
 # `request`), never to a quiet success.
 DispatchRefusal = Literal[
-    "dispatch_in_flight", "already_running", "agent_name_live", "checkout_busy"
+    "dispatch_in_flight",
+    "already_running",
+    "agent_name_live",
+    "checkout_busy",
+    "quota_wait",
 ]
 
-# Triggers a person asked for. Their dispatch trusts the job lock alone for "is a run
-# in flight", like issue 074's manual run did under the old global lock: a fresh `running`
-# record with the lock free belongs to a dead process, and refusing a retry for it would
-# strand the operator until the record goes stale.
-_PERSON_TRIGGERS: Final = frozenset({TRIGGER_MANUAL, TRIGGER_REQUEST})
 _SCHEDULABLE_TRIGGERS: Final = frozenset({TRIGGER_CRON, TRIGGER_EVENT})
 
 
@@ -1083,13 +1083,12 @@ def _root_checkout_lock(job: Job) -> AbstractContextManager[bool]:
     return checkout_lock(job.repo)
 
 
-def _checkout_busy_skip_recorded(
-    history_path: Path, job_name: str, trigger: str
+def _deferral_skip_recorded(
+    history_path: Path, job_name: str, trigger: str, reason: str
 ) -> bool:
-    """Whether this trigger already has a `checkout_busy` skip since the job last really
-    ran (issue 079). A contended checkout leaves the occurrence owed, so a root job blocked
-    by another root job's run on the same checkout would otherwise write one `skipped`
-    record per tick for the holder's whole run."""
+    """Whether this trigger already has a `reason` skip since the job last really ran
+    (issues 079, 105). A contended checkout and a quota wait leave the occurrence owed, so
+    every tick until they end would otherwise write its own `skipped` record."""
     for record in reversed(read_job(history_path, job_name)):
         extra = record.extra or {}
         if record.state == "running":
@@ -1097,10 +1096,7 @@ def _checkout_busy_skip_recorded(
         if record.state in TERMINAL_STATES:
             if extra.get("reason") not in NOT_A_RUN_REASONS:
                 return False
-            if (
-                extra.get("reason") == "checkout_busy"
-                and extra.get("trigger") == trigger
-            ):
+            if extra.get("reason") == reason and extra.get("trigger") == trigger:
                 return True
     return False
 
@@ -1117,7 +1113,7 @@ def _dispatch_pending(
     inside the job-locked section because the decision ran before the lock was won."""
     job = pending.job
     history_path = pending.history_path
-    person = pending.trigger in _PERSON_TRIGGERS
+    person = pending.trigger in PERSON_TRIGGERS
     # Capture the clock at dispatch time, not at tick start (issue 079): a sequential tick
     # can reach this job long after its decision, and overlapping ticks may dispatch jobs
     # in a different order than they started, so every record this dispatch writes (and
@@ -1127,12 +1123,13 @@ def _dispatch_pending(
     def skip(
         reason: DispatchRefusal, summary: str, *, run_id: str | None = None
     ) -> DispatchOutcome:
-        # A root-held checkout writes no `running` record, so suppress repeats of the same
-        # trigger's skip; a sync that failed after `running` must still close that record.
+        # A root-held checkout or a quota wait writes no `running` record, so suppress
+        # repeats of the same trigger's skip; a sync that failed after `running` must still
+        # close that record.
         if (
             run_id is None
-            and reason == "checkout_busy"
-            and _checkout_busy_skip_recorded(history_path, job.name, pending.trigger)
+            and reason in ("checkout_busy", "quota_wait")
+            and _deferral_skip_recorded(history_path, job.name, pending.trigger, reason)
         ):
             log.info("%s: %s (already recorded)", job.name, summary)
             return DispatchOutcome(f"{job.name}: {summary}", False, refusal=reason)
@@ -1177,6 +1174,16 @@ def _dispatch_pending(
 
         if pending.live_check(client, job):
             return skip("agent_name_live", "skipped (agent already live)")
+
+        # A scheduled gated run waits out a model quota wall (issue 105). A job whose event
+        # check is its gate must keep polling, so `_process_event_target` waits for it.
+        if not person and job.kind == "gated" and not _event_trigger_for(job)[1]:
+            until = quota_wait_until(history_path, job.name, now=now)
+            if until is not None:
+                return skip(
+                    QUOTA_WAIT_REASON,
+                    f"skipped ({QUOTA_WAIT_REASON} until {until.isoformat()})",
+                )
 
         with _root_checkout_lock(job) as owned:
             if not owned:

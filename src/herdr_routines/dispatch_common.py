@@ -7,14 +7,15 @@ Split out of `tick.py` (issue 060).
 import re
 import subprocess
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Literal, assert_never
+from typing import Final, Literal, assert_never
 
 from logger import get_logger
 
 from herdr_routines import verify
 from herdr_routines.auto_fix import (
+    QUOTA_WALL_MEMORY,
     build_audit_agent_name,
     build_gate_worker_agent_name,
     build_pr_agent_name,
@@ -30,6 +31,7 @@ from herdr_routines.herdr import (
     HerdrCliError,
 )
 from herdr_routines.history import (
+    PERSON_TRIGGERS,
     HistoryExtra,
     HistoryRecord,
     WorkerFailedReason,
@@ -37,11 +39,20 @@ from herdr_routines.history import (
     read_job,
 )
 from herdr_routines.runner import (
+    SUCCESS_AGENT_STATUSES,
     default_reports_dir,
 )
 
 log = get_logger(__name__)
 NotifyKind = Literal["progress", "success", "failure", "finding"]
+
+# After a quota wall a job starts no fix worker for this long (issue 105): its targets all
+# use one model, and a wall spends no attempt, so without a wait every tick of an outage
+# would start an agent. Under an hour on purpose: a `*/30` cron with a few seconds of
+# jitter would otherwise wait 90 minutes.
+QUOTA_WAIT = timedelta(minutes=55)
+# Not `quota_exhausted`, or each skipped run would renew the wait.
+QUOTA_WAIT_REASON: Final = "quota_wait"
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,8 +68,9 @@ class _AgentRun:
 
 @dataclass(frozen=True, slots=True)
 class _WorkerFailed:
-    """A fix worker that never got an agent to settle: why, and the pane it had already
-    opened, if any."""
+    """A fix worker with no settled run to verify: none started, or its prompt failed or
+    met the quota wall before the agent finished (a blocked quota screen included). Why,
+    and the pane it had already opened, if any."""
 
     reason: WorkerFailedReason
     error: str | None
@@ -84,9 +96,152 @@ class _WorkerSettled:
     # whether the worker moved it. None for issue events and when enrichment could not
     # read it (the gate then fails closed).
     dispatch_head_sha: str | None = None
+    # Why `state` is `failed` (`blocked`, `unsettled_status_*`); None when it is `done`.
+    reason: str | None = None
+    # The quota marker on the settled screen of a `done` worker, for `_quota_verdict`.
+    quota_error: str | None = None
+
+
+def _quota_verdict(
+    worker: _WorkerSettled, verify_results: tuple[verify.VerifyResult, ...]
+) -> str | None:
+    """The quota marker that explains how `worker` ended, or None: it showed none, or its
+    settle gates all passed, which proves the work whatever is on screen."""
+    if verify_results and all(r.passed for r in verify_results):
+        return None
+    return worker.quota_error
 
 
 _WorkerResult = _WorkerFailed | _WorkerSettled
+
+
+def _prompt_fix_worker(
+    job: Job,
+    client: HerdrClient,
+    *,
+    agent_name: str,
+    prompt_text: str,
+    report_path: Path,
+    run_id: str,
+    pane_id: str,
+    wt_path: Path,
+    dispatch_head_sha: str | None = None,
+) -> _WorkerResult:
+    """Prompt a started PR or event fix worker, close its pane and say how it ended. A
+    rejected prompt, or a quota wall that stopped the agent, is a `_WorkerFailed`; anything
+    else settled. A marker on the screen of a finished agent travels with it, so the settle
+    gates can overrule it."""
+    from herdr_routines.runner import (
+        _capture_visible_tail,
+        _close_run_pane,
+        prompt_agent,
+    )
+
+    end = prompt_agent(
+        client,
+        job=job,
+        job_name=agent_name,
+        target=agent_name,
+        prompt=prompt_text,
+        report_path=report_path,
+        run_id=run_id,
+    )
+    finished_on_quota = end.kind == "quota" and end.status in SUCCESS_AGENT_STATUSES
+    if end.kind == "prompt_error" or (end.kind == "quota" and not finished_on_quota):
+        _close_run_pane(client, job_name=agent_name, pane_id=pane_id)
+        return _WorkerFailed(
+            reason="quota_exhausted" if end.kind == "quota" else "agent_prompt_failed",
+            error=end.error,
+            pane_id=pane_id,
+        )
+
+    if not end.tail:
+        _capture_visible_tail(
+            client, agent_name, reports_dir=report_path.parent, run_id=run_id
+        )
+    report_written = report_path.exists()
+    report_bytes = report_path.stat().st_size if report_written else 0
+    session_id: str | None = None
+    try:
+        session_id = client.agent_session_id(agent_name)
+    except Exception as e:  # noqa: BLE001 — session id is best-effort reporting data
+        log.debug("could not read session id for %s: %s", agent_name, e)
+    _close_run_pane(client, job_name=agent_name, pane_id=pane_id)
+
+    return _WorkerSettled(
+        state="done" if end.kind == "settled" or finished_on_quota else "failed",
+        reason=None if finished_on_quota else end.reason,
+        quota_error=end.error if finished_on_quota else None,
+        pane_id=pane_id,
+        report_path=str(report_path) if report_written else None,
+        report_bytes=report_bytes,
+        final_agent_status=end.status,
+        session_id=session_id,
+        worktree_path=str(wt_path),
+        dispatch_head_sha=dispatch_head_sha,
+    )
+
+
+def quota_wait_until(
+    history_path: Path, job_name: str, *, now: datetime
+) -> datetime | None:
+    """Until when the job starts no worker because of its latest quota wall, or None.
+    Rows are stamped with the dispatch start, so a wall hit late in a long run gives a
+    shorter wait. A later success does not end it, because a `done` row does not say
+    whether an agent ran."""
+    for record in reversed(read_job(history_path, job_name)):
+        extra = record.extra or {}
+        if record.state == "failed" and extra.get("reason") == "quota_exhausted":
+            until = record.ts + QUOTA_WAIT
+            return until if until > now else None
+    return None
+
+
+def quota_already_reported(
+    history_path: Path, job_name: str, *, run_id: str, now: datetime
+) -> bool:
+    """Whether a quota wall hit by run `run_id` is already covered by a notification.
+
+    Walls in consecutive finished runs are one streak: skips, waits and event polls do
+    not break it, any other finished run does. Its first wall notifies, then the first one
+    in each following `QUOTA_WALL_MEMORY`, so a job that keeps matching does not go quiet.
+    A wall in a run a person asked for always notifies, and the quiet time starts again
+    from it."""
+    records = read_job(history_path, job_name)
+    asked = {
+        r.run_id
+        for r in records
+        if r.state == "running" and (r.extra or {}).get("trigger") in PERSON_TRIGGERS
+    }
+    if run_id in asked:
+        return False
+    walled = {
+        r.run_id for r in records if (r.extra or {}).get("reason") == "quota_exhausted"
+    }
+    notified: datetime | None = None
+    for record in records:
+        # A row without a run_id is an event poll, not a run.
+        if record.state not in ("done", "failed") or record.run_id in (None, run_id):
+            continue
+        if record.run_id not in walled:
+            notified = None
+        elif (
+            notified is None
+            or record.run_id in asked
+            or record.ts - notified >= QUOTA_WALL_MEMORY
+        ):
+            notified = record.ts
+    return notified is not None and now - notified < QUOTA_WALL_MEMORY
+
+
+def quota_note(now: datetime) -> str:
+    """What a failure notification adds when this run hit a quota wall."""
+    until = (now + QUOTA_WAIT).isoformat()
+    return f"model quota exhausted, next worker after {until}"
+
+
+def quota_wait_summary(job_name: str, until: datetime) -> str:
+    return f"{job_name}: skipped ({QUOTA_WAIT_REASON} until {until.isoformat()})"
 
 
 def _add_worktree(repo: Path, wt_path: Path, base: str) -> None:
@@ -354,9 +509,9 @@ def _notify_gate(job: Job, kind: NotifyKind) -> bool:
     - "success": a clean terminal outcome with nothing notable (checks passed on the
       first try, a plain routine finished with its primary model, a pr-target gate
       enumerated nothing eligible).
-    - "progress": a sub-step inside a still-in-progress job (e.g. one PR skipped
-      mid-loop while a pr-target gate keeps dispatching others) — never the job's own
-      once-per-tick terminal notification.
+    - "progress": news only "always" wants. Today that is one case, a routine whose
+      selector found no target (`no_target`). A spent PR is not one: it is a "failure",
+      reported once (issue 105).
 
     The four policy values form a strict hierarchy, each a subset of the last:
     "on-failure" (notify only on "failure") subset of "on-finding" (adds "finding")

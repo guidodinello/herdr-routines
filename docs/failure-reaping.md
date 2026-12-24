@@ -114,11 +114,11 @@ opencode 2's captured corpus (issue 091, fixtures under
 | Shape | Fixture | Detection path |
 | ----- | ------- | -------------- |
 | retry line while the prompt is in flight (`working`, `⚠ Retrying in 5s · attempt 5 · Free usage exceeded, subscribe to Go`) | `quota_shaped_retry.txt` | the in-flight `wait_loop.prompt_with_watchdog` watchdog scan — same marker on two consecutive polls |
-| terminal line after the wait returns (`idle`, `Error: Free usage exceeded, subscribe to Go`) | `quota_shaped_settled_error.txt` | `wait_loop.settled_screen_marker` called by `runner.execute_run`: one read (a settled screen is static, so a second read adds nothing), only for opencode agents, only on the settled-success + missing/empty-report path |
+| terminal line after the wait returns (`idle`, `Error: Free usage exceeded, subscribe to Go`) | `quota_shaped_settled_error.txt` | `wait_loop.settled_screen_marker` called by `runner.prompt_agent`, so by `execute_run` and the gated flows: one read (a settled screen is static, so a second read adds nothing), only for opencode agents, only on the settled-success + missing/empty-report path |
 | Zen retry line (`⚠ Retrying in 5s · attempt 5 · Free usage limit reached. …`) | `quota_zen_free_limit_retry.txt` | the same in-flight watchdog scan, with Zen's real wording |
 | Zen terminal line (`Error: Free usage limit reached. …`) | `quota_zen_free_limit_settled_error.txt` | the same one-read settle scan, with Zen's real wording |
 | real Zen free-limit modal over the prompt, herdr settles `blocked` (`Free limit reached` / `You've used today's free messages. Resets at …`) | `quota_zen_free_limit_modal_blocked.txt` (verbatim tail of `fitted-pr-review-5-20261127T130000Z` on the Pi) | the blocked-settle branch below; the API text never appears on this screen, only the modal title does |
-| either Zen line when herdr settles `blocked` | both Zen fixtures | the blocked branch of `runner.execute_run` scans the tail it already captured (one read, opencode only, prompt guard): a match returns `quota_exhausted`, captures the session id and closes the runner-owned pane; root-mode panes stay open, and a non-quota screen stays `failed / blocked` with its pane open |
+| either Zen line when herdr settles `blocked` | both Zen fixtures | the blocked branch of `runner.prompt_agent` scans the tail it already captured (one read, opencode only, prompt guard): a match returns `quota_exhausted`, and `execute_run` captures the session id and closes the runner-owned pane; root-mode panes stay open, and a non-quota screen stays `failed / blocked` with its pane open (the gated flows close their worker's pane either way) |
 
 Both Zen fixtures carry the real wording in the stub's layout, not a captured screen. Matching
 is a plain substring test over the whole visible screen, so chrome and indentation are
@@ -146,6 +146,30 @@ persists its last read as `{run_id}.tail.txt`, and re-stats the report after its
 report written during the scan still wins. Healthy runs — a settled run with a written,
 non-empty report — are never scanned: no polling and no extra reads on the success path, so a
 settle scan can never downgrade a `done` run.
+
+The PR and event fix workers need no report, so there the scan also reads workers that
+succeeded. A marker found on a finished worker's screen only explains a failure: the settle
+gates still run, and if all of them pass (`pushed_or_replied` or `commented_or_linked` reads
+GitHub) the run is `done`. Otherwise it is `quota_exhausted`, with the marker as `error`. The
+base flow has no settle gates, so there the marker wins.
+
+After a wall a gated job starts no worker for `dispatch_common.QUOTA_WAIT` (55 minutes). A
+scheduled run that falls inside it is skipped with `quota_wait` and stays owed, as a
+`checkout_busy` one does. A run a person asked for ignores the wait and always notifies.
+
+A match is only text on a screen, so it can be false: a worker reviewing a change to these
+markers shows them. In the gated flows a wall costs no attempt (issue 105), so two bounds hold
+a false one:
+
+- A target that hit a wall goes to the back of the queue (`auto_fix.last_quota_walls`): PR
+  and event flows, and multi-target routines, where the order applies before
+  `max_targets_per_run`. The others get their turn on a later run. A wall is forgotten
+  after `auto_fix.QUOTA_WALL_MEMORY` (24 hours), but not before a target has finished
+  without a wall since, so a target that keeps matching cannot hold the others back on
+  every run, whatever the cron is.
+- A streak of walls notifies again every `auto_fix.QUOTA_WALL_MEMORY` (24 hours), naming
+  the target and the marker that matched (PR, event and base jobs; multi-target routines
+  notify on every failed run).
 
 ### 3.3 Visible-screen reader + failure tails (G3)
 

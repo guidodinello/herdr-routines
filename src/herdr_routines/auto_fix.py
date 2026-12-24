@@ -12,9 +12,10 @@ import re
 import shlex
 import subprocess
 import textwrap
+from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal, Protocol, assert_never
 
@@ -41,11 +42,13 @@ DEFAULT_PR_BASE = "main"
 # appends each time a PR exceeds max_attempts must not increment the counter,
 # otherwise a fixed-then-broken PR is permanently abandoned (review finding F).
 _COUNTABLE_STATES = frozenset({"done", "failed"})
-# A `failed` record that never launched an agent spent nothing (issue 070): the refusal
-# to reuse a dirty worktree must not walk a PR to max_attempts_exceeded. Legacy records
-# written as `failed` stop counting too.
+# A `failed` record with one of these reasons spends no attempt: the refusal to reuse a
+# dirty worktree (issue 070) and a model quota wall (issue 105) must not walk a PR or an
+# event to max_attempts_exceeded. A dirty-worktree refusal written as `failed` by older
+# code stops counting too. Walls from before issue 105 were not recorded as such, so the
+# attempts already spent on them stay spent.
 _UNCOUNTED_FAILURE_REASONS: frozenset[WorkerFailedReason] = frozenset(
-    {"worktree_reuse_not_clean"}
+    {"worktree_reuse_not_clean", "quota_exhausted"}
 )
 
 # GitHub's ceiling on search results. Defined here, next to the qualifiers, because the
@@ -887,6 +890,42 @@ def is_eligible(
     return None
 
 
+_NEVER_WALLED = datetime.min.replace(tzinfo=UTC)
+# How long a quota wall is remembered. After it the wall is announced again, and the target
+# that hit it may go back to its place in the queue, once a target has finished without a
+# wall since (issue 105).
+QUOTA_WALL_MEMORY = timedelta(hours=24)
+
+
+def last_quota_walls(
+    history_path: Path,
+    job_name: str,
+    *,
+    field: Literal["pr_number", "event_id", "target_key"],
+    now: datetime,
+) -> defaultdict[object, datetime]:
+    """When each target last hit a model quota wall, keyed by the history field naming it;
+    a target with no remembered wall reads as the earliest datetime. Sorting a queue on
+    this puts the walled targets last, the latest wall at the end.
+
+    A wall is a text match on the agent's screen and costs no attempt (issue 105), so
+    without that order a target that keeps matching would hold back the others for good.
+    A wall is forgotten once it is older than `QUOTA_WALL_MEMORY`, but not before a target
+    has finished without a wall since. So the others get a run in between however far
+    apart the runs are, and a walled target still comes back."""
+    walls: defaultdict[object, datetime] = defaultdict(lambda: _NEVER_WALLED)
+    for record in read_job(history_path, job_name):
+        extra = record.extra or {}
+        if extra.get("reason") == "quota_exhausted":
+            walls[extra.get(field)] = record.ts
+        elif record.state in ("done", "failed") and field in extra:
+            # A target had its turn without a wall: the walls old enough by now go.
+            for target, hit in list(walls.items()):
+                if now - hit > QUOTA_WALL_MEMORY:
+                    del walls[target]
+    return walls
+
+
 def attempt_count_for_pr(history_path: Path, job_name: str, pr_number: int) -> int:
     """Count prior fix-attempt records for this job+pr_number that were real
     attempts (done or failed — not skipped). Skipped/max_attempts_exceeded
@@ -1532,10 +1571,13 @@ def build_audit_fix_prompt(
 def consecutive_base_gate_failures(history_path: Path, job_name: str) -> int:
     """Base-target retry budget: failed gate attempts since the last passing run.
     Keyed on job_name only (stable across runs); a passing gate resets the count.
-    Reads `gate`, not `state`: a fix agent that settles `done` still left the gate failed."""
+    Reads `gate`, not `state`: a fix agent that settles `done` still left the gate failed.
+    A quota wall is not an attempt (issue 105)."""
     count = 0
     for r in read_job(history_path, job_name):
         if not r.extra or r.extra.get("target") != "base":
+            continue
+        if r.extra.get("reason") == "quota_exhausted":
             continue
         gate = r.extra.get("gate")
         if gate == "passed":
