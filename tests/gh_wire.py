@@ -5,6 +5,7 @@ asked for** (the `--json` list, or the selection sets of the GraphQL query). A f
 returns a field nobody asked for hides the bug of not asking for it.
 """
 
+import itertools
 import json
 import re
 from collections.abc import Callable, Iterator
@@ -161,6 +162,12 @@ class GhWire:
             selection = _selection(iter(tokens))
             if _selects_on_a_union(selection):
                 return 1, "", "gh: Selections can't be made directly on unions"
+            # `-F` types a value by its looks, and GitHub refuses that for a String.
+            for flag, argument in itertools.pairwise(argv):
+                name, _, value = argument.partition("=")
+                typed = value in ("true", "false", "null") or value.isdigit()
+                if flag == "-F" and typed and re.search(rf"\${name}: String", query):
+                    return 1, "", f"gh: Variable ${name} was provided invalid value"
             return 0, json.dumps(self._graphql(query, selection, argv)), ""
         if argv[:3] == ["gh", "pr", "list"]:
             limit = int(argv[argv.index("--limit") + 1])

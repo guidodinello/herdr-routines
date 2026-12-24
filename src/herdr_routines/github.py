@@ -479,12 +479,14 @@ class RealGhClient:
             raise GitHubError(f"{what} returned undecodable JSON: {e}") from e
 
     def _graphql(
-        self, query: str, *, after: str | None = None, **variables: str
+        self, query: str, *, after: str | None = None, **variables: str | int
     ) -> Mapping[str, object]:
         """The `data` object of one `gh api graphql` call."""
         argv = ["gh", "api", "graphql"]
         for name, value in variables.items():
-            argv += ["-F", f"{name}={value}"]
+            # `-F` types a value by its looks, so a repository named `123` would be
+            # sent as a number. Only a number goes that way.
+            argv += ["-F" if isinstance(value, int) else "-f", f"{name}={value}"]
         if after is not None:
             # `-f`: a cursor is a string, whatever it looks like. Left out, it is null.
             argv += ["-f", f"after={after}"]
@@ -495,7 +497,7 @@ class RealGhClient:
         return _object(payload.get("data"), "GraphQL reply data")
 
     def _pages(
-        self, query: str, *, path: tuple[str, ...], **variables: str
+        self, query: str, *, path: tuple[str, ...], **variables: str | int
     ) -> Iterator[tuple[Mapping[str, object], list[object]]]:
         """Each page of the connection at `path` under `data`, as the object holding it
         and its nodes. It ends or raises, so reading to the end is reading every page."""
@@ -643,7 +645,7 @@ class RealGhClient:
             path=("repository", "pullRequest", "reviewThreads"),
             owner=owner,
             repo=repo,
-            number=str(number),
+            number=number,
         ):
             threads.extend(_thread(node) for node in nodes)
             if summaries is None:
@@ -737,7 +739,7 @@ class RealGhClient:
 
     def issue_activity(self, *, owner: str, repo: str, number: int) -> IssueActivity:
         data = self._graphql(
-            _ISSUE_ACTIVITY_QUERY, owner=owner, repo=repo, number=str(number)
+            _ISSUE_ACTIVITY_QUERY, owner=owner, repo=repo, number=number
         )
         repository = _object(data.get("repository"), "repository")
         issue = _object(repository.get("issue"), f"issue #{number}")

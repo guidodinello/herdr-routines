@@ -494,6 +494,18 @@ def test_the_issue_activity_query_selects_nothing_on_a_union() -> None:
     assert (activity.comments, activity.pr_linked_at) == ((), ())
 
 
+def test_a_repository_named_like_a_number_is_still_a_name() -> None:
+    wire = GhWire(issues=newest_issues(3), threads=[_thread()])
+
+    def read(gh: RealGhClient) -> None:
+        gh.open_issues(owner="true", repo="123")
+        gh.prs_with_failed_ci(owner="true", repo="123")
+        gh.review_feedback(owner="true", repo="123", number=7)
+        gh.issue_activity(owner="true", repo="123", number=7)
+
+    read_wire(wire, read)
+
+
 def test_a_thread_without_a_root_has_no_author(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
