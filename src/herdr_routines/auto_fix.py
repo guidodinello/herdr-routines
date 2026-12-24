@@ -742,15 +742,26 @@ def check_outcome(check: Mapping[str, object]) -> str | None:
     return outcome or "UNKNOWN"
 
 
+# A check's name and URL are whatever the app that reported it chose, and both land in
+# agent prompts: the name is cut to one short line, and only a link to an Actions run
+# (which `gh run view` reads) is passed on.
+_CHECK_NAME_MAX_CHARS = 100
+_ACTIONS_RUN_URL_RE = re.compile(
+    r"https://github\.com/[\w.-]+/[\w.-]+/actions/runs/\d+(/job/\d+)?"
+)
+
+
 def check_name(check: Mapping[str, object]) -> str:
-    return str(check.get("name") or check.get("context") or "unknown")
+    raw = str(check.get("name") or check.get("context") or "")
+    printable = "".join(c if c.isprintable() else " " for c in raw)
+    return " ".join(printable.split())[:_CHECK_NAME_MAX_CHARS] or "unknown"
 
 
 @dataclass(frozen=True, slots=True)
 class FailedCheck:
     name: str
     outcome: str
-    url: str  # "" when GitHub gave none
+    url: str  # the Actions run or job, "" for any other check
 
 
 def failed_checks(checks: object) -> list[FailedCheck]:
@@ -763,8 +774,10 @@ def failed_checks(checks: object) -> list[FailedCheck]:
             continue
         outcome = check_outcome(check)
         if outcome in FAILING_CI_STATES:
-            url = check.get("detailsUrl") or check.get("targetUrl") or ""
-            failed.append(FailedCheck(check_name(check), outcome, str(url)))
+            url = str(check.get("detailsUrl") or "")
+            if not _ACTIONS_RUN_URL_RE.fullmatch(url):
+                url = ""
+            failed.append(FailedCheck(check_name(check), outcome, url))
     return failed
 
 

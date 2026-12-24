@@ -188,7 +188,7 @@ fresh worktree does not show another worktree's untracked files.
     The committed copy of this list is `deploy/opencode.pipeline.json` (`setup.md` §4).
   - `GH_TOKEN` / `gh auth status` must be valid on the Pi — `gh pr create` and
     `gh api graphql` fail differently when unauthenticated and surface at 03:00
-    as gate-4/6 failures, not permission wedges (G-5).
+    as gate-5/7 failures, not permission wedges (G-5).
   **Transcription note (G-5 verification):** current `~/.config/opencode/opencode.json:3`
   only shows `permission.external_directory`; opencode's per-command `permissions` are
   pattern-based (e.g. `bash:herdr *` vs `bash:gh api *` are distinct) — the bullet
@@ -416,7 +416,7 @@ Dogfood `--version` flag run on the Pi completed all 6 stages end-to-end
   advance + no report ⇒ orchestrator died, resume from state.json". A future v2
   could move the deadline/report writing out of the orchestrator into the launcher
   wrapper so even a dead orchestrator produces a partial report.
-- **Gate 5's `confidence:` regex doesn't match the skill's actual output.** The
+- **Gate 5's (now gate 6) `confidence:` regex doesn't match the skill's actual output.** The
   code-review skill posts `blocking`/`non-blocking` tier labels but never a literal
   `confidence: high|medium|low` string — the strict gate false-failed and the
   orchestrator had to judge pass-with-note. Gate relaxed to check tier structure
