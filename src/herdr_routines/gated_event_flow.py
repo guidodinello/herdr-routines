@@ -55,6 +55,7 @@ from herdr_routines.dispatch_common import (
 from herdr_routines.gated_pr_flow import (
     _FIX_WORKER_GATES,
 )
+from herdr_routines.gates import remote_owner_and_repo
 from herdr_routines.github import GhClient, RealGhClient, repo_owner_and_name
 from herdr_routines.herdr import (
     AgentStatus,
@@ -128,20 +129,13 @@ def _resolve_event_owner_repo(job: Job, check: GateCheck) -> tuple[str, str]:
         return owner, repo_name
     if job.repository:
         return repo_owner_and_name(job.repository)
-    proc = subprocess.run(
-        ["git", "-C", str(job.repo), "remote", "get-url", "origin"],
-        capture_output=True,
-        text=True,
-        timeout=10,
-        check=False,
-    )
-    if proc.returncode != 0:
+    try:
+        return remote_owner_and_repo(job.repo)
+    except RuntimeError as e:
         raise RuntimeError(
             "cannot resolve owner/repo for github_event check: set the check's "
-            "'repo:', the job's 'repository:', or an 'origin' git remote "
-            f"(git remote failed: {proc.stderr.strip()})"
-        )
-    return repo_owner_and_name(proc.stdout.strip())
+            f"'repo:', the job's 'repository:', or an 'origin' git remote ({e})"
+        ) from e
 
 
 def _process_event_target(

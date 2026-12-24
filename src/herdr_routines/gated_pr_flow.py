@@ -47,12 +47,12 @@ from herdr_routines.dispatch_common import (
     quota_already_reported,
     quota_note,
 )
+from herdr_routines.gates import remote_owner_and_repo
 from herdr_routines.github import (
     GhClient,
     PullRequest,
     RealGhClient,
     TrustedAuthors,
-    repo_owner_and_name,
 )
 from herdr_routines.herdr import (
     AgentStatus,
@@ -123,16 +123,7 @@ def _process_pr_target(
         return f"{job.name}: failed ({reason})", True
 
     try:
-        proc = subprocess.run(
-            ["git", "-C", str(job.repo), "remote", "get-url", "origin"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-        if proc.returncode != 0:
-            raise RuntimeError(f"git remote failed: {proc.stderr.strip()}")
-        owner, repo_name = repo_owner_and_name(proc.stdout.strip())
+        owner, repo_name = remote_owner_and_repo(job.repo)
     except Exception as e:  # noqa: BLE001
         append(
             history_path,
