@@ -9,13 +9,13 @@ from typing import Any
 import pytest
 
 from herdr_routines import cli
-from herdr_routines.auto_fix import PostedBody, RealGhClient
 from herdr_routines.config import (
     FIX_WORKER_VERIFY_GATES,
     VALID_VERIFY_GATES,
     ConfigError,
     RoutinesConfig,
 )
+from herdr_routines.github import PostedBody, RealGhClient
 from herdr_routines.history import read_job
 from herdr_routines.runner import execute_run
 from herdr_routines.tick import run_tick

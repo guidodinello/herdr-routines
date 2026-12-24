@@ -11,10 +11,9 @@ disjoint: Shape A takes `cwd`/`capture_output`/`text`/`check` and returns a
 a plain tuple. A single unioned shape would saddle callers that never pass them
 with permissive kwargs and force churn in every test fake.
 
-This is a leaf module (standard library only) for an import-graph reason:
-`gates` imports `auto_fix`, so the tuple shape cannot live in `gates`, and
-`auto_fix` cannot import `gates` without a cycle. It is the one home for both
-shapes, and every consumer reaches them through
+This is a leaf module (standard library only), so no consumer has to import
+another to name a shape. It is the one home for both shapes, and every consumer
+reaches them through
 `from herdr_routines.runner_seam import <Shape> as Runner`.
 
 Not a unification of `herdr.CommandRunner`: that seam declares

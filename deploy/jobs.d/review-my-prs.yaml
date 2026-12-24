@@ -4,7 +4,7 @@
 #
 # `kind: review` takes NO `repo`/`repository`/`workspace`/`checks`: it has no single
 # checkout, and one checkout per distinct PR repo is created lazily under the managed
-# base dir (`repos.default_repos_dir()`) at tick time. Those keys are rejected at load.
+# base dir (`config.default_repos_dir()`) at tick time. Those keys are rejected at load.
 #
 # Re-review is bounded by two guards: a content marker inside each posted review
 # (skip `review_already_posted`) and a per-target attempt budget

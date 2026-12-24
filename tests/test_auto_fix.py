@@ -18,20 +18,14 @@ import yaml
 
 from herdr_routines import dispatch_common
 from herdr_routines.auto_fix import (
-    PostedBody,
     PRInfo,
-    RealGhClient,
-    ReviewRejectedError,
-    ReviewSearch,
     attempt_count_for_pr,
     build_fix_prompt,
     build_pr_agent_name,
     build_worker_agent_name,
-    effective_trusted_authors,
     fetch_fix_worker_threads,
     is_eligible,
     list_open_prs,
-    repo_owner_and_name,
 )
 from herdr_routines.config import (
     DEFAULT_TRUSTED_REVIEW_AUTHORS,
@@ -40,6 +34,14 @@ from herdr_routines.config import (
     RoutinesConfig,
 )
 from herdr_routines.dispatch_common import _WorkerSettled
+from herdr_routines.github import (
+    PostedBody,
+    RealGhClient,
+    ReviewRejectedError,
+    ReviewSearch,
+    effective_trusted_authors,
+    repo_owner_and_name,
+)
 from herdr_routines.history import HistoryRecord, HistoryState, append, read_job
 from herdr_routines.tick import run_tick
 from tests.dispatch_modules import patch_dispatch
@@ -1057,7 +1059,7 @@ def test_auto_fix_confidence_tiers_present() -> None:
     retry-budget, and CI-signal categories."""
     # Verify the config defaults encode the expected confidence structure:
     # branch_prefix (high confidence), max_attempts (medium), CI state list (low)
-    from herdr_routines.auto_fix import FAILING_CI_STATES
+    from herdr_routines.github import FAILING_CI_STATES
 
     assert "FAILURE" in FAILING_CI_STATES
     assert "ERROR" in FAILING_CI_STATES
@@ -1748,7 +1750,7 @@ def test_list_open_prs_includes_a_configured_trusted_author() -> None:
 def test_real_pr_list_requests_is_cross_repository(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from herdr_routines.auto_fix import RealGhClient
+    from herdr_routines.github import RealGhClient
 
     seen: list[list[str]] = []
 
@@ -2145,7 +2147,7 @@ def _record_real_gh_runs(
 ) -> list[list[str]]:
     """Stub `RealGhClient._run`, answering the graphql channel with `graphql_payload`
     and recording every argv so tests can prove whether `gh` was invoked at all."""
-    from herdr_routines.auto_fix import RealGhClient
+    from herdr_routines.github import RealGhClient
 
     calls: list[list[str]] = []
 
@@ -2182,19 +2184,19 @@ def test_review_search_max_results_is_single_source_of_truth(
     `GhClient.search_prs` (protocol + impl) and `review_scan.scan_review_targets` /
     `classify_review_candidates` all reference the constant, with a default-driven
     call still building `first: 100` queries identical to today's."""
-    from herdr_routines import auto_fix, review_scan
+    from herdr_routines import github, review_scan
 
-    assert auto_fix.REVIEW_SEARCH_MAX_RESULTS == 100
+    assert github.REVIEW_SEARCH_MAX_RESULTS == 100
 
-    const_line = _module_assignment_line(auto_fix, "REVIEW_SEARCH_MAX_RESULTS")
-    qualifiers_line = _module_assignment_line(auto_fix, "REVIEW_SEARCH_QUALIFIERS")
+    const_line = _module_assignment_line(github, "REVIEW_SEARCH_MAX_RESULTS")
+    qualifiers_line = _module_assignment_line(github, "REVIEW_SEARCH_QUALIFIERS")
     assert abs(const_line - qualifiers_line) <= 3, (
         "the constant must be defined next to REVIEW_SEARCH_QUALIFIERS"
     )
 
     for fn in (
-        auto_fix.GhClient.search_prs,
-        auto_fix.RealGhClient.search_prs,
+        github.GhClient.search_prs,
+        github.RealGhClient.search_prs,
         review_scan.scan_review_targets,
         review_scan.classify_review_candidates,
     ):
@@ -2207,7 +2209,7 @@ def test_review_search_max_results_is_single_source_of_truth(
         )
 
     calls = _record_real_gh_runs(monkeypatch, {"data": {"author": {"nodes": []}}})
-    auto_fix.RealGhClient().search_prs(["author"])
+    github.RealGhClient().search_prs(["author"])
     graphql_argv = next(argv for argv in calls if argv[:3] == ["gh", "api", "graphql"])
     assert "first: 100" in " ".join(graphql_argv), (
         "the default-driven call must build the same first: 100 query as today"
@@ -2222,7 +2224,7 @@ def test_search_prs_rejects_limit_outside_github_ceiling(
     """AC2 (issue 086): `RealGhClient.search_prs` raises `ValueError` for a limit
     outside 1–100 before any query is built — the recorded channel proves zero `gh`
     invocations, so the rejection is local, not deferred to GitHub."""
-    from herdr_routines.auto_fix import RealGhClient
+    from herdr_routines.github import RealGhClient
 
     calls = _record_real_gh_runs(monkeypatch, {"data": {"author": {"nodes": []}}})
     with pytest.raises(ValueError):
@@ -2238,7 +2240,7 @@ def test_search_prs_accepts_limit_at_ceiling_boundaries(
     """AC3 (issue 086): `limit=1` and `limit=100` (the ceiling itself) do not raise and
     proceed to build/issue the GraphQL search through the mocked channel, matching
     today's happy path exactly (`first: {limit}` in the issued query)."""
-    from herdr_routines.auto_fix import RealGhClient
+    from herdr_routines.github import RealGhClient
 
     calls = _record_real_gh_runs(
         monkeypatch, {"data": {"author": {"nodes": [_review_node_payload()]}}}
@@ -2263,7 +2265,7 @@ def test_real_gh_review_post_sends_json_payload_on_stdin(
     that real post, so at least pin its shape — one POST to the reviews endpoint, the
     head SHA as a value (never a hand-typed argument), inline comments as structured
     objects in JSON on stdin, and `event: COMMENT`."""
-    from herdr_routines.auto_fix import RealGhClient
+    from herdr_routines.github import RealGhClient
 
     calls: list[tuple[list[str], str | None]] = []
 
@@ -2338,7 +2340,7 @@ def test_build_review_prompt_uses_file_contract_and_forbids_posting() -> None:
     blocking/non-blocking summary line and path/line/body comments, keep the marker and
     the report/Target lines, and never post or label: code owns steps 8+.
     """
-    from herdr_routines.auto_fix import build_review_prompt, review_marker
+    from herdr_routines.review_prompt import build_review_prompt, review_marker
 
     marker = review_marker("review-my-prs", "acme/widgets#7")
     report_path = "/tmp/reports/auto-review-r1-ab12cd.md"
@@ -2390,7 +2392,7 @@ def _json_example(prompt: str) -> dict[str, Any]:
 
 
 def test_build_review_prompt_example_is_valid_json_and_covers_clean_reviews() -> None:
-    from herdr_routines.auto_fix import build_review_prompt, review_marker
+    from herdr_routines.review_prompt import build_review_prompt, review_marker
 
     prompt = build_review_prompt(
         job_name="review-my-prs",

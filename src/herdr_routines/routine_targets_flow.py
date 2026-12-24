@@ -11,17 +11,13 @@ from pathlib import Path
 from logger import get_logger
 
 from herdr_routines.auto_fix import (
-    RealGhClient,
     attempt_count_for_target,
     build_review_agent_name,
     build_review_agent_prefix,
     last_quota_walls,
-    review_marker,
     review_target_hash,
 )
-from herdr_routines.config import (
-    Job,
-)
+from herdr_routines.config import Job, default_repos_dir
 from herdr_routines.dispatch_common import (
     Occurrence,
     _append_running,
@@ -32,6 +28,7 @@ from herdr_routines.dispatch_common import (
     _with_trigger,
     _worktree_reuse_check,
 )
+from herdr_routines.github import RealGhClient
 from herdr_routines.herdr import (
     LIVE_AGENT_STATUSES,
     HerdrClient,
@@ -43,11 +40,8 @@ from herdr_routines.history import (
     HistoryState,
     append,
 )
-from herdr_routines.repos import (
-    _ensure_checkout,
-    default_repos_dir,
-    ensure_repo,
-)
+from herdr_routines.repos import _ensure_checkout, ensure_repo
+from herdr_routines.review_prompt import review_marker
 from herdr_routines.review_scan import (
     DISPATCHED,
     Candidate,

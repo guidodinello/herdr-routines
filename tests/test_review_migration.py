@@ -21,25 +21,16 @@ from typing import Any
 import pytest
 
 from herdr_routines import cli, runner, tick, verify
-from herdr_routines.auto_fix import (
-    PostedBody,
-    ReviewPR,
-    build_review_agent_name,
-    build_review_prompt,
-    review_marker,
-)
-from herdr_routines.config import (
-    ReviewSelectMode,
-    RoutinesConfig,
-    TmpHygieneConfig,
-    load_config_dir,
-)
+from herdr_routines.auto_fix import build_review_agent_name
+from herdr_routines.config import RoutinesConfig, TmpHygieneConfig, load_config_dir
+from herdr_routines.github import PostedBody, ReviewPR, ReviewSelectMode
 from herdr_routines.history import (
     STALE_MARGIN,
     HistoryRecord,
     append,
     read_job,
 )
+from herdr_routines.review_prompt import build_review_prompt, review_marker
 from herdr_routines.runner import default_reports_dir, substitute_prompt
 from tests.dispatch_modules import patch_dispatch
 from tests.test_review_scan import ReviewGh, ReviewHerdrClient, _setup_repo
@@ -869,7 +860,7 @@ def test_event_trigger_is_rejected_on_any_job_whose_repo_is_the_managed_base_dir
 ) -> None:
     """075's rule keyed on having no checkout, not on the kind's name: `kind: review` says it
     in its own words, a plain `repo:` that is the managed base dir says it generically."""
-    from herdr_routines.repos import default_repos_dir
+    from herdr_routines.config import default_repos_dir
 
     event = "trigger:\n  event:\n    github_event: {query: 'prs:labels'}\n"
     review = _loads(

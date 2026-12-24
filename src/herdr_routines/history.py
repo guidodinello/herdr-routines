@@ -23,7 +23,7 @@ from typing import Final, Literal, TypedDict, TypeIs, get_args
 
 from logger import get_logger
 
-from herdr_routines.config import ReviewSelectMode
+from herdr_routines.github import ReviewSelectMode
 
 log = get_logger(__name__)
 
@@ -137,7 +137,7 @@ class HistoryExtra(TypedDict, total=False):
     whatever its file holds (older files have keys no writer emits any more), so readers
     narrow what they read by key instead of trusting this shape.
 
-    Statuses are plain `str` here except `select_mode`, which uses config's
+    Statuses are plain `str` here except `select_mode`, which uses github's
     `ReviewSelectMode` so the write-side schema cannot drift from the validated set.
     """
 

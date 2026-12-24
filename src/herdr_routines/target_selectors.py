@@ -23,15 +23,15 @@ from pathlib import Path
 from typing import Literal
 
 from herdr_routines import verify
-from herdr_routines.auto_fix import (
+from herdr_routines.config import MULTI_TARGET_SELECTORS, Job, TargetSelector
+from herdr_routines.gates import remote_owner_and_repo
+from herdr_routines.github import (
     GhClient,
     _author_login,
     _label_names,
     effective_trusted_authors,
     repo_owner_and_name,
 )
-from herdr_routines.config import MULTI_TARGET_SELECTORS, Job, TargetSelector
-from herdr_routines.gates import remote_owner_and_repo
 from herdr_routines.repos import is_repo_less
 from herdr_routines.review_scan import Classification, classify_review_candidates
 from herdr_routines.verify import VerifyTarget
@@ -121,7 +121,7 @@ def _validated_label_names(pr: Mapping[str, object]) -> list[str]:
     """A PR's label names, or `TypeError` when the payload cannot be interpreted.
 
     `labels` is a list (of names or `{"name": ...}` mappings) or a mapping with that list
-    under `nodes`. Every entry must be readable: unlike `auto_fix._label_names`, which
+    under `nodes`. Every entry must be readable: unlike `github._label_names`, which
     silently returns `[]` for garbage, a skip-label check must not read "cannot tell" as
     "not labeled" (issue 101)."""
     labels = pr.get("labels")

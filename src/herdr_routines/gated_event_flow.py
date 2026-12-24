@@ -13,9 +13,7 @@ from logger import get_logger
 
 from herdr_routines import verify
 from herdr_routines.auto_fix import (
-    GhClient,
     GithubEvent,
-    RealGhClient,
     attempt_count_for_event,
     build_event_fix_prompt,
     build_worker_agent_name,
@@ -23,7 +21,6 @@ from herdr_routines.auto_fix import (
     event_worktree_slug,
     last_quota_walls,
     poll_github_event,
-    repo_owner_and_name,
 )
 from herdr_routines.config import (
     DEFAULT_TRUSTED_REVIEW_AUTHORS,
@@ -53,6 +50,7 @@ from herdr_routines.dispatch_common import (
 from herdr_routines.gated_pr_flow import (
     _FIX_WORKER_GATES,
 )
+from herdr_routines.github import GhClient, RealGhClient, repo_owner_and_name
 from herdr_routines.herdr import (
     AgentStatus,
     HerdrClient,

@@ -33,13 +33,13 @@ from typing import Any, Final, cast
 import pytest
 
 from herdr_routines import gates, pipeline_run, runner, tick
-from herdr_routines.auto_fix import (
+from herdr_routines.gates import GATE_STAGE_CHOICES, PR_GATE_STAGES, gate3_test_names
+from herdr_routines.github import (
     GhClient,
     PostedBody,
     ReviewRejectedError,
     ReviewSearch,
 )
-from herdr_routines.gates import GATE_STAGE_CHOICES, PR_GATE_STAGES, gate3_test_names
 from herdr_routines.herdr import HerdrClient, HerdrCliError, PromptWatchdogKilled
 from herdr_routines.pipeline_run import (
     CI_FIX_PROMPT,

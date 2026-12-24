@@ -64,10 +64,9 @@ _OWN_OPEN_PRS_ARGV = ("gh", "pr", "list", "--state", "open", "--author", "@me")
 
 
 def _is_same_repo_pr(item: Mapping[str, object]) -> bool:
-    """Same rule as `auto_fix.is_same_repo_pr` (mirrored, not imported — this leaf
-    module shouldn't pull in auto_fix's config/history graph for one comparison): only
-    an explicit ``isCrossRepository: false`` counts, so a fork PR — or a payload that
-    does not say — never vouches for a claim."""
+    """Same rule as `github.is_same_repo_pr`, mirrored here: only an explicit
+    ``isCrossRepository: false`` counts, so a fork PR — or a payload that does not
+    say — never vouches for a claim."""
     return item.get("isCrossRepository") is False
 
 

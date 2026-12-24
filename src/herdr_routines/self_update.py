@@ -83,13 +83,13 @@ from typing import Literal, NamedTuple, Protocol
 
 from logger import get_logger
 
-from herdr_routines.auto_fix import GhClient
 from herdr_routines.config import RoutinesConfig
 from herdr_routines.gates import (
     GateVerdict,
     evaluate_commit_checks,
     remote_owner_and_repo,
 )
+from herdr_routines.github import GhClient
 from herdr_routines.history import read_job
 from herdr_routines.host_drift import DriftFinding, format_findings
 from herdr_routines.runner_seam import SubprocessRunner as Runner

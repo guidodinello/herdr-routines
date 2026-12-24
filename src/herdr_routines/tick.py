@@ -18,10 +18,7 @@ from herdr_routines.audit_flow import (
     _audit_cycle,
     _live_audit_agent_exists,
 )
-from herdr_routines.auto_fix import (
-    RealGhClient,
-    poll_github_event,
-)
+from herdr_routines.auto_fix import poll_github_event
 from herdr_routines.config import (
     DEFAULT_TRUSTED_REVIEW_AUTHORS,
     Job,
@@ -50,6 +47,7 @@ from herdr_routines.gated_event_flow import (
 from herdr_routines.gated_pr_flow import (
     _process_pr_target,
 )
+from herdr_routines.github import RealGhClient
 from herdr_routines.herdr import (
     HerdrClient,
 )

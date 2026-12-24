@@ -16,7 +16,6 @@ import pytest
 import yaml
 
 from herdr_routines import cli, verify
-from herdr_routines.auto_fix import PostedBody, RealGhClient
 from herdr_routines.config import (
     MULTI_TARGET_SELECTORS,
     VALID_TARGET_SELECTORS,
@@ -26,6 +25,7 @@ from herdr_routines.config import (
     load_config,
     load_config_dir,
 )
+from herdr_routines.github import PostedBody, RealGhClient
 from herdr_routines.history import read_job
 from herdr_routines.target_selectors import (
     MULTI_TARGET_REGISTRY,

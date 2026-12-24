@@ -16,13 +16,14 @@ import pytest
 
 from herdr_routines import pipeline_run, wait_loop
 from herdr_routines import runner as runner_module
-from herdr_routines.auto_fix import GhClient, PostedBody, review_marker
 from herdr_routines.config import Job
+from herdr_routines.github import GhClient, PostedBody
 from herdr_routines.herdr import (
     HerdrClient,
     HerdrCliError,
     PromptWatchdogKilled,
 )
+from herdr_routines.review_prompt import review_marker
 from herdr_routines.runner import (
     DEFAULT_FAILURE_MARKERS,
     TargetPlacement,

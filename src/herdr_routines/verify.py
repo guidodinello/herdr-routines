@@ -20,14 +20,14 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from herdr_routines.auto_fix import (
+from herdr_routines.config import Job, VerifyGate
+from herdr_routines.gates import GateVerdict, fetch_review_threads, has_reply
+from herdr_routines.github import (
     GhClient,
     PostedBody,
     effective_trusted_authors,
     is_trusted_author,
 )
-from herdr_routines.config import Job, VerifyGate
-from herdr_routines.gates import GateVerdict, fetch_review_threads, has_reply
 
 log = logging.getLogger(__name__)
 
@@ -295,7 +295,7 @@ query($owner: String!, $repo: String!, $number: Int!) {
 
 def _event_timestamp(value: object) -> datetime | None:
     """A GitHub ISO-8601 timestamp (``2026-10-24T01:04:56Z``), or None when absent or
-    unparseable. Same shape `auto_fix` reads, kept local so a probing gate never raises
+    unparseable. Same shape `github` reads, kept local so a probing gate never raises
     on a malformed reply."""
     if not isinstance(value, str):
         return None

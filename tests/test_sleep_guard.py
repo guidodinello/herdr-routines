@@ -6,8 +6,8 @@ from unittest.mock import create_autospec
 
 import pytest
 
-from herdr_routines.auto_fix import GhClient
 from herdr_routines.gates import run_ci_gate
+from herdr_routines.github import GhClient
 
 
 def test_a_long_sleep_fails_the_test() -> None:
