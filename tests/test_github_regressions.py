@@ -376,7 +376,7 @@ def test_a_bot_the_check_names_keeps_its_title(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The poll names the bot `dependabot`, `gh pr view` names it `app/dependabot`."""
-    bot = {"login": "dependabot", "is_bot": True}
+    bot = {"login": "app/dependabot", "is_bot": True}
     pr = wire_pr(7, author=bot, statusCheckRollup=RED)
     GhWire(prs=[pr], aggregate="FAILURE").install(monkeypatch)
 
