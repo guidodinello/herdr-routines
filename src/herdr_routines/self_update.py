@@ -380,8 +380,7 @@ def pipeline_run_open(config: RoutinesConfig, history_path: Path) -> str | None:
 
     Deliberately `schedule.open_run` without `is_stale`: the question here is "is
     there a run in flight", with no staleness clock folded in. This guard is not
-    redundant
-    with the tick lock — a pipeline run's real work happens in a detached
+    redundant with the tick lock — a pipeline run's real work happens in a detached
     `systemd-run --user` unit that holds no lock for its (hours-long) life, so the
     lock protects the launch/reconcile boundary and this protects the run itself.
     """

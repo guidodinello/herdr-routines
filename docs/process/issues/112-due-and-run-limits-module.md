@@ -39,4 +39,5 @@ pure: the clock and the history are passed in.
   one left that way is closed once by the first tick; a raise gets one `failed` row with the
   `run_id`; and a PR gate's limit is `timeout_ms` times `max_workers_per_tick`, so a killed one
   blocks its job for longer. A manual audit run now gets the audit limit (no effect today: manual
-  runs skip that check).
+  runs skip that check). Also `status` says `not due` for a disabled job, not `missed` or
+  `due now`.

@@ -228,7 +228,7 @@ def _last_scheduled_run(records: Sequence[HistoryRecord]) -> HistoryRecord | Non
 def decide(
     job: Job, records: Sequence[HistoryRecord], *, now: datetime
 ) -> ScheduleResult:
-    """What the job's cron asks for at `now`.
+    """What the job's cron asks for at `now`. A disabled job is never owed a run.
 
     The occurrences owed are those after the last scheduled terminal record. A job that has
     none counts from its first record (its registration), so a brand-new job does not
@@ -237,6 +237,8 @@ def decide(
     cron = effective_cron(job)
     if cron is None:
         return NotScheduled()
+    if not job.enabled:
+        return NotDue()
     last = _last_scheduled_run(records)
     if last is not None:
         since = last.ts

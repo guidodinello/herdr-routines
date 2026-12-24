@@ -457,8 +457,8 @@ accumulate, so `prune` sweeps them:
   runs).
 - `prune history` collects rolls older than 365 days. The live `history.jsonl` is never a
   candidate. Deliberately conservative: deleting the *earliest* roll can remove a long-lived
-  job's first record, which re-registers it and moves the base `schedule.decide` counts from. If this is ever wired to a timer, always exclude the most recent
-  roll first.
+  job's first record, which re-registers it and moves the base `schedule.decide` counts from.
+  If this is ever wired to a timer, always exclude the most recent roll first.
 
 Both print the same summary line (`would remove N, kept N fresh, protected N, errors N`) and exit
 non-zero if any entry errored, so a locked file cannot masquerade as a clean run. `--dry-run` is

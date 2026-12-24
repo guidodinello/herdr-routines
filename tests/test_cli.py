@@ -1618,3 +1618,35 @@ def test_status_keeps_due_now_for_a_routine_with_an_event_trigger(
     )
 
     assert line == "job: last=never run; due now"
+
+
+@pytest.mark.parametrize(
+    ("started_ago", "running", "expected"),
+    [
+        pytest.param(timedelta(minutes=5), False, "not due", id="within-catch-up"),
+        pytest.param(timedelta(hours=5), False, "not due", id="past-catch-up"),
+        pytest.param(timedelta(minutes=5), True, "running", id="with-an-open-run"),
+    ],
+)
+def test_status_owes_a_disabled_job_no_run(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    started_ago: timedelta,
+    running: bool,
+    expected: str,
+) -> None:
+    line = _status_line(
+        tmp_path,
+        capsys,
+        job_yaml=(
+            "  - name: job\n"
+            f"    repo: {tmp_path}\n"
+            "    prompt: hello\n"
+            "    enabled: false\n"
+            "    cron: '{cron}'\n"
+        ),
+        started_ago=started_ago,
+        running=running,
+    )
+
+    assert line == f"job [disabled]: last=never run; {expected}"

@@ -634,3 +634,40 @@ def test_asked_for_run_starts_a_worker_during_a_quota_wait(
     assert _run_cli(monkeypatch, job, "--run-id", "m") == 0
 
     assert _workers(client) == [7]
+
+
+def test_job_run_stays_open_while_a_worker_runs_after_an_event_out_of_attempts(
+    tmp_path: Path,
+    history: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    job, client = _event_gated_run(tmp_path, monkeypatch, labelled=[7, 9])
+    job = replace(job, max_attempts_per_target=1)
+    append(
+        history,
+        HistoryRecord(
+            ts=FROZEN_NOW - timedelta(minutes=5),
+            job=job.name,
+            state="failed",
+            run_id="earlier",
+            extra={
+                "reason": "worker_pushed_nothing",
+                "event_id": f"evt-pr-7-{EVENT_LABEL}",
+            },
+        ),
+    )
+    status_while_working: list[str] = []
+
+    def work(**kwargs: Any) -> str:
+        capsys.readouterr()
+        cli.main(["status"])
+        status_while_working.append(capsys.readouterr().out.strip())
+        return "idle"
+
+    monkeypatch.setattr(client, "agent_prompt_wait_with_watchdog", work)
+
+    assert _run_cli(monkeypatch, job, "--run-id", "m", "--trigger", "request") == 0
+
+    assert _workers(client) == [9]
+    assert [line.rsplit("; ", 1)[1] for line in status_while_working] == ["running"]

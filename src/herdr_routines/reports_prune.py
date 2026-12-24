@@ -125,8 +125,8 @@ def prune_rolled_history(
 
     Opt-in and off by default, and that is a safety decision, not an oversight: deleting
     the *earliest* roll can remove a long-lived job's first record, which re-registers it
-    and moves the base `schedule.decide` counts from. If this
-    is ever wired into a timer, exclude the most recent roll unconditionally first.
+    and moves the base `schedule.decide` counts from. If this is ever wired into a timer,
+    exclude the most recent roll unconditionally first.
     """
     return _sweep(
         rolled_history_paths(history_path),
