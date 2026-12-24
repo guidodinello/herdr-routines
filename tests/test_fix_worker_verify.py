@@ -23,8 +23,10 @@ from herdr_routines.herdr import PromptWatchdogKilled
 from herdr_routines.history import (
     HistoryExtra,
     HistoryRecord,
+    append,
     read_job,
 )
+from herdr_routines.repos import CheckoutBusy
 from herdr_routines.runner import (
     make_run_id,
 )
@@ -1307,7 +1309,7 @@ def test_a_tree_is_named_as_soon_as_its_row_is_written(
     world.tick()
 
     assert world.last_pr_record(201).state == "skipped"
-    (note,) = [n for n in world.client.notifications if tree in (n[1] or "")]
+    (note,) = (n for n in world.client.notifications if tree in (n[1] or ""))
     assert "PR #201 blocked" in note[0]
 
 
@@ -1365,3 +1367,48 @@ def test_a_killed_workers_row_survives_a_tree_git_cannot_read(
     record = world.last_pr_record()
     assert record.state == "failed"
     assert _extra_of(record)["attempt"] == 0
+
+
+def test_a_busy_checkout_after_a_skipped_pr_leaves_the_occurrence_owed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = World(
+        tmp_path,
+        monkeypatch,
+        gh=FakeGh(numbers=(201, 202)),
+        client=FakeWorkerClient(),
+        t0=datetime(2026, 1, 1, 2, 59, tzinfo=UTC),
+        cron="0 3 * * *",
+        max_attempts_per_target=1,
+    )
+    # PR 201 has had its one attempt, so the run skips it with a row of its own.
+    spent = HistoryExtra(pr_number=201, attempt=0, target="pr")
+    append(
+        world.history_path,
+        HistoryRecord.new(
+            ts=world.t0,
+            job=world.job.name,
+            state="failed",
+            run_id="earlier",
+            extra=spent,
+        ),
+    )
+    syncs: list[Job] = []
+
+    def busy_for_the_second_sync(job: Job) -> Path:
+        syncs.append(job)
+        # The first sync is the gate's, the second is for PR 202's worker.
+        if len(syncs) == 2:
+            raise CheckoutBusy("held by another dispatch")
+        return job.repo
+
+    patch_dispatch(monkeypatch, "ensure_repo", busy_for_the_second_sync)
+
+    world.tick()
+    assert _extra_of(world.records()[-1])["reason"] == "checkout_busy"
+    assert world.client.started == []
+
+    world.tick()
+
+    (worker,) = world.client.started
+    assert "-pr202-" in worker

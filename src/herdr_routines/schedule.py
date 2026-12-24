@@ -201,7 +201,8 @@ def _last_scheduled_run(records: Sequence[HistoryRecord]) -> HistoryRecord | Non
     before it" keeps `run --run-id <scheduled run_id>` from un-counting that run's original
     scheduled terminal record.
 
-    Records whose reason leaves the occurrence owed are ignored (issue 079). A
+    Rows about one PR, target or event are ignored, as in `open_run`. So are records whose
+    reason leaves the occurrence owed (issue 079). A
     `collapsed_earlier_occurrences` record reports occurrences skipped *before* the one now
     being dispatched; a `dispatch_in_flight` or `checkout_busy` skip reports that a
     dispatcher lost a lock, and a `quota_wait` skip that the model cannot be asked yet.
@@ -216,6 +217,9 @@ def _last_scheduled_run(records: Sequence[HistoryRecord]) -> HistoryRecord | Non
             else:
                 off_schedule_run_ids.discard(record.run_id)
         elif record.state in TERMINAL_STATES:
+            # A row about one PR is written before the run ends, which can end owed.
+            if is_progress(record):
+                continue
             if rule((record.extra or {}).get("reason")).owed == "occurrence":
                 continue
             off_schedule = _is_off_schedule(record) or (

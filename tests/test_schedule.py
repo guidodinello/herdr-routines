@@ -8,6 +8,7 @@ import pytest
 
 from herdr_routines.config import AuditSpec, GateCheck, Job
 from herdr_routines.history import STALE_MARGIN, HistoryRecord, HistoryState, read_job
+from herdr_routines.retry import pending_retry
 from herdr_routines.schedule import (
     Decision,
     Due,
@@ -332,6 +333,57 @@ def test_which_records_use_up_an_occurrence(
     else:
         assert isinstance(result, Due)
         assert result.counted_from == last
+
+
+@pytest.mark.parametrize(
+    ("ending", "reason", "uses_up"),
+    [("done", None, True), ("skipped", "checkout_busy", False)],
+)
+def test_a_row_about_one_pr_uses_up_no_occurrence(
+    ending: HistoryState, reason: str | None, uses_up: bool
+) -> None:
+    """The run's ending says whether it served the occurrence, not a PR it looked at."""
+    last = _record(_LAST_NIGHT, "done")
+    at = datetime(2026, 8, 22, 3, 0, 30, tzinfo=UTC)
+    extra = {} if reason is None else {"reason": reason}
+    records = [
+        last,
+        _record(at, "running", "a-cron", trigger="cron"),
+        _record(at, "skipped", "a-cron", pr_number=201),
+        _record(at, ending, "a-cron", trigger="cron", **extra),
+    ]
+
+    result = decide(_job(), records, now=_DUE_NOW)
+
+    if uses_up:
+        assert result == NotDue()
+    else:
+        assert isinstance(result, Due)
+        assert result.counted_from == last
+
+
+@pytest.mark.parametrize(
+    ("ending", "reason", "pending"),
+    [("done", None, False), ("skipped", "checkout_busy", True)],
+)
+def test_a_row_about_one_pr_does_not_resolve_a_pending_retry(
+    ending: HistoryState, reason: str | None, pending: bool
+) -> None:
+    extra = {} if reason is None else {"reason": reason}
+    records = [
+        _record(
+            _LAST_NIGHT,
+            "scheduled",
+            reason="retry_pending",
+            retry_due_at=_DUE_NOW.isoformat(),
+            attempt=1,
+        ),
+        _record(_DUE_NOW, "running", "a-retry", trigger="cron"),
+        _record(_DUE_NOW, "skipped", "a-retry", pr_number=201),
+        _record(_DUE_NOW, ending, "a-retry", trigger="cron", **extra),
+    ]
+
+    assert (pending_retry(records) is not None) == pending
 
 
 def test_an_off_schedule_run_uses_up_no_occurrence() -> None:

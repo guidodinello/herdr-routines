@@ -22,7 +22,7 @@ from herdr_routines.history import (
 )
 from herdr_routines.reasons import rule
 from herdr_routines.runner import make_run_id
-from herdr_routines.schedule import Due, ScheduleResult
+from herdr_routines.schedule import Due, ScheduleResult, is_progress
 
 TICK_INTERVAL_SECONDS = 300
 RETRY_PENDING_REASON: Final = "retry_pending"
@@ -66,8 +66,8 @@ def pending_retry(records: list[HistoryRecord]) -> PendingRetry | None:
     """The latest `retry_pending` marker that no later terminal run has resolved.
 
     A `running` record, or a contention skip such as `checkout_busy`, leaves the marker
-    pending: the retry is still owed. A real terminal record, or a `retry_dropped` skip,
-    resolves it.
+    pending: the retry is still owed. So does a row about one PR, target or event. A real
+    terminal record, or a `retry_dropped` skip, resolves it.
     """
     pending: PendingRetry | None = None
     for record in records:
@@ -93,7 +93,8 @@ def pending_retry(records: list[HistoryRecord]) -> PendingRetry | None:
                 event=event_of(extra),
             )
             continue
-        if pending is None:
+        # A row about one PR is written before the run ends, which can end still owing.
+        if pending is None or is_progress(record):
             continue
         if (
             record.state == "skipped"
