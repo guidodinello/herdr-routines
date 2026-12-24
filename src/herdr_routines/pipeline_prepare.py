@@ -2,16 +2,16 @@
 
 Everything the pipeline used to ask the orchestrator *model* to do before stage 1 —
 sync the parent clone, pick and claim the feature, create the shared worktree and
-workspace, write `state.json` — happens here instead, in a subcommand the launcher
+workspace, write the run's state — happens here instead, in a subcommand the launcher
 runs **before any agent exists**, and the resolved values are handed to the prompt as
 `KEY=VALUE` lines instead of being recomputed by a model. See
 `docs/pipeline/runs/20260930T050000Z/spec.md` §"Approach" and
 `docs/pipeline/orchestrator-prompt.md`'s (now trimmed) Prerequisite section.
 
 Order matches the prompt's old Prerequisite order exactly — sync → pick → worktree +
-workspace → `state.json` — with one deliberate change: the worktree is created *after*
+workspace → state file — with one deliberate change: the worktree is created *after*
 the pick, so a night with an empty backlog costs no worktree, no workspace and no
-`state.json`, only the terminal report (issue 052). Sync and pick need no Herdr server;
+state file, only the terminal report (issue 052). Sync and pick need no Herdr server;
 the worktree/workspace steps are the first that do, which is why they sit last.
 
 The non-`ok` paths write the terminal report themselves, in the same shape
@@ -19,10 +19,7 @@ The non-`ok` paths write the terminal report themselves, in the same shape
 usual later tick instead of waiting out the deadline.
 """
 
-import json
-import os
-import tempfile
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -37,6 +34,7 @@ from herdr_routines.pick_feature import (
     select_and_claim_feature,
 )
 from herdr_routines.pipeline_stages import STAGES
+from herdr_routines.pipeline_state import create_state, pipeline_branch, write_report
 from herdr_routines.repos import _fetch_and_fast_forward
 
 log = get_logger(__name__)
@@ -93,7 +91,7 @@ def prepare_run(
     now: datetime | None = None,
     available_models: Callable[[], set[str]] | None = None,
 ) -> PrepareResult:
-    """Sync, pick, create the worktree+workspace, write `state.json`. Never raises: a
+    """Sync, pick, create the worktree+workspace, write the run's state. Never raises: a
     failure is a `PrepareResult` plus a terminal report at `report`, which is the file
     `tick` reconciles this run from.
 
@@ -107,7 +105,7 @@ def prepare_run(
     issues_root = (
         issues_path if issues_path.is_absolute() else repo_parent / issues_path
     )
-    branch = f"auto/pipeline-{run_id}"
+    branch = pipeline_branch(run_id)
     reclaim_lines: list[str] = []
     claimed_issue_id: str | None = None
 
@@ -128,7 +126,7 @@ def prepare_run(
         # and leave the launcher with a non-{0,3,1,2} exit and no report to reconcile.
         # Degrade to log-only: the run is lost either way, but the failure is still loud.
         try:
-            _write_terminal_report(
+            write_report(
                 report,
                 run_id=run_id,
                 outcome=outcome_marker,
@@ -145,6 +143,7 @@ def prepare_run(
                     ),
                     *reclaim_lines,
                 ],
+                title="pipeline-prepare report",
             )
         except OSError as e:
             log.error(
@@ -244,50 +243,26 @@ def prepare_run(
         log.error("pipeline-prepare: worktree/workspace setup failed: %s", e)
         return _failed("prepare_failed", "failed (worktree_setup_failed)", str(e))
 
-    # 4. state.json — the exact key set the prompt's example used, plus `feature_source`
-    # (which the prompt required in prose but omitted from its own example).
-    state_path = Path(worktree.path) / "state.json"
+    # 4. the run's state file.
     # Absolute, because the watchdog derives the resume's prompts dir as
-    # `<repo_parent>/docs/pipeline/stages` from this file alone and deliberately never
+    # `<repo_parent>/docs/pipeline/stages` from that file alone and deliberately never
     # loads tick's config or guesses from the worktree (issue 068).
-    repo_parent_value = (
-        str(repo_parent) if repo_parent.is_absolute() else str(repo_parent.resolve())
-    )
     try:
-        _write_state_json(
-            state_path,
-            {
-                "run_id": run_id,
-                "current_stage": 0,
-                "pr_number": None,
-                "shared_worktree": worktree.path,
-                "branch": worktree.branch,
-                "shared_workspace": workspace_id,
-                "deadline_epoch": deadline_epoch,
-                "repo_parent": repo_parent_value,
-                # Starts at zero so the watchdog's single-attempt cap has a counter to
-                # move; a state file without it is from before resume existed and is
-                # simply not resumed (it lacks `repo_parent` too).
-                "resume_count": 0,
-                "feature_source": _feature_source(picked.issue.path, repo_parent),
-                "artifact_paths": {
-                    "spec": str(
-                        Path(worktree.path)
-                        / "docs"
-                        / "pipeline"
-                        / "runs"
-                        / run_id
-                        / "spec.md"
-                    ),
-                    "report": str(report),
-                },
-                # Phase A does not move this writer (issue 054 phase B does) — the
-                # orchestrator still records each stage's real `agent_session.value`.
-                "stage_sessions": {},
-            },
+        state_path = create_state(
+            Path(worktree.path),
+            run_id=run_id,
+            branch=worktree.branch,
+            shared_workspace=workspace_id,
+            deadline_epoch=deadline_epoch,
+            repo_parent=(
+                repo_parent if repo_parent.is_absolute() else repo_parent.resolve()
+            ),
+            issue_source=_feature_source(picked.issue.path, repo_parent),
+            report=report,
+            reports_dir=reports_dir,
         )
     except OSError as e:
-        log.error("pipeline-prepare: could not write %s: %s", state_path, e)
+        log.error("pipeline-prepare: could not write the state file: %s", e)
         return _failed("prepare_failed", "failed (state_write_failed)", str(e))
 
     log.info(
@@ -338,9 +313,9 @@ def _escape_value(value: str | None) -> str:
 
 
 def _feature_source(issue_path: Path, repo_parent: Path) -> str:
-    """The picked issue's path relative to `$REPO_PARENT` — the `docs/process/issues/NNN-….md`
-    form `state.json:feature_source` has always held, and what
-    `pick_feature._issue_id_from_feature_source` parses back into an issue id."""
+    """The picked issue's path relative to `$REPO_PARENT` — the
+    `docs/process/issues/NNN-….md` form the run's state has always recorded, and the one
+    `pipeline_state` reads the issue id from."""
     try:
         return issue_path.relative_to(repo_parent).as_posix()
     except ValueError:
@@ -372,70 +347,3 @@ def _ensure_shared_workspace(client: HerdrClient, *, cwd: str, label: str) -> st
         if workspace_id:
             return workspace_id
     return client.workspace_create(cwd=cwd, label=label, env=SHARED_WORKSPACE_ENV)
-
-
-def write_state_json(path: Path, payload: Mapping[str, object]) -> None:
-    """Atomic write: tmpfile in the *same directory* (so `os.replace` is a same-filesystem
-    rename, not a copy), then the rename. A reader therefore never observes a partially
-    written `state.json` (G-9), and a failure part-way leaves no file at `path` at all.
-
-    Public since issue 056: `pipeline_run` advances `state.json` after every stage, and
-    the atomicity guarantee is the whole point of this function — a second copy of the
-    tmp+rename dance in `pipeline_run` would be free to lose it."""
-    _atomic_write_text(path, json.dumps(payload, indent=2, sort_keys=True) + "\n")
-
-
-def _atomic_write_text(path: Path, text: str) -> None:
-    """The tmp+rename shared by `write_state_json` and `write_terminal_report`, so the
-    two files tick reads cannot drift apart on atomicity."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp"
-    )
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w") as handle:
-            handle.write(text)
-        os.replace(tmp_path, path)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
-
-
-def write_terminal_report(
-    path: Path,
-    *,
-    run_id: str,
-    outcome: str,
-    lines: list[str],
-    title: str = "pipeline-prepare report",
-) -> None:
-    """One writer for the report marker, used by every non-`ok` path. The `## Outcome:`
-    line goes immediately after the title — the "near the top, trivial to `grep -m1`"
-    rule the orchestrator prompt documents — so it can never drift between them.
-
-    Public since issue 056 for the same reason as `write_state_json`: `pipeline_run` writes
-    the terminal report on every abort/partial path, and the `## Outcome:` line's position
-    is what `tick._classify_pipeline_outcome` greps for. `title` stays a parameter rather
-    than being hardcoded to one writer's name because pipeline_prepare and pipeline_run are
-    two different failure sources writing to the same file path, and a report that names
-    the wrong one is the first thing a human reads at 5am."""
-    body = [
-        f"# Pipeline run {run_id} — {title}",
-        "",
-        f"## Outcome: {outcome}",
-        "",
-        *lines,
-        "",
-    ]
-    # Atomic, like `write_state_json`: tick reconciles the run from this file, so a torn
-    # write would read as `outcome_marker_missing` / `interrupted_unknown` and, being
-    # non-empty, would also defeat the launcher's `[ ! -s "$REPORT" ]` backstop.
-    _atomic_write_text(path, "\n".join(body))
-
-
-# Pre-issue-056 private names, kept as aliases so the ~20 existing call sites and
-# tests/test_pipeline_prepare.py's import keep working without a rename sweep. New code
-# must use the public names.
-_write_state_json = write_state_json
-_write_terminal_report = write_terminal_report

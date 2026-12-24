@@ -5,7 +5,6 @@ HerdrClient, no socket — the command must stay usable with no Herdr server run
 (spec.md §No Herdr server required).
 """
 
-import json
 import math
 import re
 import subprocess
@@ -17,29 +16,20 @@ from pathlib import Path
 from typing import Literal, TextIO
 
 from herdr_routines.github import GitHubError, MergedPr, has_open_pr, merged_prs
+from herdr_routines.pipeline_state import branch_in_flight, run_id_from_branch
 
 OrphanKind = Literal["dangling-symlink", "nonempty-dir", "empty-dir"]
 
 BRANCH_PATTERN = "refs/heads/auto/*"
-PIPELINE_PREFIX = "auto/pipeline-"
 GIT_TIMEOUT_SECONDS = 30
 DEFAULT_OLDER_THAN_DAYS = 14
 
 # Issue 045: debris left in the worktree parent dir once `gc` removes a registered
 # worktree — orphaned directories and the case-variant symlink herdr creates alongside
-# each pipeline worktree. Deliberately broader than PIPELINE_WORKTREE_GLOB (which only
-# ever matched pipeline runs): any auto-* entry `git worktree list` doesn't know about
-# is debris worth reporting, pipeline-originated or not.
+# each pipeline worktree. Deliberately broader than pipeline runs: any auto-* entry
+# `git worktree list` doesn't know about is debris worth reporting, pipeline-originated
+# or not.
 ORPHAN_GLOB = "auto-*"
-
-# Mirrors pipeline_watchdog.py's own layout constants (issue 031): the shared worktree
-# an in-flight orchestrator checkpoints into, and the terminal-report convention that
-# marks a run as finished. Duplicated rather than imported so gc.py stays a leaf module
-# with no herdr_routines.herdr import (see module docstring) — this is a few lines of
-# pure filesystem convention, not shared behavior worth coupling two independently-scoped
-# modules over.
-PIPELINE_WORKTREE_GLOB = "auto-pipeline-*"
-PIPELINE_STATE_JSON_NAME = "state.json"
 
 
 @dataclass(frozen=True, slots=True)
@@ -184,18 +174,6 @@ def check_open_pr(repo: Path, branch: str) -> bool:
         return True
 
 
-def _default_pipeline_worktrees_root() -> Path:
-    """herdr-routines' own worktree dir.
-
-    Deliberately repo-independent: its only caller is ``check_inflight``, and an
-    in-flight *pipeline* run only ever exists for herdr-routines. Do NOT reuse this
-    for the orphan sweep — doing so is issue 048, where a scan rooted here was
-    compared against another repo's registrations and reported that repo's every
-    entry, including a live one, as an orphan.
-    """
-    return Path.home() / ".herdr" / "worktrees" / "herdr-routines"
-
-
 def derive_worktrees_root(repo: Path, registered: Sequence[Path]) -> Path | None:
     """Where *this* repo's worktrees live, from its own registrations (issue 048).
 
@@ -220,76 +198,19 @@ def derive_worktrees_root(repo: Path, registered: Sequence[Path]) -> Path | None
     return fallback if fallback.exists() else None
 
 
-def _default_pipeline_reports_dir() -> Path:
-    import os
-
-    plugin_dir = os.environ.get("HERDR_PLUGIN_STATE_DIR")
-    base = (
-        Path(plugin_dir)
-        if plugin_dir
-        else Path.home() / ".local" / "state" / "herdr-routines"
-    )
-    return base / "reports"
-
-
-def check_inflight(
-    branch: str,
-    *,
-    worktrees_root: Path | None = None,
-    reports_dir: Path | None = None,
-) -> bool:
-    """True when ``branch`` belongs to a currently in-flight pipeline run: a
-    ``state.json`` naming this branch exists under
-    ``~/.herdr/worktrees/herdr-routines/auto-pipeline-*/`` and no terminal report has
-    been written for its run yet (same "no terminal report" criterion
-    pipeline_watchdog.py uses to find in-flight runs).
-
-    Not a pipeline branch at all -> False without touching the filesystem.
-    """
-    if not branch.startswith(PIPELINE_PREFIX):
-        return False
-    if worktrees_root is None:
-        worktrees_root = _default_pipeline_worktrees_root()
-    if reports_dir is None:
-        reports_dir = _default_pipeline_reports_dir()
-    if not worktrees_root.exists():
-        return False
-    for state_path in worktrees_root.glob(
-        f"{PIPELINE_WORKTREE_GLOB}/{PIPELINE_STATE_JSON_NAME}"
-    ):
-        try:
-            raw = json.loads(state_path.read_text())
-        except OSError, json.JSONDecodeError:
-            continue
-        if not isinstance(raw, dict):
-            continue
-        run_id = raw.get("run_id")
-        state_branch = raw.get("branch")
-        if not isinstance(state_branch, str) or not state_branch:
-            if not isinstance(run_id, str) or not run_id:
-                continue
-            state_branch = f"{PIPELINE_PREFIX}{run_id}"
-        if state_branch != branch or not isinstance(run_id, str) or not run_id:
-            continue
-        report_path = reports_dir / f"pipeline-{run_id}.md"
-        if not report_path.exists():
-            return True
-    return False
-
-
 def pipeline_branch_retained(repo: Path, row: Row) -> bool:
     """Issue 039: an ``auto/pipeline-*`` branch is still *needed* — and must not be
     listed as collectable — when it is unmerged into base, OR has an open PR, OR
     belongs to an in-flight run. Anything else (including every non-pipeline branch)
     is not retained here; it is exactly as collectable as any other ``auto/*`` branch.
     """
-    if not row.branch.startswith(PIPELINE_PREFIX):
+    if run_id_from_branch(row.branch) is None:
         return False
     if not row.merged_into_base:
         return True
     if check_open_pr(repo, row.branch):
         return True
-    return check_inflight(row.branch)
+    return branch_in_flight(row.branch)
 
 
 def detect_base(repo: Path) -> str:

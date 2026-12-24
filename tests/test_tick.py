@@ -3514,7 +3514,7 @@ def test_pipeline_skipped_report_classifies_as_skipped(
     bare_run_id = running.run_id.removeprefix(f"{job.name}-")  # type: ignore[union-attr]
     report_path = tmp_path / "state" / "reports" / f"pipeline-{bare_run_id}.md"
     report_path.parent.mkdir(parents=True, exist_ok=True)
-    # Exactly what pipeline_prepare._write_terminal_report emits.
+    # Exactly what pipeline_state.write_report emits.
     report_path.write_text(
         f"# pipeline run {running.run_id}\n\n"
         "## Outcome: skipped (no_feature)\n"

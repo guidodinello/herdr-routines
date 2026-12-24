@@ -3,14 +3,13 @@
 Read-only merge of two sources (spec 20260825T070012Z):
 - live agents via `HerdrClient.agent_statuses()` (same CommandRunner seam as tick),
 - in-progress pipeline runs, found by the watchdog's own finder
-  (`pipeline_watchdog.find_inflight_runs`: a `state.json` in the run's worktree and no
-  terminal report yet).
+  (`pipeline_watchdog.find_inflight_runs`: a run with no report yet).
 
 A matching run enriches a bare agent name like `pl-4-20260825T070012Z` to "pipeline run
 20260825T… stage 4/7". The stage comes from the agent's name, so during a stage 5 CI fix
 round (the implementer's `pl-4-…` agent) it reads 4.
 Every failure here is fail-open: an unreachable Herdr server or an unreadable
-state.json degrades to a warning, never a crash.
+run state degrades to a warning, never a crash.
 """
 
 from collections.abc import Mapping, Sequence
@@ -19,9 +18,8 @@ from dataclasses import dataclass
 from herdr_routines.herdr import LIVE_AGENT_STATUSES, HerdrClient, HerdrCliError
 from herdr_routines.history import default_history_path
 from herdr_routines.pipeline_stages import STAGES
+from herdr_routines.pipeline_state import default_worktrees_root, stage_from_agent_name
 from herdr_routines.pipeline_watchdog import (
-    _stage_from_agent_name,
-    default_worktrees_root,
     find_inflight_runs,
     recorded_pipeline_deadlines,
 )
@@ -42,10 +40,9 @@ class PsRow:
 
 
 def _pipeline_detail(agent: str, run_ids: Sequence[str]) -> str:
-    """The stage the agent's own name carries: `state.json`'s `current_stage` is the last
-    stage that passed its gate, not the one running."""
+    """The stage the agent's own name carries (see `pipeline_state`)."""
     for run_id in run_ids:
-        stage = _stage_from_agent_name(agent, run_id)
+        stage = stage_from_agent_name(agent, run_id)
         if stage is not None:
             return f"pipeline run {run_id[:10]}… stage {stage}/{TOTAL_PIPELINE_STAGES}"
     return ""
@@ -78,7 +75,7 @@ def collect_ps_rows(client: HerdrClient) -> tuple[list[PsRow], list[str]]:
         default_reports_dir(),
         recorded_pipeline_deadlines(default_history_path()),
     )
-    return build_ps_rows(agent_statuses, [run.run_id for run in runs]), []
+    return build_ps_rows(agent_statuses, [r.run.run_id for r in runs]), []
 
 
 def render_ps(rows: list[PsRow]) -> str:

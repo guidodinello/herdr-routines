@@ -29,6 +29,8 @@ retry decision, whether an attempt was used up, and the summary line.
 - Reasons are typed. Each one says whether it can be retried and whether it uses up an attempt,
   and no other module keeps its own list.
 - The pipeline's real failure reason reaches the history and the notification.
+- A blank report file means the run is over to `pipeline_state` and "no report yet" to the tick.
+  Settle it, or say in the log why not.
 - Rows written before this change still read correctly (issue
   [064](064-enforce-history-extra-on-write.md): typed on write, open on read).
 

@@ -4,7 +4,6 @@ and classify a finished run from its report.
 Split out of `tick.py` (issue 060).
 """
 
-import json
 import re
 import subprocess
 from datetime import datetime
@@ -12,6 +11,7 @@ from pathlib import Path
 
 from logger import get_logger
 
+from herdr_routines import pipeline_state
 from herdr_routines.config import (
     PRE_AGENT_RETRY_REASONS,
     Job,
@@ -32,18 +32,16 @@ from herdr_routines.history import (
     HistoryState,
     append,
 )
+from herdr_routines.pipeline_state import default_worktrees_root
 from herdr_routines.pipeline_watchdog import (
     PIPELINE_UNIT_PREFIX,
     default_heartbeat_dir,
-    default_worktrees_root,
     find_inflight_runs,
     host_rebooted_after_state_write,
     is_stalled,
-    pipeline_state_json_path,
     pipeline_unit_active,
     recorded_pipeline_deadlines,
     system_boot_epoch,
-    validate_stage_sessions,
 )
 from herdr_routines.repos import (
     CheckoutBusy,
@@ -76,17 +74,15 @@ PIPELINE_UNIT_MARGIN_MS = 600_000
 # stale deadline: four watchdog sweeps, time for it to resume or report the run.
 WATCHDOG_AFTER_BOOT_GRACE_S = 60 * 60
 
-_OUTCOME_RE = re.compile(r"^##\s*Outcome:\s*(?P<status>.+?)\s*$", re.MULTILINE)
 # The reason a `skipped` outcome names itself, e.g. `skipped (no_feature)`. A marker
 # with no parenthesised reason yields None rather than a guessed one.
 _SKIP_REASON_RE = re.compile(r"^skipped\s*\(\s*(?P<reason>[^)]+?)\s*\)$")
 
 
 def pipeline_report_path(run_id: str) -> Path:
-    """Bare-timestamp run_id -> the pinned terminal-report path. Matches both the
-    launcher script's `--report` argument and pipeline_watchdog._write_report's own
-    convention — one filename contract regardless of which side writes it."""
-    return default_reports_dir() / f"pipeline-{run_id}.md"
+    """Bare-timestamp run_id -> the pinned terminal-report path, in this host's reports
+    dir. The launcher gets it as `--report`."""
+    return pipeline_state.report_path(default_reports_dir(), run_id)
 
 
 def _bare_pipeline_run_id(job_name: str, run_id: str) -> str:
@@ -99,26 +95,23 @@ def _bare_pipeline_run_id(job_name: str, run_id: str) -> str:
 
 
 def _pipeline_stage_independence_issue(bare_run_id: str) -> str | None:
-    """design.md G-17 gate: reason string if this run's `state.json` `stage_sessions`
-    show the per-stage fresh-session contract was faked, else None. None also when state.json is
-    gone/unreadable — a human may gc that worktree (G-14), and "can't check" must not
+    """design.md G-17 gate: reason string if this run's recorded sessions show the
+    per-stage fresh-session contract was faked, else None. None also when the run's state
+    is gone/unreadable — a human may gc that worktree (G-14), and "can't check" must not
     turn a clean run red."""
-    state_path = pipeline_state_json_path(default_worktrees_root(), bare_run_id)
-    if state_path is None:
+    path = pipeline_state.state_path(default_worktrees_root(), bare_run_id)
+    if path is None:
         return None
-    try:
-        raw = json.loads(state_path.read_text())
-    except OSError, json.JSONDecodeError:
-        return None
-    return validate_stage_sessions(raw) if isinstance(raw, dict) else None
+    run = pipeline_state.read_run(path)
+    return run.sessions_issue if run is not None else None
 
 
 def _waiting_for_watchdog_after_reboot(bare_run_id: str, *, now: datetime) -> bool:
     """True while a reboot killed this run and the watchdog, which alone decides what
     happens to it (resume or report), has not had its chance yet. False whenever it can't
-    tell (no state.json, no /proc/stat)."""
+    tell (no state file, no /proc/stat)."""
     boot_epoch = system_boot_epoch()
-    state_path = pipeline_state_json_path(default_worktrees_root(), bare_run_id)
+    state_path = pipeline_state.state_path(default_worktrees_root(), bare_run_id)
     if boot_epoch is None or state_path is None:
         return False
     return (
@@ -142,10 +135,10 @@ def _classify_pipeline_outcome(report_text: str) -> tuple[HistoryState, str | No
     returned as the reason so a *different* skip (`skipped (deadline_not_reached)`)
     records what actually happened rather than being filed under `no_feature`; the
     `skipped` early return in the caller is what keeps a reason from becoming a retry."""
-    match = _OUTCOME_RE.search(report_text)
-    if match is None:
+    outcome = pipeline_state.report_outcome(report_text)
+    if outcome is None:
         return "interrupted_unknown", "outcome_marker_missing"
-    status = match.group("status").strip().lower()
+    status = outcome.strip().lower()
     if status.startswith("ok"):
         return "done", None
     if status.startswith("skipped"):
@@ -351,7 +344,7 @@ def _pipeline_run_is_live(
 
     - a live `rt-<name>` agent, which is what this used to be and still is for any run
       that has not yet reached phase B's `pipeline-run`;
-    - a `state.json` with no terminal report yet, enumerated by
+    - a run with no report yet, enumerated by
       `pipeline_watchdog.find_inflight_runs` and *not* stalled per
       `pipeline_watchdog.is_stalled` (host rebooted since the last state write, or past
       deadline + grace with a quiet heartbeat), or, if stalled, still backed by a live
@@ -360,13 +353,13 @@ def _pipeline_run_is_live(
     The second is the load-bearing one now. Issue 056 removed the orchestrator agent, and
     that agent's name was what the old check looked up — so with no orchestrator there is
     no `rt-<name>` agent to find, the guard could never fire again, and a second night
-    would launch on top of a live one. `find_inflight_runs` is literally "a `state.json`
-    with no terminal report yet", which is the condition `_live_agent_exists` was
+    would launch on top of a live one. `find_inflight_runs` is literally "a run's state
+    with no report yet", which is the condition `_live_agent_exists` was
     approximating: it is written by the run itself, from the start of the run, and so
     exists for the whole window the guard needs to cover.
 
     The stalled filter is what stops this failing closed forever: a run hard-killed before
-    it could write its report (SIGKILL, OOM, reboot) leaves a `state.json` with no report,
+    it could write its report (SIGKILL, OOM, reboot) leaves its state with no report,
     and pipeline worktrees are never GC'd, so without it that directory would read as
     in-flight on every later night. It reuses the watchdog's own staleness rule rather
     than a second one, so "dead" means the same thing to both; the deadline comes from
@@ -386,16 +379,16 @@ def _pipeline_run_is_live(
         boot_epoch = system_boot_epoch()
         heartbeat_dir = default_heartbeat_dir()
         in_flight = [
-            run
-            for run in find_inflight_runs(
+            inflight
+            for inflight in find_inflight_runs(
                 default_worktrees_root(),
                 default_reports_dir(),
                 recorded_pipeline_deadlines(history_path),
             )
             if not is_stalled(
-                run, now=now, heartbeat_dir=heartbeat_dir, boot_epoch=boot_epoch
+                inflight, now=now, heartbeat_dir=heartbeat_dir, boot_epoch=boot_epoch
             )
-            or pipeline_unit_active(run.run_id) is not False
+            or pipeline_unit_active(inflight.run.run_id) is not False
         ]
     except (OSError, HerdrCliError) as e:
         log.warning("%s: could not enumerate in-flight pipeline runs: %s", job.name, e)
@@ -404,6 +397,6 @@ def _pipeline_run_is_live(
         log.info(
             "%s: a pipeline run is already in flight (%s)",
             job.name,
-            ", ".join(run.run_id for run in in_flight),
+            ", ".join(inflight.run.run_id for inflight in in_flight),
         )
     return bool(in_flight)

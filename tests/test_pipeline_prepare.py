@@ -25,12 +25,11 @@ from herdr_routines.pipeline_prepare import (
     EXIT_FAILURE,
     EXIT_NO_FEATURE,
     EXIT_PREPARED,
-    _write_state_json,
     prepare_run,
     render_prepared_values,
-    write_terminal_report,
 )
 from herdr_routines.pipeline_stages import STAGES
+from herdr_routines.pipeline_state import runs_in_flight, write_report
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 ISSUES_DIR = REPO_ROOT / "docs" / "process" / "issues"
@@ -119,7 +118,7 @@ class FakeHerdr:
             )
         assert cwd and branch and base
         # herdr names the dir after the branch with the slash flattened, e.g.
-        # auto-pipeline-<run_id> (pick_feature.PIPELINE_WORKTREE_GLOB relies on that).
+        # auto-pipeline-<run_id> (`pipeline_state` finds runs by that prefix).
         worktree = self.worktrees_root / branch.replace("/", "-")
         worktree.mkdir(parents=True, exist_ok=True)
         self.created_worktrees.append(worktree)
@@ -682,49 +681,42 @@ def test_pipeline_prepare_exit_codes_are_distinct(
     assert EXIT_NO_FEATURE != EXIT_FAILURE
 
 
-# --- AC 7: state.json is written atomically ---------------------------------------------
+# --- a report that is already there when the run starts --------------------------------
 
 
-def test_pipeline_prepare_writes_state_json_atomically(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    "leftover",
+    ["custom.md", f"reports/pipeline-{RUN_ID}.md", f"reports/{RUN_ID}.md"],
+)
+def test_pipeline_prepare_drops_a_report_left_by_an_earlier_attempt(
+    tmp_path: Path,
+    no_open_prs: None,
+    caplog: pytest.LogCaptureFixture,
+    leftover: str,
 ) -> None:
-    """AC 7 / G-9: the file only ever appears via `os.replace` of a tmpfile in the *same
-    directory* (so a reader never sees a half-written `state.json`), and a failing write
-    leaves no `state.json` at all — not a truncated one."""
-    target = tmp_path / "wt" / "state.json"
-    target.parent.mkdir()
-    observed: list[tuple[str, bool]] = []
-    real_replace = os.replace
+    """A report that exists before the run starts cannot be this run's: left in place, the
+    run reads as over while it is live, and a fix worker can be sent to its branch."""
+    _bare, parent, base = _parent_clone(tmp_path)
+    _seed_issues(parent, ("001", "001-pick-a-feature.md", "open"))
+    left = tmp_path / leftover
+    left.parent.mkdir(parents=True, exist_ok=True)
+    left.write_text("# earlier attempt\n\n## Outcome: failed (repo_sync_failed)\n")
+    kwargs = _prepare_kwargs(
+        tmp_path, parent=parent, base=base, client=FakeHerdr(tmp_path / "worktrees")
+    )
+    kwargs["report"] = tmp_path / "custom.md"
 
-    def recording_replace(src, dst):
-        observed.append(
-            (
-                str(Path(src).parent),
-                # the destination must not exist while the tmpfile is being written:
-                # that is what makes the replace the only way the file can appear
-                not Path(dst).exists(),
-            )
-        )
-        return real_replace(src, dst)
+    assert prepare_run(**kwargs).outcome == "ok"
 
-    monkeypatch.setattr("herdr_routines.pipeline_prepare.os.replace", recording_replace)
-    _write_state_json(target, {"run_id": RUN_ID, "current_stage": 0})
-    import json
+    def in_flight() -> list[str]:
+        runs = runs_in_flight(tmp_path / "worktrees", tmp_path / "reports")
+        return [run.run_id for run in runs]
 
-    assert observed == [(str(target.parent), True)]
-    assert json.loads(target.read_text()) == {"run_id": RUN_ID, "current_stage": 0}
-    # No tmpfile left behind next to it.
-    assert [p.name for p in target.parent.iterdir()] == ["state.json"]
+    assert in_flight() == [RUN_ID]
+    assert str(left) in caplog.text
 
-    def exploding_replace(src, dst):
-        raise OSError("no space left on device")
-
-    monkeypatch.setattr("herdr_routines.pipeline_prepare.os.replace", exploding_replace)
-    second = target.parent / "second.json"
-    with pytest.raises(OSError):
-        _write_state_json(second, {"run_id": RUN_ID})
-    assert not second.exists()
-    assert list(target.parent.iterdir()) == [target]
+    write_report(kwargs["report"], run_id=RUN_ID, outcome="ok", lines=[], title="test")
+    assert in_flight() == []
 
 
 # --- AC 8: the sync/pick/state paths need no Herdr server -------------------------------
@@ -982,26 +974,6 @@ def test_phase_b_and_c_filed_as_follow_on_issue_056() -> None:
         ISSUES_DIR / "052-pipeline-launches-with-no-feature-to-build.md"
     ).read_text()
     assert "status: done" in superseded
-
-
-def test_write_terminal_report_is_atomic(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Spec §8: a crash mid-write must not leave a torn report — tick would file it as
-    `interrupted_unknown`, and being non-empty it defeats the launcher's backstop. The
-    previous report survives and no tmp file is left behind."""
-    report = tmp_path / "report.md"
-    write_terminal_report(report, run_id="r", outcome="ok", lines=["first"])
-
-    def boom(src: object, dst: object) -> None:
-        raise OSError("disk gone")
-
-    monkeypatch.setattr(os, "replace", boom)
-    with pytest.raises(OSError, match="disk gone"):
-        write_terminal_report(report, run_id="r", outcome="failed", lines=["second"])
-
-    assert "## Outcome: ok" in report.read_text()
-    assert [p.name for p in tmp_path.iterdir()] == ["report.md"]
 
 
 # --- stage models: a withdrawn free model fails the night before the claim -------------

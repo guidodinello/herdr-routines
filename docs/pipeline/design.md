@@ -295,7 +295,7 @@ cannot distinguish "an independent reviewer wrote this" from "the same author
 reviewed its own work." (This recurred on 2026-09-06/07 with fabricated
 `stage_sessions` ids; two mitigations followed — the orchestrator model reverted
 to `big-pickle`, and `tick`/watchdog now enforce the G-17 verdict in code via
-`validate_stage_sessions`, PR #109.) Stage 2 exists specifically for the latter
+`pipeline_state`'s session check, PR #109.) Stage 2 exists specifically for the latter
 independence (`orchestrator-prompt.md` stage 2 harness note: "fresh session
 ... independence via sessions not model family"); collapsing it into stage 1
 quietly defeats that, with no

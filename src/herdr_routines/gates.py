@@ -29,6 +29,7 @@ from herdr_routines.github import (
     TrustedAuthors,
     repo_owner_and_name,
 )
+from herdr_routines.pipeline_state import run_id_from_branch
 from herdr_routines.runner_seam import BoundedRunner as Runner
 
 # Bounds the CI-gate poll (issue 034): CI on this repo finishes in well under 2
@@ -339,7 +340,7 @@ def run_gate1(
             passed=False, reason=f"git rev-parse HEAD failed: {stderr.strip()}"
         )
     branch = stdout.strip()
-    if not branch.startswith("auto/pipeline-"):
+    if run_id_from_branch(branch) is None:
         return GateVerdict(
             passed=False, reason=f"HEAD is {branch!r}, not an auto/pipeline-* branch"
         )

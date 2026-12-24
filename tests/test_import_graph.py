@@ -1,4 +1,4 @@
-"""The shape of the package's import graph (issue 110).
+"""The shape of the package's import graph (issues 110 and 111).
 
 No module may import, directly or through others, a module that imports it. An import
 inside a function counts: it is how a cycle stays hidden until the next refactor.
@@ -6,7 +6,11 @@ inside a function counts: it is how a cycle stays hidden until the next refactor
 """
 
 import ast
+import subprocess
+import sys
 from pathlib import Path
+
+import pytest
 
 import herdr_routines
 
@@ -64,3 +68,14 @@ def test_no_module_imports_itself_through_others() -> None:
 
 def test_github_imports_no_sibling() -> None:
     assert GRAPH["github"] == set()
+
+
+@pytest.mark.parametrize("module", ["pipeline_state", "gc", "pick_feature"])
+def test_file_only_modules_do_not_load_the_herdr_client(module: str) -> None:
+    """`gc` and `pick-feature` must work with no Herdr server, and read pipeline runs
+    through `pipeline_state`. A fresh process: this one has imported everything."""
+    code = f"import sys, {PACKAGE}.{module}\nprint('{PACKAGE}.herdr' in sys.modules)"
+    proc = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, check=True
+    )
+    assert proc.stdout.strip() == "False"

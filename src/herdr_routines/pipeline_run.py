@@ -17,7 +17,7 @@ work of one stage. Everything else is code:
   next stage and names itself and its reason in the terminal report.
 - The liveness heartbeat is written from inside the shared wait loop's poll closure, so
   it advances whether or not anything remembers to advance it.
-- The deadline comes from `state.json` and is checked between stages, never mid-stage;
+- The deadline comes from the run's state and is checked between stages, never mid-stage;
   the one exception is stage 5's CI fix loop, which checks it before each fix round,
   because a round is a whole agent turn it cannot finish past the deadline.
 - Leftover work is swept into a commit after stages 2, 3 and 4 (so each stage's gate and
@@ -44,12 +44,13 @@ import tempfile
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import suppress
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Final, Literal, TypedDict, Unpack
+from typing import Final, Literal
 
 from logger import get_logger
 
+from herdr_routines import pipeline_state
 from herdr_routines.config import DEFAULT_TRUSTED_REVIEW_AUTHORS
 from herdr_routines.gates import (
     CI_POLL_TIMEOUT_S,
@@ -73,7 +74,6 @@ from herdr_routines.herdr import (
     HerdrCliError,
     PromptWatchdogKilled,
 )
-from herdr_routines.pipeline_prepare import write_state_json, write_terminal_report
 from herdr_routines.pipeline_stages import (
     ADDRESS_COMMENTS_STAGE,
     IMPLEMENT_STAGE,
@@ -84,10 +84,8 @@ from herdr_routines.pipeline_stages import (
     TEST_AUTHOR_STAGE,
     StageSpec,
 )
-from herdr_routines.pipeline_watchdog import (
-    heartbeat_log_path,
-    validate_stage_sessions,
-)
+from herdr_routines.pipeline_state import RunState, write_report
+from herdr_routines.pipeline_watchdog import heartbeat_log_path
 from herdr_routines.review_post import (
     REVIEW_FILE_NAME,
     REVIEWED_LABEL,
@@ -208,162 +206,9 @@ class RunOutcome:
         return EXIT_OK if self.outcome == "ok" else EXIT_PARTIAL_OR_FAILED
 
 
-class _StateChanges(TypedDict, total=False):
-    """The `_State` fields the loop re-commits after the initial read; the identity
-    fields (run id, worktree, branch, spec, deadline) are fixed for the whole run."""
-
-    current_stage: int
-    pr_number: int | None
-    stage_sessions: dict[str, str]
-    stage_bases: dict[str, str]
-
-
-@dataclass(frozen=True, slots=True)
-class _State:
-    """The parsed `state.json`, holding exactly the fields this loop reads.
-
-    Re-read from disk after every write rather than mutated in place: `state.json` is
-    also what the watchdog and `tick`'s reconcile read while the run is in flight, and a
-    run whose own view has drifted from the file is how two processes end up disagreeing
-    about which stage the night is on.
-    """
-
-    run_id: str
-    worktree: Path
-    branch: str
-    spec: Path
-    issue_source: str | None
-    deadline_epoch: int | None
-    shared_workspace: str | None
-    current_stage: int
-    pr_number: int | None
-    stage_sessions: dict[str, str]
-    # The worktree HEAD recorded before stages 3 and 4 started, keyed by stage number.
-    # Write-once (see `_record_base`): the "test author touched only tests/" and "the
-    # implementer removed no named test" checks diff against these.
-    stage_bases: dict[str, str]
-    # The document as it was read, kept so writing it back cannot silently drop a key
-    # this loop does not know about. See `payload`.
-    raw: dict[str, object] = field(default_factory=dict)
-
-    @classmethod
-    def read(cls, path: Path) -> _State:
-        raw = json.loads(path.read_text())
-        if not isinstance(raw, dict):
-            raise TypeError(f"state.json is not a JSON object: {path}")
-
-        def opt_str(key: str) -> str | None:
-            value = raw.get(key)
-            return value if isinstance(value, str) and value else None
-
-        def opt_int(key: str) -> int | None:
-            value = raw.get(key)
-            # bool is an int subclass; `True` as a stage number is a bug, not a 1.
-            if isinstance(value, int) and not isinstance(value, bool):
-                return value
-            return None
-
-        artifacts = raw.get("artifact_paths")
-        spec_raw = artifacts.get("spec") if isinstance(artifacts, dict) else None
-        worktree_raw = opt_str("shared_worktree")
-        branch_raw = opt_str("branch")
-        if not isinstance(spec_raw, str) or not worktree_raw or not branch_raw:
-            raise ValueError(
-                "state.json is missing one of artifact_paths.spec, shared_worktree, "
-                "branch — all three are written by pipeline-prepare"
-            )
-        sessions = raw.get("stage_sessions")
-        bases = raw.get("stage_bases")
-        stage = opt_int("current_stage")
-        return cls(
-            run_id=opt_str("run_id") or "",
-            worktree=Path(worktree_raw),
-            branch=branch_raw,
-            spec=Path(spec_raw),
-            issue_source=opt_str("feature_source"),
-            deadline_epoch=opt_int("deadline_epoch"),
-            shared_workspace=opt_str("shared_workspace"),
-            current_stage=stage or 0,
-            pr_number=opt_int("pr_number"),
-            stage_sessions=(
-                {str(k): v for k, v in sessions.items() if isinstance(v, str)}
-                if isinstance(sessions, dict)
-                else {}
-            ),
-            stage_bases=(
-                {str(k): v for k, v in bases.items() if isinstance(v, str)}
-                if isinstance(bases, dict)
-                else {}
-            ),
-            raw=dict(raw),
-        )
-
-    def payload(self) -> dict[str, object]:
-        """The full document to write back: the file as read, with this loop's fields
-        replaced on top.
-
-        Start from the parsed document rather than from a literal, because
-        `write_state_json` replaces the file wholesale — a payload built only from the
-        fields listed here would erase everything else on the first `commit`. Two
-        concrete casualties of that, both load-bearing elsewhere: `artifact_paths.report`
-        (phase A records it; the watchdog's `_candidate_report_paths` uses it to tell a
-        finished run from a stalled one) and
-        any key a future pre-flight adds. Preserving the document rather than widening
-        this dataclass means neither can be lost by forgetting to add a field here."""
-        doc = dict(self.raw)
-        existing = doc.get("artifact_paths")
-        artifacts = dict(existing) if isinstance(existing, dict) else {}
-        artifacts["spec"] = str(self.spec)
-        doc.update(
-            {
-                "run_id": self.run_id,
-                "current_stage": self.current_stage,
-                "pr_number": self.pr_number,
-                "shared_worktree": str(self.worktree),
-                "branch": self.branch,
-                "shared_workspace": self.shared_workspace,
-                "deadline_epoch": self.deadline_epoch,
-                "feature_source": self.issue_source,
-                "artifact_paths": artifacts,
-                "stage_sessions": dict(self.stage_sessions),
-                "stage_bases": dict(self.stage_bases),
-            }
-        )
-        return doc
-
-    def commit(self, state_json: Path, **changes: Unpack[_StateChanges]) -> _State:
-        """Atomically write the changed state and return it. The write is the resume
-        point, so it happens only after a gate has passed or a session id is real."""
-        updated = replace(self, **changes)
-        write_state_json(state_json, updated.payload())
-        return updated
-
-
 # ---------------------------------------------------------------------------
 # Names, ids and prompt text
 # ---------------------------------------------------------------------------
-
-
-def _stage_agent_name(stage: int, run_id: str) -> str:
-    """`pl-<N>-<run_id>`, lowercased.
-
-    Lowercased because `herdr` lowercases the branch into the worktree directory name, and
-    the agent name has to match what `agent_session_id` is later asked about — an agent
-    started under one casing is not found under the other on every host whose filesystem
-    folded it."""
-    return f"pl-{stage}-{run_id}".lower()
-
-
-def _issue_id(feature_source: str | None) -> str | None:
-    """The `NNN` in `docs/process/issues/056-<slug>.md`, or None.
-
-    Read from the recorded `feature_source` rather than a new flag, so stage 5 cannot be
-    pointed at a different issue than the one prepare picked — and so its
-    `git show HEAD:<path>` flip check checks the same file the flip rewrites."""
-    if not feature_source:
-        return None
-    match = re.match(r"^(\d+)", Path(feature_source).name)
-    return match.group(1) if match else None
 
 
 def _spec_title(spec_text: str) -> str:
@@ -397,6 +242,7 @@ def _pr_body(
     spec_text: str,
     *,
     issue_source: str | None,
+    issue_id: str | None,
     run_id: str,
     edited_tests: Sequence[str] = (),
 ) -> str:
@@ -430,7 +276,6 @@ def _pr_body(
         *(() if edited_tests else ("none",)),
         "",
     ]
-    issue_id = _issue_id(issue_source)
     if issue_id:
         lines.append(
             f"Closes issue {issue_id} (`{issue_source}`) — the `status: done` flip rides "
@@ -445,7 +290,7 @@ def _pr_body(
 
 
 def _prompt_values(
-    state: _State,
+    state: RunState,
     *,
     run_id: str,
     report: Path,
@@ -473,7 +318,7 @@ def _prompt_values(
         "STAGE": str(stage),
         "FEATURE_SOURCE": state.issue_source or "",
         "ISSUE_FILE": state.issue_source or "",
-        "ISSUE_ID": _issue_id(state.issue_source) or "",
+        "ISSUE_ID": state.issue_id or "",
         "SHARED_WORKSPACE": state.shared_workspace or "",
         "DEADLINE_EPOCH": (
             "" if state.deadline_epoch is None else str(state.deadline_epoch)
@@ -691,7 +536,7 @@ def _render_review_feedback(items: Sequence[ReviewItem]) -> str:
 
 
 def _review_feedback(
-    state: _State,
+    state: RunState,
     *,
     gh: GhClient,
     owner: str,
@@ -725,7 +570,7 @@ def _review_feedback(
 NO_FAILED_CHECKS = "(no failed CI checks)"
 
 
-def _failed_ci_checks(state: _State, *, gh: GhClient, owner: str, repo: str) -> str:
+def _failed_ci_checks(state: RunState, *, gh: GhClient, owner: str, repo: str) -> str:
     """Stage 7's rendered `$FAILED_CHECKS`, one line per failed check of the PR.
 
     One read with no polling (Gate CI after stage 5 already waited), so a resumed
@@ -748,7 +593,7 @@ def _failed_ci_checks(state: _State, *, gh: GhClient, owner: str, repo: str) -> 
 
 
 def _final_ci_gate(
-    state: _State,
+    state: RunState,
     *,
     gh: GhClient,
     owner: str,
@@ -880,7 +725,7 @@ def _heartbeat_hook(
 # ---------------------------------------------------------------------------
 
 
-def _issue_committed_done(state: _State, runner: Runner) -> tuple[bool, str]:
+def _issue_committed_done(state: RunState, runner: Runner) -> tuple[bool, str]:
     """Gate 5's second condition: the picked issue is committed as `status: done`.
 
     Both halves are needed and neither alone suffices. `git status --porcelain <path>`
@@ -924,7 +769,7 @@ def _issue_committed_done(state: _State, runner: Runner) -> tuple[bool, str]:
 # ---------------------------------------------------------------------------
 
 
-def _git_out(state: _State, runner: Runner, *args: str, what: str) -> str:
+def _git_out(state: RunState, runner: Runner, *args: str, what: str) -> str:
     """stdout of `git -C <worktree> <args>`; `_Abort(what)` when git fails."""
     code, stdout, stderr = runner(
         ["git", "-C", str(state.worktree), *args], timeout_s=GIT_TIMEOUT_S
@@ -934,23 +779,22 @@ def _git_out(state: _State, runner: Runner, *args: str, what: str) -> str:
     return stdout
 
 
-def _record_base(state: _State, state_json: Path, stage: int, runner: Runner) -> _State:
+def _record_base(state: RunState, stage: int, runner: Runner) -> RunState:
     """Record the worktree HEAD as `stage`'s base, once.
 
     Write-once on purpose: a relaunch of a half-finished stage must keep the base from
     before the stage first started, or the diff it is checked against would shrink to
     whatever the first attempt had not yet committed."""
-    key = str(stage)
-    if key in state.stage_bases:
+    if state.base(stage) is not None:
         return state
     head = _git_out(
         state, runner, "rev-parse", "HEAD", what="stage_base_unreadable"
     ).strip()
-    return state.commit(state_json, stage_bases={**state.stage_bases, key: head})
+    return state.record_base(stage, head)
 
 
-def _base_for(state: _State, stage: int) -> str:
-    base = state.stage_bases.get(str(stage))
+def _base_for(state: RunState, stage: int) -> str:
+    base = state.base(stage)
     if not base:
         raise _Abort(
             "stage_base_missing",
@@ -959,7 +803,7 @@ def _base_for(state: _State, stage: int) -> str:
     return base
 
 
-def _sweep(state: _State, runner: Runner, message: str) -> str | None:
+def _sweep(state: RunState, runner: Runner, message: str) -> str | None:
     """Commit whatever the worktree holds uncommitted, as `message`; a report line, or
     None when the tree was clean.
 
@@ -976,10 +820,10 @@ def _sweep(state: _State, runner: Runner, message: str) -> str | None:
     return f"committed uncommitted work left in the worktree: {message}"
 
 
-def _sweep_message(state: _State, stage: int) -> str | None:
+def _sweep_message(state: RunState, stage: int) -> str | None:
     """The commit message for a stage's leftover work, or None for a stage that is not
     swept."""
-    issue = _issue_id(state.issue_source) or "unknown"
+    issue = state.issue_id or "unknown"
     if stage == SPEC_REVIEW_STAGE:
         # Gate 2 never checks the v2 commit. Left uncommitted, spec.md would be swept
         # into stage 3's commit and fail gate 3's tests-only check for a slip that is
@@ -993,7 +837,7 @@ def _sweep_message(state: _State, stage: int) -> str | None:
 
 
 def _named_test_defs(
-    state: _State, runner: Runner, rev: str, names: Sequence[str]
+    state: RunState, runner: Runner, rev: str, names: Sequence[str]
 ) -> dict[str, list[str]]:
     """name -> sorted `ast.dump`s of every function with that name under `tests/` at `rev`.
 
@@ -1035,7 +879,7 @@ def _named_test_defs(
 
 
 def _named_test_changes(
-    state: _State, runner: Runner, base: str, spec_text: str
+    state: RunState, runner: Runner, base: str, spec_text: str
 ) -> tuple[list[str], list[str]]:
     """(removed, edited): the spec's named tests the implementer deleted or renamed, and
     those whose body it changed, between `base` and HEAD."""
@@ -1047,7 +891,7 @@ def _named_test_changes(
     return removed, edited
 
 
-def _gate_test_author(state: _State, spec_text: str, runner: Runner) -> GateVerdict:
+def _gate_test_author(state: RunState, spec_text: str, runner: Runner) -> GateVerdict:
     """Gate 3: the test author committed something, only under `tests/`, and every test
     the spec names is there."""
     base = _base_for(state, TEST_AUTHOR_STAGE)
@@ -1065,7 +909,7 @@ def _gate_test_author(state: _State, spec_text: str, runner: Runner) -> GateVerd
     return gate3_test_names_present(spec_text, repo_path=state.worktree)
 
 
-def _gate_implementer(state: _State, spec_text: str, runner: Runner) -> GateVerdict:
+def _gate_implementer(state: RunState, spec_text: str, runner: Runner) -> GateVerdict:
     """Gate 4: every named test is still there. The implementer may edit a test's body
     (disclosed in the PR body) but not delete or rename it."""
     removed, _edited = _named_test_changes(
@@ -1151,11 +995,11 @@ def _ci_fix_prompt(tail: str) -> str:
     return f"{CI_FIX_PROMPT}\n\n```\n{tail}\n```"
 
 
-def _past_deadline(state: _State, clock: Callable[[], float]) -> bool:
+def _past_deadline(state: RunState, clock: Callable[[], float]) -> bool:
     return state.deadline_epoch is not None and clock() >= state.deadline_epoch
 
 
-def _ci_wait_s(state: _State, clock: Callable[[], float]) -> float:
+def _ci_wait_s(state: RunState, clock: Callable[[], float]) -> float:
     """How long a Gate CI may wait: its own ceiling, cut to the time left in the run.
     Past the deadline it is 0, which reads GitHub once."""
     if state.deadline_epoch is None:
@@ -1164,7 +1008,7 @@ def _ci_wait_s(state: _State, clock: Callable[[], float]) -> float:
 
 
 def _ci_fix_loop(
-    state: _State,
+    state: RunState,
     *,
     run_id: str,
     failure_markers: Sequence[str],
@@ -1189,7 +1033,7 @@ def _ci_fix_loop(
     `MAX_CI_FIX_ROUNDS` more rounds on it. The deadline check before each round is what
     bounds the cost, so a timeout gets no abort reason of its own."""
     implementer = next(s for s in STAGES if s.stage == IMPLEMENT_STAGE)
-    session_id = state.stage_sessions.get(str(IMPLEMENT_STAGE))
+    session_id = state.session(IMPLEMENT_STAGE)
     beat = _heartbeat_hook(heartbeat, PR_STAGE, clock)
     for round_number in range(MAX_CI_FIX_ROUNDS + 1):
         beat()
@@ -1260,7 +1104,7 @@ def _ci_fix_loop(
 _STATUS_OPEN_RE = re.compile(r"^status:[ \t]*[\"']?open[\"']?[ \t]*$", re.MULTILINE)
 
 
-def _flip_issue(state: _State, runner: Runner) -> None:
+def _flip_issue(state: RunState, runner: Runner) -> None:
     """Rewrite the picked issue's frontmatter `status: open` to `status: done`, committing
     only that file.
 
@@ -1289,7 +1133,7 @@ def _flip_issue(state: _State, runner: Runner) -> None:
         path.write_text(_STATUS_OPEN_RE.sub("status: done", head, count=1) + sep + rest)
     except OSError as e:
         raise _Abort("issue_flip_failed", detail=f"{path}: {e}") from e
-    issue = _issue_id(state.issue_source) or "unknown"
+    issue = state.issue_id or "unknown"
     _git_out(state, runner, "add", state.issue_source, what="issue_flip_failed")
     _git_out(
         state,
@@ -1315,7 +1159,7 @@ def _preflight_spec(spec_text: str) -> None:
 
 
 def _bookkeeping(
-    state: _State,
+    state: RunState,
     *,
     spec_text: str,
     run_id: str,
@@ -1351,8 +1195,7 @@ def _bookkeeping(
     swept = _sweep(
         state,
         runner,
-        f"chore: issue {_issue_id(state.issue_source) or 'unknown'} — "
-        "files changed by the CI check",
+        f"chore: issue {state.issue_id or 'unknown'} — files changed by the CI check",
     )
     if swept:
         notes.append(swept)
@@ -1372,7 +1215,7 @@ def _bookkeeping(
 
 
 def _open_pr(
-    state: _State,
+    state: RunState,
     *,
     spec_text: str,
     gh: GhClient,
@@ -1423,6 +1266,7 @@ def _open_pr(
             body=_pr_body(
                 spec_text,
                 issue_source=state.issue_source,
+                issue_id=state.issue_id,
                 run_id=state.run_id,
                 edited_tests=edited_tests,
             ),
@@ -1440,7 +1284,7 @@ def _open_pr(
 
 def _prompt_with_fallback(
     spec: StageSpec,
-    state: _State,
+    state: RunState,
     *,
     run_id: str,
     client: HerdrClient,
@@ -1462,7 +1306,7 @@ def _prompt_with_fallback(
     model = spec.model
     if model is None:
         raise ValueError(f"stage {spec.stage}: model=None has no agent to prompt")
-    agent_name = _stage_agent_name(spec.stage, run_id)
+    agent_name = pipeline_state.agent_name(spec.stage, run_id)
 
     def attempt(
         *, model: str, session_id: str | None, text: str, markers: Sequence[str]
@@ -1527,7 +1371,7 @@ def _prompt_with_fallback(
 
 def _run_agent_stage(
     spec: StageSpec,
-    state: _State,
+    state: RunState,
     *,
     run_id: str,
     state_json: Path,
@@ -1555,12 +1399,10 @@ def _run_agent_stage(
         raise ValueError(
             f"stage {spec.stage}: caller must route model=None stages to _open_pr"
         )
-    agent_name = _stage_agent_name(spec.stage, run_id)
+    agent_name = pipeline_state.agent_name(spec.stage, run_id)
 
     resume_session = (
-        state.stage_sessions.get(str(spec.reuses_stage))
-        if spec.reuses_stage is not None
-        else None
+        state.session(spec.reuses_stage) if spec.reuses_stage is not None else None
     )
     if spec.reuses_stage is not None and not resume_session:
         raise _Abort(
@@ -1615,7 +1457,7 @@ def _run_agent_stage(
     # alone, deliberately: `current_stage` is the *resume point*, so it may only move at
     # the post-gate commit below (issue 068). A crash between these two writes then
     # replays this stage rather than skipping a gate it never checked. The watchdog's
-    # in-flight `validate_stage_sessions` is unaffected — it requires sessions up to
+    # in-flight session check is unaffected — it requires sessions up to
     # `current_stage`, so an extra id for a not-yet-gate-passed stage is not missing. An
     # id that cannot be read still aborts: writing a placeholder is exactly what made
     # G-17's gate necessary in the first place.
@@ -1631,16 +1473,13 @@ def _run_agent_stage(
             detail=f"{agent_name} reported no agent_session.value",
         )
 
-    state.commit(
-        state_json,
-        stage_sessions={**state.stage_sessions, str(spec.stage): session_id},
-    )
+    state.record_session(spec.stage, session_id)
     return pane_id, note
 
 
 def _start_and_prompt(
     spec: StageSpec,
-    state: _State,
+    state: RunState,
     *,
     client: HerdrClient,
     agent_name: str,
@@ -1876,7 +1715,7 @@ def _opencode_export(session_id: str) -> str | None:
 
 
 def _open_pane(
-    client: HerdrClient, state: _State, spec: StageSpec, agent_name: str
+    client: HerdrClient, state: RunState, spec: StageSpec, agent_name: str
 ) -> str:
     """A fresh tab for one stage's agent.
 
@@ -1914,7 +1753,7 @@ def _review_file(state_json: Path) -> Path:
 
 
 def _post_review(
-    state: _State, review_file: Path, *, gh: GhClient, owner: str, repo: str
+    state: RunState, review_file: Path, *, gh: GhClient, owner: str, repo: str
 ) -> list[str]:
     """Publish stage 6's review and return notes for anything degraded.
 
@@ -1949,7 +1788,7 @@ def _post_review(
 
 def _gate_for_stage(
     spec: StageSpec,
-    state: _State,
+    state: RunState,
     *,
     gh: GhClient,
     owner: str,
@@ -2057,7 +1896,7 @@ def run_pipeline(
             detail.append(f"error: {error}")
         detail.append(f"branch: {state.branch}")
         detail.append(f"worktree: {state.worktree}")
-        write_terminal_report(
+        write_report(
             report,
             run_id=run_id,
             outcome=_REPORT_OUTCOME.get((outcome, reason), outcome),
@@ -2078,11 +1917,11 @@ def run_pipeline(
             log.warning("notification failed: %s", e)
 
     try:
-        state = _State.read(state_json)
+        state = RunState.read(state_json)
     except (OSError, ValueError, TypeError) as e:
         # Nothing to describe the branch with yet; the report is still the one artefact
         # that must exist, or the night looks like an interrupted run to `tick`.
-        write_terminal_report(
+        write_report(
             report,
             run_id=run_id,
             outcome="failed",
@@ -2146,7 +1985,7 @@ def run_pipeline(
             if spec.stage in (TEST_AUTHOR_STAGE, IMPLEMENT_STAGE):
                 # Before the stage can commit anything, so the checks that compare
                 # against it see exactly what this stage did.
-                state = _record_base(state, state_json, spec.stage, run)
+                state = _record_base(state, spec.stage, run)
             if spec.model is None:
                 edited_tests = _bookkeeping(
                     state,
@@ -2169,7 +2008,7 @@ def run_pipeline(
                     runner=run,
                     edited_tests=edited_tests,
                 )
-                state = state.commit(state_json, pr_number=pr_number)
+                state = state.record_pr(pr_number)
             else:
                 review_feedback = ""
                 failed_ci = ""
@@ -2229,7 +2068,7 @@ def run_pipeline(
                 # read while the run is in flight. Carrying a pre-stage copy forward would
                 # let the final `current_stage` commit write back a `stage_sessions` map
                 # with the stage's real id missing.
-                state = _State.read(state_json)
+                state = RunState.read(state_json)
         except _Abort as abort:
             if pane_id is not None:
                 _close_pane(client, pane_id)
@@ -2294,7 +2133,7 @@ def run_pipeline(
         # `herdr agent list | jq` are now the in-code layout check, run against the ids
         # this same process recorded — strictly stronger, because a fabricated id is not
         # representable rather than merely detectable.
-        issue = validate_stage_sessions(state.payload())
+        issue = state.sessions_issue()
         if issue is not None:
             notify(f"pipeline {run_id}: session layout unverifiable")
             return finish(
@@ -2304,7 +2143,7 @@ def run_pipeline(
                 lines=[f"stage_sessions: {issue}"],
             )
 
-        state = state.commit(state_json, current_stage=spec.stage)
+        state = state.pass_stage(spec.stage)
 
         if spec.stage == PR_STAGE:
             # Not fatal here: this waits for the checks to finish, so that stage 7 reads

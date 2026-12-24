@@ -63,10 +63,8 @@ from herdr_routines.pipeline_stages import (
     model_family,
     stage_families,
 )
-from herdr_routines.pipeline_watchdog import (
-    heartbeat_log_path,
-    validate_stage_sessions,
-)
+from herdr_routines.pipeline_state import RunState
+from herdr_routines.pipeline_watchdog import heartbeat_log_path
 from herdr_routines.ps import TOTAL_PIPELINE_STAGES
 from tests.fake_github import FakeGitHub
 from tests.gh_wire import GhWire, read_wire, wire_pr
@@ -918,7 +916,7 @@ def test_pr_body_reads_a_capitalised_problem_heading() -> None:
     """Stage 1 wrote `## Problem` for PR #159 and the body's problem section was empty."""
     spec = SPEC_BODY.replace("## problem", "## Problem")
 
-    body = _pr_body(spec, issue_source=None, run_id=RUN_ID)
+    body = _pr_body(spec, issue_source=None, issue_id=None, run_id=RUN_ID)
 
     assert "## problem\n\nThe thing is not done." in body
 
@@ -1784,7 +1782,7 @@ def test_pipeline_run_writes_outcome_ok_that_tick_reads_as_done(
     assert tick._classify_pipeline_outcome(report_text) == ("done", None)
     # ...and with it, the G-17 independence downgrade must not fire on a run whose
     # stage_sessions the run itself recorded.
-    assert validate_stage_sessions(prepared.state()) is None
+    assert RunState.read(prepared.state_json).sessions_issue() is None
 
 
 # ---------------------------------------------------------------------------
@@ -1806,14 +1804,14 @@ def test_pipeline_run_stage_sessions_satisfy_declared_layout(
     assert set(sessions) == {1, 2, 3, 4, 6, 7}
     assert sessions[7] == sessions[4] == REUSED_SESSION_ID
     # The five independent stages are distinct real ids; the reused one does not count
-    # toward the distinct total, which is what `validate_stage_sessions` enforces.
+    # toward the distinct total, which is what the G-17 gate enforces.
     independent = [sessions[stage] for stage in (1, 2, 3, 4, 6)]
     assert len(set(independent)) == 5
     assert all(re.match(r"^ses_[A-Za-z0-9]{20,}$", v) for v in sessions.values())
     # current_stage reached the end of the workflow.
     assert state["current_stage"] == len(STAGES)
     # And the G-17 gate itself agrees, with the declared layout as the default.
-    assert validate_stage_sessions(state) is None
+    assert RunState.read(prepared.state_json).sessions_issue() is None
 
 
 # ---------------------------------------------------------------------------
@@ -1939,14 +1937,14 @@ def test_gate_clprotocol_is_satisfied_by_the_real_client() -> None:
 
 
 def test_pipeline_run_preserves_preflight_state_keys(prepared: PipelineFixture) -> None:
-    """`write_state_json` replaces the file wholesale, so every `commit` this loop makes
-    has to write back phase A's whole record — not just the fields it manages.
+    """A state write replaces the file wholesale, so every change this loop records has to
+    write back phase A's whole record — not just the fields it manages.
 
     `artifact_paths.report` is the one that bites: phase A records the run's terminal
-    report path, and `pipeline_watchdog._candidate_report_paths` reads it to tell a
-    finished run from a stalled one. Dropping it would leave the watchdog guessing at two fallback filenames
-    while the run is in flight, and the fields this loop does manage would look perfect
-    the whole time."""
+    report path, and `pipeline_state` reads it to tell a finished run from a stalled one.
+    Dropping it would leave the watchdog guessing at two fallback filenames while the run
+    is in flight, and the fields this loop does manage would look perfect the whole
+    time."""
     client = _client(polls_per_stage=2)
 
     outcome, _used_client, _gh = _run(prepared, client=client)
@@ -1956,7 +1954,7 @@ def test_pipeline_run_preserves_preflight_state_keys(prepared: PipelineFixture) 
     assert state["artifact_paths"]["report"] == str(prepared.report)
     assert state["artifact_paths"]["spec"].endswith("spec.md")
     # And a key this loop knows nothing about survives too, so adding one to the
-    # pre-flight does not require adding a field to _State for it to be kept.
+    # pre-flight does not require adding a field to `RunState` for it to be kept.
     state["unrelated_future_key"] = {"kept": True}
     prepared.state_json.write_text(json.dumps(state))
     _run(prepared, client=_client(polls_per_stage=2))
@@ -2401,31 +2399,6 @@ def test_pipeline_ci_check_keeps_the_heartbeat_alive(
     lines = heartbeat_log_path(prepared.heartbeat_dir, RUN_ID).read_text().splitlines()
     # One line before the check, one after, and at least three while it ran.
     assert len([line for line in lines if "stage=5" in line]) >= 5
-
-
-def test_stage_bases_are_write_once(prepared: PipelineFixture) -> None:
-    state = pipeline_run._State.read(prepared.state_json)
-    state = pipeline_run._record_base(state, prepared.state_json, 3, _git_runner)
-    first = state.stage_bases["3"]
-    assert first == _git(prepared.worktree, "rev-parse", "HEAD").stdout.strip()
-
-    _write_and_commit(prepared.worktree, {"tests/x.py": "X = 1\n"}, "test: later")
-    again = pipeline_run._record_base(state, prepared.state_json, 3, _git_runner)
-
-    assert again.stage_bases["3"] == first
-    assert prepared.state()["stage_bases"] == {"3": first}
-
-
-def test_commit_rejects_an_unknown_field_and_writes_nothing(
-    prepared: PipelineFixture,
-) -> None:
-    state = pipeline_run._State.read(prepared.state_json)
-    before = prepared.state_json.read_text()
-
-    with pytest.raises(TypeError, match="bogus"):
-        state.commit(prepared.state_json, bogus=1)  # type: ignore[call-arg]
-
-    assert prepared.state_json.read_text() == before
 
 
 def test_tick_files_a_failed_ci_check_under_its_own_reason() -> None:

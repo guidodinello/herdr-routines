@@ -66,21 +66,15 @@ def _no_gh_or_inflight_by_default(
     """Every test gets a hermetic "no open PR, nothing in flight" default so dry-run
     tests that happen to create an `auto/pipeline-*` branch never shell out to a real
     `gh` or touch `~/.herdr` (issue 039; same hermeticity concern issue 038 fixed for
-    /tmp diagnosis). Individual tests override these to exercise the retained cases."""
+    /tmp diagnosis). A temporary `HOME` holds no pipeline run, and keeps the orphan
+    sweep of `gc --delete` away from this machine's real worktrees (issue 045).
+    Individual tests override these to exercise the retained cases."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setattr(gc, "check_open_pr", lambda repo, branch: False)
-    monkeypatch.setattr(gc, "check_inflight", lambda branch, **kwargs: False)
     # Issue 042: is_merged's batched gh lookup gets the same hermetic default — no test
     # here should shell out to a real `gh` just because it created an auto/* branch.
     # Tests exercising squash-merge detection override this explicitly.
     monkeypatch.setattr(gc, "fetch_merged_pr_heads", lambda repo: {})
-    # Issue 045: every `gc` invocation that doesn't pass --worktrees-root falls back to
-    # ~/.herdr/worktrees/herdr-routines for its orphan sweep — under --delete that sweep
-    # unlinks/rmdir's what it finds there. Point the default at a tmp_path sandbox so no
-    # test can ever touch (let alone delete from) the real directory on this machine; the
-    # five orphan tests below pass --worktrees-root explicitly and are unaffected.
-    monkeypatch.setattr(
-        gc, "_default_pipeline_worktrees_root", lambda: tmp_path / "no-worktrees-root"
-    )
 
 
 def _gc(
@@ -346,46 +340,67 @@ def test_gc_unmerged_branch_not_reported_merged(
     assert _rows(out)[branch] == ("yes", "no")
 
 
-_REAL_CHECK_INFLIGHT = gc.check_inflight
-
-
-def test_gc_check_inflight_retains_merged_branch_with_no_terminal_report(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """check_inflight (issue 039's third OR-clause) reads state.json's own `branch`
-    field under worktrees_root/auto-pipeline-*/, exactly as the orchestrator writes it
-    (docs/pipeline/orchestrator-prompt.md), and treats a run as in-flight until its
-    terminal report shows up — same criterion pipeline_watchdog.py uses.
-
-    This tests the real function directly, undoing the autouse stub above."""
-    monkeypatch.setattr(gc, "check_inflight", _REAL_CHECK_INFLIGHT)
-    branch = "auto/pipeline-20260824T010000Z"
-    worktrees_root = tmp_path / "worktrees"
-    run_dir = worktrees_root / "auto-pipeline-20260824T010000Z"
+def _pipeline_run(run_id: str, *, report: Path | None = None) -> None:
+    """A pipeline run's worktree on this (temporary) host, with the state file
+    `pipeline-prepare` leaves in it."""
+    run_dir = (
+        Path.home() / ".herdr/worktrees/herdr-routines" / f"auto-pipeline-{run_id}"
+    )
     run_dir.mkdir(parents=True)
-    (run_dir / "state.json").write_text(
-        f'{{"run_id": "20260824T010000Z", "branch": "{branch}"}}'
-    )
-    reports_dir = tmp_path / "reports"
-    reports_dir.mkdir()
-
-    assert gc.check_inflight(
-        branch, worktrees_root=worktrees_root, reports_dir=reports_dir
-    )
-
-    (reports_dir / "pipeline-20260824T010000Z.md").write_text("## Outcome: ok\n")
-    assert not gc.check_inflight(
-        branch, worktrees_root=worktrees_root, reports_dir=reports_dir
-    )
+    state: dict[str, object] = {
+        "run_id": run_id,
+        "branch": f"auto/pipeline-{run_id}",
+    }
+    if report is not None:
+        state["artifact_paths"] = {"report": str(report)}
+    (run_dir / "state.json").write_text(json.dumps(state))
 
 
-def test_gc_check_inflight_false_for_non_pipeline_branch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def _reports_dir() -> Path:
+    reports_dir = Path(os.environ["HERDR_PLUGIN_STATE_DIR"]) / "reports"
+    reports_dir.mkdir(parents=True, exist_ok=True)
+    return reports_dir
+
+
+def test_gc_keeps_a_merged_pipeline_branch_until_its_run_has_a_report(
+    repo: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setattr(gc, "check_inflight", _REAL_CHECK_INFLIGHT)
-    assert not gc.check_inflight(
-        "auto/real-job-20260820T000000Z", worktrees_root=tmp_path
-    )
+    """Issue 039's third clause: a run with no terminal report may still be working on
+    its branch."""
+    run_id = "20260824T010000Z"
+    branch = f"auto/pipeline-{run_id}"
+    _git(repo, "branch", branch, "main")
+    _pipeline_run(run_id)
+
+    code, out, _ = _gc(repo, capsys)
+    assert code == 0
+    assert branch not in out
+
+    (_reports_dir() / f"pipeline-{run_id}.md").write_text("## Outcome: ok\n")
+
+    code, out, _ = _gc(repo, capsys)
+    assert code == 0
+    assert _rows(out)[branch] == ("no", "yes")
+
+
+@pytest.mark.parametrize("report_name", ["recorded", "run_id"])
+def test_gc_reads_a_run_as_over_from_any_of_its_report_paths(
+    repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], report_name: str
+) -> None:
+    """A run launched by hand with its own `--report`, or whose report landed at
+    `<run_id>.md`, is over too: `gc` uses the same rule as the watchdog."""
+    run_id = "20260824T010000Z"
+    branch = f"auto/pipeline-{run_id}"
+    _git(repo, "branch", branch, "main")
+    recorded = tmp_path / "my-own-report.md"
+    _pipeline_run(run_id, report=recorded)
+    report = {"recorded": recorded, "run_id": _reports_dir() / f"{run_id}.md"}
+    report[report_name].write_text("## Outcome: ok\n")
+
+    code, out, _ = _gc(repo, capsys)
+
+    assert code == 0
+    assert _rows(out)[branch] == ("no", "yes")
 
 
 def test_gc_dry_run_deletes_nothing(
@@ -1473,28 +1488,26 @@ def test_gc_never_reports_other_repo_worktree_as_orphan(
 ) -> None:
     """Acceptance 2: a live worktree belonging to a different project is never listed.
 
-    Reproduces the production condition precisely: the hardcoded default is pointed at
-    the *other* project's directory, exactly as `_default_pipeline_worktrees_root()`
-    did for every repo that was not herdr-routines. Without pinning the default this
-    test passes for the wrong reason — the real default simply does not exist under
-    tmp_path — so it would not have caught the bug it is named for.
+    Reproduces the production condition precisely: the *other* project's directory is
+    this host's default pipeline worktrees root, which is what the sweep was once rooted
+    at for every repo. With no directory at the default this test passes for the wrong
+    reason, so it would not have caught the bug it is named for.
     """
     _git(repo, "commit", "--allow-empty", "-m", "base")
     mine = tmp_path / "worktrees" / "myrepo"
     _repo_with_worktree(repo, mine, "live-20260901T000000Z")
 
-    other = tmp_path / "worktrees" / "someone-else"
+    other = Path.home() / ".herdr" / "worktrees" / "herdr-routines"
     other.mkdir(parents=True)
     # An empty dir and a dangling symlink are both *collectible* — under the bug these
     # would not merely be listed, they would be deleted out of another project.
     (other / "auto-pipeline-20260903t050016z").mkdir()
     (other / "auto-pipeline-19990101T000000Z").symlink_to(tmp_path / "gone")
-    monkeypatch.setattr(gc, "_default_pipeline_worktrees_root", lambda: other)
 
     code, out, _ = _gc(repo, capsys)
 
     assert code == 0
-    assert "someone-else" not in out
+    assert str(other) not in out
     assert "auto-pipeline-20260903t050016z" not in out
     assert "auto-pipeline-19990101T000000Z" not in out
     # And nothing in the other project was touched.

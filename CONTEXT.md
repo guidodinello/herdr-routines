@@ -78,6 +78,26 @@ _Avoid_: comments, reviews
 A PR whose head branch GitHub explicitly places in the repository the PR targets.
 _Avoid_: internal PR
 
+**Pipeline run**:
+One execution of the pipeline's stages on one issue, in its own worktree and branch.
+_Avoid_: night, pipeline job
+
+**State file**:
+The file in a **Pipeline run**'s worktree that records what the run is and how far it got.
+_Avoid_: state blob, checkpoint
+
+**Run report**:
+The file that ends a **Pipeline run** and says its outcome.
+_Avoid_: terminal report
+
+**Run in flight**:
+A **Pipeline run** with no **Run report** yet, which does not mean it is alive.
+_Avoid_: running run, active run
+
+**Passed stage**:
+The last stage of a **Pipeline run** that passed its gate, which is where a resume starts.
+_Avoid_: current stage
+
 ## Relationships
 
 - A **Job** takes each **Job key** it does not set from a **Shared default**, when that key may be one
@@ -85,6 +105,7 @@ _Avoid_: internal PR
 - A **Review thread** has one **Root comment** and zero or more **Replies**
 - **Root comments**, **Replies** and **Review summaries** are **Authored text**
 - The **Viewer** is always a **Trusted author**
+- A **Pipeline run** has one **State file** and at most one **Run report**
 
 ## Example dialogue
 

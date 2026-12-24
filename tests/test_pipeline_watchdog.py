@@ -18,6 +18,8 @@ import pytest
 from herdr_routines import pipeline_watchdog
 from herdr_routines.herdr import HerdrCliError
 from herdr_routines.history import HistoryRecord, append, read_all
+from herdr_routines.pipeline_state import PipelineRun
+from herdr_routines.pipeline_state import state_path as find_state_path
 from herdr_routines.pipeline_watchdog import (
     DEADLINE_GRACE_SECONDS,
     HEARTBEAT_STALE_SECONDS,
@@ -29,7 +31,6 @@ from herdr_routines.pipeline_watchdog import (
     recorded_pipeline_deadlines,
     run_watchdog,
     system_boot_epoch,
-    validate_stage_sessions,
 )
 
 RUN_ID = "20260903T050016Z"
@@ -155,9 +156,9 @@ def test_find_inflight_runs_includes_run_with_no_report(tmp_path: Path) -> None:
 
     runs = find_inflight_runs(worktrees_root, reports_dir)
     assert len(runs) == 1
-    assert runs[0].run_id == RUN_ID
+    assert runs[0].run.run_id == RUN_ID
     assert runs[0].deadline_epoch == 1000
-    assert runs[0].current_stage == 5
+    assert runs[0].run.passed_stage == 5
 
 
 def test_find_inflight_runs_skips_malformed_state_json(tmp_path: Path) -> None:
@@ -187,14 +188,10 @@ def test_find_inflight_runs_empty_when_root_missing(tmp_path: Path) -> None:
 # -- is_stalled ---------------------------------------------------------------------------
 
 
-def _run(deadline_epoch: int):
-    from herdr_routines.pipeline_watchdog import InflightRun
-
+def _run(deadline_epoch: int) -> InflightRun:
     return InflightRun(
-        run_id=RUN_ID,
-        state_path=Path("/dev/null"),
+        run=PipelineRun(state_path=Path("/dev/null"), run_id=RUN_ID, passed_stage=6),
         deadline_epoch=deadline_epoch,
-        current_stage=6,
     )
 
 
@@ -412,78 +409,54 @@ def test_system_boot_epoch_none_when_unreadable(tmp_path: Path) -> None:
     assert system_boot_epoch(no_btime) is None
 
 
-# -- validate_stage_sessions (design.md G-17 gate) -------------------------------------
+# -- one damaged or doubled run directory (issues 045, 111) ---------------------------
 
 
-def test_validate_stage_sessions_accepts_distinct_real_ids() -> None:
-    ok = {
-        "current_stage": 7,
-        "stage_sessions": {
-            "1": "ses_f9f8186e3ffeY07GblyzaVJP01",
-            "2": "ses_f9f7ee0e7ffeEXZ9pkSIMNPhmC",
-            "3": "ses_f9a578e4effegxE5jPbimAei1R",
-            "4": "ses_f9a446f22ffe4EQX3KWOAwetPz",
-            "6": "ses_b2c3d4e5f6a1b2c3d4e5f6a1b2",
-            # Stage 7 reuses stage 4's session by declaration.
-            "7": "ses_f9a446f22ffe4EQX3KWOAwetPz",
-        },
-    }
-    assert validate_stage_sessions(ok) is None
+def _sweep_stalled_run(
+    tmp_path: Path,
+) -> tuple[list[pipeline_watchdog.WatchdogAction], FakeWatchdogClient]:
+    client = FakeWatchdogClient(
+        panes_by_run={RUN_ID: {f"pl-6-{RUN_ID}".lower(): "w1:p6"}}
+    )
+    actions = run_watchdog(
+        client=client,  # type: ignore[arg-type]
+        worktrees_root=tmp_path / "worktrees",
+        reports_dir=tmp_path / "reports",
+        heartbeat_dir=tmp_path / "tmp",
+        now=NOW,
+        boot_epoch=0.0,
+    )
+    return actions, client
 
 
-def test_validate_stage_sessions_flags_placeholders() -> None:
-    # Real 2026-09-06 / 2026-09-07 fabrications.
-    faked = {
-        "current_stage": 3,
-        "stage_sessions": {
-            "1": "ses_f87fc2c5_fake1",
-            "2": "ses_f87fc2c5_fake2",
-            "3": "ses_f87fc2c5_fake3",
-        },
-    }
-    issue = validate_stage_sessions(faked)
-    assert issue is not None and "placeholder" in issue
+def test_run_watchdog_handles_a_stalled_run_next_to_a_state_file_that_is_not_utf8(
+    tmp_path: Path,
+) -> None:
+    """One damaged file must not end the sweep for every other run."""
+    write_state_json(tmp_path / "worktrees", deadline_epoch=1000)
+    # Sorts before the stalled run's directory, so the sweep meets it first.
+    damaged = tmp_path / "worktrees" / "auto-pipeline-20260101T000000Z"
+    damaged.mkdir()
+    (damaged / "state.json").write_bytes(b'{"run_id": "\xff\xfe"}')
+
+    actions, client = _sweep_stalled_run(tmp_path)
+
+    assert [a.run_id for a in actions] == [RUN_ID]
+    assert (tmp_path / "reports" / f"pipeline-{RUN_ID}.md").exists()
+    assert len(client.notifications) == 1
 
 
-def test_validate_stage_sessions_flags_reused_session() -> None:
-    reused = {
-        "current_stage": 2,
-        "stage_sessions": {
-            "1": "ses_f9f8186e3ffeY07GblyzaVJP01",
-            "2": "ses_f9f8186e3ffeY07GblyzaVJP01",
-        },
-    }
-    issue = validate_stage_sessions(reused)
-    assert issue is not None and "reuses" in issue
+def test_run_watchdog_handles_a_linked_worktree_once(tmp_path: Path) -> None:
+    """herdr can leave a second name for a run's worktree that links to the real one
+    (issue 045). It is one run: one report and one notification."""
+    state_path = write_state_json(tmp_path / "worktrees", deadline_epoch=1000)
+    # More than a change of case, so the link can exist on a case-folding filesystem.
+    (tmp_path / "worktrees" / "auto-pipeline-link").symlink_to(state_path.parent)
 
+    actions, client = _sweep_stalled_run(tmp_path)
 
-def test_validate_stage_sessions_flags_missing_entries() -> None:
-    incomplete = {
-        "current_stage": 6,
-        "stage_sessions": {
-            "1": "ses_f9f8186e3ffeY07GblyzaVJP01",
-            "2": "ses_f9f7ee0e7ffeEXZ9pkSIMNPhmC",
-        },
-    }
-    issue = validate_stage_sessions(incomplete)
-    assert issue is not None and "unverified" in issue
-
-
-def test_validate_stage_sessions_flags_a_bogus_key_padding_a_missing_stage() -> None:
-    """Right count, wrong stages: stage 2 recorded nothing, key "9" maps to no stage."""
-    padded = {
-        "current_stage": 2,
-        "stage_sessions": {
-            "1": "ses_f9f8186e3ffeY07GblyzaVJP01",
-            "9": "ses_f9f7ee0e7ffeEXZ9pkSIMNPhmC",
-        },
-    }
-    issue = validate_stage_sessions(padded)
-    assert issue is not None and "stage(s) 2" in issue
-
-
-def test_validate_stage_sessions_flags_missing_field() -> None:
-    assert validate_stage_sessions({"current_stage": 3}) is not None
+    assert [a.run_id for a in actions] == [RUN_ID]
+    assert len(client.notifications) == 1
 
 
 # -- is_stalled / run_watchdog: host reboot fast-fail ----------------------------------
@@ -686,7 +659,7 @@ def test_recorded_deadline_covers_a_state_json_without_one(tmp_path: Path) -> No
         worktrees_root, reports_dir, recorded_pipeline_deadlines(history_path)
     )
 
-    assert [(r.run_id, r.deadline_epoch) for r in runs] == [(RUN_ID, 1234)]
+    assert [(r.run.run_id, r.deadline_epoch) for r in runs] == [(RUN_ID, 1234)]
 
 
 # -- systemd unit liveness ---------------------------------------------------------------
@@ -828,14 +801,14 @@ def test_pipeline_unit_active_none_on_nonzero_exit(
 def test_write_report_failure_leaves_no_partial_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A torn report would count as terminal (`_has_terminal_report`) so the run is never
+    """A torn report would count as terminal (the report exists) so the run is never
     rechecked, while tick would fail to parse it. The write must be all-or-nothing."""
     reports_dir = tmp_path / "reports"
     run = InflightRun(
-        run_id=RUN_ID,
-        state_path=tmp_path / "state.json",
+        run=PipelineRun(
+            state_path=tmp_path / "state.json", run_id=RUN_ID, passed_stage=6
+        ),
         deadline_epoch=0,
-        current_stage=6,
     )
 
     def failing_replace(*_a: object, **_k: object) -> None:
@@ -996,7 +969,7 @@ def _resume_candidate(
                 history_path,
                 HistoryRecord(ts=NOW, job=JOB, state="failed", run_id=record.run_id),
             )
-    state_path = pipeline_watchdog.pipeline_state_json_path(worktrees_root, RUN_ID)
+    state_path = find_state_path(worktrees_root, RUN_ID)
     assert state_path is not None
     return ResumeFixture(
         worktrees_root=worktrees_root,

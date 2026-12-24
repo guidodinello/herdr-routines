@@ -4,12 +4,9 @@ gap) and, where safe, resumes it once before reporting.
 
 Design notes (see the issue for the full incident writeup):
 
-- Enumerates in-flight runs from `state.json` files under each host's
-  `~/.herdr/worktrees/herdr-routines/auto-pipeline-*/` (the shared worktree the
-  orchestrator creates, `orchestrator-prompt.md` Prerequisite 1) that have no terminal
-  report yet.
+- Sweeps the runs `pipeline_state.runs_in_flight` finds: those with no report yet.
 - A run is acted on immediately, no deadline wait, when the host booted after the
-  orchestrator's last `state.json` write (`system_boot_epoch` vs the file's mtime): a
+  orchestrator's last state write (`system_boot_epoch` vs the file's mtime): a
   reboot kills the orchestrator *and* its `systemd-run` launcher unit outright, so the
   run is definitively over — waiting out its 7h deadline just delays the failure
   notification (real incident: 2026-09-07 run, host rebooted 16 min in, watchdog only
@@ -27,16 +24,16 @@ Design notes (see the issue for the full incident writeup):
   heartbeat is. A missing heartbeat file counts as stale (never as healthy): `/tmp`
   clears across a reboot, which is exactly the kind of silent death this exists to catch.
 - Every terminal report also carries the design.md G-17 stage-independence verdict
-  (`validate_stage_sessions`): a run whose `state.json` `stage_sessions` are fabricated
-  placeholders, reused across stages, or missing entries did not run its stages in
-  independent sessions, and any PR it produced is single-session work.
+  (`PipelineRun.sessions_issue`): a run whose session ids are fabricated placeholders,
+  reused across stages, or missing did not run its stages in independent sessions, and
+  any PR it produced is single-session work.
 - On a stall: try **one** automatic resume before reporting when the run is resumable
-  (issue 068). Eligibility needs `repo_parent`, `artifact_paths.report`, a positive
+  (issue 068). Eligibility needs the run's parent clone and report path, a positive
   original budget and a matching `running` history record; `resume_count` is capped at
   `MAX_PIPELINE_RESUMES`. On resume the watchdog appends a fresh `running` record
   first, closes stale worker panes (`herdr pane close` — verified empirically 2026-09-03
   against a live `herdr` server: closing a pane running a foreground child kills that
-  child's process group, not just the UI), rewrites `state.json` atomically, then
+  child's process group, not just the UI), records the resume in the run's state, then
   registers a resume unit. When the run is not resumable it kills any live
   `pl-<N>-<run_id>` agent, writes a terminal report distinguishing this from a normal
   stage-7 report, and fires the same notification channel routine job failures already
@@ -55,8 +52,6 @@ pipeline-watchdog` directly, the same "cron-triggered systemd unit runs a CLI
 subcommand" shape `herdr-routines.timer` already uses for `tick`.
 """
 
-import json
-import re
 import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -65,6 +60,7 @@ from pathlib import Path
 
 from logger import get_logger
 
+from herdr_routines import pipeline_state
 from herdr_routines.herdr import HerdrClient, HerdrCliError
 from herdr_routines.history import (
     TERMINAL_STATES,
@@ -73,8 +69,7 @@ from herdr_routines.history import (
     append,
     read_all,
 )
-from herdr_routines.pipeline_prepare import write_state_json, write_terminal_report
-from herdr_routines.pipeline_stages import STAGES, StageSpec
+from herdr_routines.pipeline_state import PipelineRun
 
 log = get_logger(__name__)
 
@@ -95,12 +90,8 @@ PIPELINE_UNIT_PREFIX = "herdr-pipeline-"
 PIPELINE_UNIT_GLOB = PIPELINE_UNIT_PREFIX + "{run_id}*"
 SYSTEMCTL_TIMEOUT_SECONDS = 10
 
-WORKTREE_PREFIX = "auto-pipeline-"
-WORKTREE_GLOB = WORKTREE_PREFIX + "*"
-STATE_JSON_NAME = "state.json"
-
 # A reboot is unambiguous proof the orchestrator is dead: nothing survives it. When the
-# host booted *after* state.json was last written (its mtime = the orchestrator's last
+# host booted *after* the run's state was last written (its mtime = the orchestrator's last
 # sign of life — it rewrites it atomically at every stage handoff), the run is over,
 # regardless of how far its 7h deadline still is. The slop absorbs clock skew and the
 # write-then-boot edge.
@@ -113,22 +104,6 @@ MAX_PIPELINE_RESUMES = 1
 # Extra time on the resumed unit's RuntimeMaxSec beyond the recomputed budget, so the
 # orchestrator's own deadline handling always wins the race with systemd's kill.
 RESUME_UNIT_MARGIN_S = 10 * 60
-
-# Real opencode session ids are `ses_` + 20+ alphanumerics, all distinct across stages
-# (each stage is its own fresh session — design.md G-17). Anything shorter, containing a
-# separator, matching a placeholder word, or duplicated means the per-stage session independence
-# contract was faked (observed: `ses_..._fake1`, `ses_fake_1_<run_id>` — 2026-09-06/07).
-_SESSION_ID_RE = re.compile(r"^ses_[A-Za-z0-9]{20,}$")
-_FABRICATED_MARKERS = (
-    "fake",
-    "placeholder",
-    "dummy",
-    "stub",
-    "todo",
-    "example",
-    "sample",
-    "mock",
-)
 
 
 def system_boot_epoch(proc_stat: Path = Path("/proc/stat")) -> float | None:
@@ -144,100 +119,12 @@ def system_boot_epoch(proc_stat: Path = Path("/proc/stat")) -> float | None:
     return None
 
 
-def validate_stage_sessions(
-    raw_state: Mapping[str, object], *, expected: Sequence[StageSpec] = STAGES
-) -> str | None:
-    """Reason string if `state.json`'s `stage_sessions` shows the G-17 layout contract was
-    not honored; None if it looks genuine.
-
-    A legitimate run records one real session id per stage that ran an agent. Two stages
-    legitimately share: stage 5 runs no agent (no session id), and stage 7 resumes stage
-    4's session on purpose — both are declared in `STAGES` rather than special-cased here,
-    so `pipeline_run` (which writes the ids) and this gate (which audits them) read the
-    same table and cannot disagree. Everything else — a reused session across independent
-    stages, a placeholder id, a stage that never recorded one — is unprovable independence,
-    and "unverifiable" is treated as "failed" here on purpose."""
-    sessions = raw_state.get("stage_sessions")
-    if not isinstance(sessions, dict) or not sessions:
-        return "stage_sessions is missing or empty"
-    values = [v for v in sessions.values() if isinstance(v, str)]
-    if len(values) != len(sessions):
-        return "stage_sessions has non-string entries"
-    for value in values:
-        low = value.lower()
-        if any(marker in low for marker in _FABRICATED_MARKERS):
-            return f"stage_sessions contains a placeholder id ({value!r})"
-    for value in values:
-        if not _SESSION_ID_RE.match(value):
-            return f"stage_sessions entry is not a real session id ({value!r})"
-
-    # Reuse is legal only where STAGES says it is: stage 7 reuses stage 4's id. Any other
-    # repetition means two independent stages shared one conversation.
-    reuse_allowed: dict[str, str] = {
-        str(spec.reuses_stage): str(spec.stage)
-        for spec in expected
-        if spec.reuses_stage is not None
-    }
-    seen: dict[str, str] = {}
-    for key, value in sessions.items():
-        owner = seen.get(value)
-        if owner is None:
-            seen[value] = str(key)
-            continue
-        if reuse_allowed.get(owner) != str(key):
-            return (
-                f"stage_sessions reuses one session across stages {owner} and {key} "
-                f"(stages not independent)"
-            )
-
-    current_stage = raw_state.get("current_stage")
-    if isinstance(current_stage, int) and not isinstance(current_stage, bool):
-        reached = min(current_stage, len(expected))
-        # Every independent stage that ran an agent must have recorded *its own* id,
-        # keyed by its stage number. A count would let a key that maps to no stage pad
-        # over a stage that recorded nothing. Stage 5 (no model) records none, and a
-        # reused stage shares its owner's id, so neither is required to have a key.
-        missing = [
-            spec.stage
-            for spec in expected[:reached]
-            if spec.model is not None
-            and spec.reuses_stage is None
-            and str(spec.stage) not in sessions
-        ]
-        if missing:
-            return (
-                f"stage_sessions has no session for stage(s) "
-                f"{', '.join(map(str, missing))} but the run reached stage "
-                f"{current_stage} — {len(missing)} stage(s) unverified"
-            )
-    return None
-
-
-def pipeline_state_json_path(worktrees_root: Path, run_id: str) -> Path | None:
-    """The `state.json` for `run_id`, trying both casings of the worktree dir (`herdr
-    worktree create` lowercases the branch into the path, but callers pass the original
-    `RUN_ID`). None if neither exists."""
-    for candidate in (
-        worktrees_root / f"auto-pipeline-{run_id}" / STATE_JSON_NAME,
-        worktrees_root / f"auto-pipeline-{run_id.lower()}" / STATE_JSON_NAME,
-    ):
-        if candidate.exists():
-            return candidate
-    return None
-
-
 @dataclass(frozen=True, slots=True)
 class InflightRun:
-    """One in-flight pipeline run discovered from a `state.json` with no terminal report
-    yet."""
+    """A run in flight and the deadline the watchdog holds it to."""
 
-    run_id: str
-    state_path: Path
+    run: PipelineRun
     deadline_epoch: int
-    current_stage: int | None
-    # design.md G-17 gate: reason string if this run's stage_sessions look fabricated
-    # / not independent, else None. Surfaced in the watchdog's report.
-    stage_sessions_issue: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -251,12 +138,6 @@ class WatchdogAction:
     resumed: bool = False
 
 
-def default_worktrees_root(repo_name: str = "herdr-routines") -> Path:
-    """`~/.herdr/worktrees/<repo_name>` — where `herdr worktree create` links the
-    orchestrator's shared per-run worktree (issue 031 Design)."""
-    return Path.home() / ".herdr" / "worktrees" / repo_name
-
-
 def default_heartbeat_dir() -> Path:
     return Path("/tmp")
 
@@ -265,37 +146,10 @@ def heartbeat_log_path(heartbeat_dir: Path, run_id: str) -> Path:
     return heartbeat_dir / f"pipeline_resume_{run_id}.log"
 
 
-def _candidate_report_paths(
-    reports_dir: Path, run_id: str, raw_state: Mapping[str, object]
-) -> list[Path]:
-    """Every path this run's terminal report could plausibly live at. The orchestrator
-    records the exact path under `artifact_paths.report`; the repo's own docs disagree on
-    the mirrored convention between `<run_id>.md` (`orchestrator-prompt.md`,
-    `design.md:185`) and `pipeline-<run_id>.md` (`design.md:344`'s real example) — check
-    both rather than pick one and risk reporting on a run that already finished cleanly."""
-    paths = []
-    artifacts = raw_state.get("artifact_paths")
-    if isinstance(artifacts, dict):
-        report = artifacts.get("report")
-        if isinstance(report, str) and report:
-            paths.append(Path(report))
-    paths.append(reports_dir / f"pipeline-{run_id}.md")
-    paths.append(reports_dir / f"{run_id}.md")
-    return paths
-
-
-def _has_terminal_report(
-    reports_dir: Path, run_id: str, raw_state: Mapping[str, object]
-) -> bool:
-    return any(
-        p.exists() for p in _candidate_report_paths(reports_dir, run_id, raw_state)
-    )
-
-
 def recorded_pipeline_deadlines(history_path: Path) -> dict[str, int]:
     """Bare pipeline run_id -> the `deadline_epoch` tick recorded in the run's `running`
     history record at launch (`tick.pipeline_deadline_epoch`). This is the authoritative
-    deadline: `state.json`'s copy is written by the orchestrator model, and a fallback
+    deadline: the run's state file holds a copy written by the orchestrator model, and a fallback
     model once wrote one a year in the past, which got a live run reaped 15 min in
     (2026-09-28)."""
     deadlines: dict[str, int] = {}
@@ -313,52 +167,26 @@ def recorded_pipeline_deadlines(history_path: Path) -> dict[str, int]:
     return deadlines
 
 
-def _parse_state_json(
-    state_path: Path, reports_dir: Path, recorded_deadlines: Mapping[str, int]
+def _with_deadline(
+    run: PipelineRun, recorded_deadlines: Mapping[str, int]
 ) -> InflightRun | None:
-    try:
-        raw = json.loads(state_path.read_text())
-    except (OSError, json.JSONDecodeError) as e:
-        log.warning("skipping unreadable %s: %s", state_path, e)
-        return None
-    if not isinstance(raw, dict):
-        log.warning("skipping %s: top level is not an object", state_path)
-        return None
-    run_id = raw.get("run_id")
-    if not isinstance(run_id, str) or not run_id:
-        log.warning("skipping %s: missing run_id", state_path)
-        return None
-    deadline_epoch = raw.get("deadline_epoch")
-    recorded = recorded_deadlines.get(run_id)
+    deadline_epoch = run.deadline_epoch
+    recorded = recorded_deadlines.get(run.run_id)
     if recorded is not None:
         if deadline_epoch != recorded:
             log.warning(
                 "%s: ignoring state.json deadline_epoch %r, using tick's recorded %d",
-                run_id,
+                run.run_id,
                 deadline_epoch,
                 recorded,
             )
         deadline_epoch = recorded
-    elif not isinstance(deadline_epoch, int) or isinstance(deadline_epoch, bool):
+    elif deadline_epoch is None:
         # No recorded deadline (a manual `herdr-routines run`, or a run launched before
-        # tick recorded one): state.json is all there is.
-        log.warning("skipping %s: missing/invalid deadline_epoch", state_path)
+        # tick recorded one): the state file is all there is.
+        log.warning("skipping %s: missing/invalid deadline_epoch", run.state_path)
         return None
-    if _has_terminal_report(reports_dir, run_id, raw):
-        return None
-    current_stage = raw.get("current_stage")
-    stage = (
-        current_stage
-        if isinstance(current_stage, int) and not isinstance(current_stage, bool)
-        else None
-    )
-    return InflightRun(
-        run_id=run_id,
-        state_path=state_path,
-        deadline_epoch=deadline_epoch,
-        current_stage=stage,
-        stage_sessions_issue=validate_stage_sessions(raw),
-    )
+    return InflightRun(run=run, deadline_epoch=deadline_epoch)
 
 
 def find_inflight_runs(
@@ -366,39 +194,13 @@ def find_inflight_runs(
     reports_dir: Path,
     recorded_deadlines: Mapping[str, int] | None = None,
 ) -> list[InflightRun]:
-    """Every parseable `state.json` under `worktrees_root/auto-pipeline-*/` that has no
-    terminal report yet. Unreadable/malformed files are skipped with a warning
-    (fail-open). A run's deadline comes from `recorded_deadlines` (tick's history) when
-    present, else from its `state.json`."""
-    if not worktrees_root.exists():
-        return []
-    runs = []
-    for state_path in sorted(worktrees_root.glob(f"{WORKTREE_GLOB}/{STATE_JSON_NAME}")):
-        run = _parse_state_json(state_path, reports_dir, recorded_deadlines or {})
-        if run is not None:
-            runs.append(run)
-    return runs
-
-
-def pipeline_run_ids_with_state(worktrees_root: Path) -> set[str]:
-    """Lowercased run ids of every run whose worktree holds a `state.json`, finished or
-    not; the file is not parsed. `iterdir`/`stat` rather than `glob`/`exists`, which can
-    swallow permission errors: a caller that deletes files must not read "can't look" as
-    "no runs"."""
-    try:
-        worktrees = list(worktrees_root.iterdir())
-    except FileNotFoundError:
-        return set()
-    run_ids = set()
-    for worktree in worktrees:
-        if not worktree.name.startswith(WORKTREE_PREFIX):
-            continue
-        try:
-            (worktree / STATE_JSON_NAME).stat()
-        except FileNotFoundError, NotADirectoryError:
-            continue
-        run_ids.add(worktree.name.removeprefix(WORKTREE_PREFIX).lower())
-    return run_ids
+    """The runs in flight under `worktrees_root` that have a deadline: from
+    `recorded_deadlines` (tick's history) when present, else from the run's state."""
+    return [
+        inflight
+        for run in pipeline_state.runs_in_flight(worktrees_root, reports_dir)
+        if (inflight := _with_deadline(run, recorded_deadlines or {})) is not None
+    ]
 
 
 def _heartbeat_last_line(log_path: Path) -> str | None:
@@ -429,8 +231,8 @@ def host_rebooted_after_state_write(
     """True when the host booted after `state_path` was last written — the orchestrator
     (and its whole `systemd-run` launcher unit) cannot have survived that, so the run
     is dead now, no matter how far off its deadline still is. `boot_epoch` None (can't
-    read /proc/stat) disables the check rather than guessing; an unreadable state.json
-    likewise returns False (can't tell)."""
+    read /proc/stat) disables the check rather than guessing; a state file that cannot be
+    inspected likewise returns False (can't tell)."""
     if boot_epoch is None:
         return False
     try:
@@ -440,14 +242,8 @@ def host_rebooted_after_state_write(
     return boot_epoch > state_mtime + BOOT_SLOP_SECONDS
 
 
-def _host_rebooted_after_last_state_write(
-    run: InflightRun, *, boot_epoch: float | None
-) -> bool:
-    return host_rebooted_after_state_write(run.state_path, boot_epoch=boot_epoch)
-
-
 def is_stalled(
-    run: InflightRun,
+    inflight: InflightRun,
     *,
     now: datetime,
     heartbeat_dir: Path,
@@ -456,18 +252,21 @@ def is_stalled(
     heartbeat_stale_seconds: int = HEARTBEAT_STALE_SECONDS,
 ) -> bool:
     """A run is stalled when the host has rebooted since the orchestrator's last
-    state.json write (unambiguous — fail fast, skip the deadline wait), OR when both
+    state write (unambiguous — fail fast, skip the deadline wait), OR when both
     the deadline (plus grace) has passed and the heartbeat has gone quiet. Deadline
     overrun alone is not evidence of a dead orchestrator — one is documented to
     legitimately wait out an in-flight `--wait` before it can even notice its own
     deadline passed (see module docstring)."""
-    if _host_rebooted_after_last_state_write(run, boot_epoch=boot_epoch):
+    if host_rebooted_after_state_write(inflight.run.state_path, boot_epoch=boot_epoch):
         return True
-    deadline_passed = now.timestamp() > run.deadline_epoch + grace_seconds
+    deadline_passed = now.timestamp() > inflight.deadline_epoch + grace_seconds
     if not deadline_passed:
         return False
     return _heartbeat_is_stale(
-        heartbeat_dir, run.run_id, now=now, stale_seconds=heartbeat_stale_seconds
+        heartbeat_dir,
+        inflight.run.run_id,
+        now=now,
+        stale_seconds=heartbeat_stale_seconds,
     )
 
 
@@ -511,32 +310,23 @@ def pipeline_unit_active(run_id: str) -> bool | None:
     return bool(result.stdout.strip())
 
 
-def _stage_from_agent_name(name: str, run_id: str) -> int | None:
-    """Best-effort `N` out of a `pl-<N>-<run_id>` agent name; None if it doesn't parse
-    (never fatal — the report still gets written either way)."""
-    prefix = "pl-"
-    suffix = f"-{run_id}".lower()
-    lowered = name.lower()
-    if not (lowered.startswith(prefix) and lowered.endswith(suffix)):
-        return None
-    middle = lowered[len(prefix) : -len(suffix)]
-    return int(middle) if middle.isdigit() else None
-
-
 def _write_report(
     reports_dir: Path,
-    run: InflightRun,
+    inflight: InflightRun,
     *,
     killed_agents: dict[str, str],
     heartbeat_last_line: str | None,
     now: datetime,
     host_rebooted: bool = False,
 ) -> Path:
-    report_path = reports_dir / f"pipeline-{run.run_id}.md"
+    run = inflight.run
+    report = pipeline_state.report_path(reports_dir, run.run_id)
     killed = bool(killed_agents)
     stages_killed = sorted(
         s
-        for s in (_stage_from_agent_name(n, run.run_id) for n in killed_agents)
+        for s in (
+            pipeline_state.stage_from_agent_name(n, run.run_id) for n in killed_agents
+        )
         if s is not None
     )
     # `## Outcome:` is the one contract `tick._process_pipeline_job` reconciles on,
@@ -553,9 +343,9 @@ def _write_report(
         f"watchdog_killed: {'true' if killed else 'false'}",
         f"host_rebooted_mid_run: {'true' if host_rebooted else 'false'}",
         f"stage_killed: {stages_killed[0] if stages_killed else 'none'}",
-        f"last_known_stage: {run.current_stage if run.current_stage is not None else 'unknown'}",
-        f"stage_sessions_issue: {run.stage_sessions_issue or 'none'}",
-        f"deadline_epoch: {run.deadline_epoch}",
+        f"last_known_stage: {run.passed_stage if run.passed_stage is not None else 'unknown'}",
+        f"stage_sessions_issue: {run.sessions_issue or 'none'}",
+        f"deadline_epoch: {inflight.deadline_epoch}",
         f"checked_at: {now.isoformat()}",
         f"killed_agents: {', '.join(sorted(killed_agents)) or 'none'}",
         f"heartbeat_last_line: {heartbeat_last_line or 'none found'}",
@@ -584,22 +374,20 @@ def _write_report(
             "was found to kill — it may have already exited on its own. Writing this "
             "report so the run is not rechecked forever."
         )
-    if run.stage_sessions_issue is not None:
+    if run.sessions_issue is not None:
         lines.append("")
         lines.append(
-            f"Stage-independence gate (design.md G-17): {run.stage_sessions_issue}. "
+            f"Stage-independence gate (design.md G-17): {run.sessions_issue}. "
             "Any PR from this run is single-session work at best — review it as such."
         )
-    # Atomic (tmp + rename), the same writer the orchestrator uses for this file: a torn
-    # report would count as terminal to `_has_terminal_report` yet fail tick's reconcile.
-    write_terminal_report(
-        report_path,
+    pipeline_state.write_report(
+        report,
         run_id=run.run_id,
         outcome=outcome,
         lines=lines,
         title="watchdog report",
     )
-    return report_path
+    return report
 
 
 def _notify(client: HerdrClient, title: str, *, body: str | None) -> None:
@@ -622,14 +410,6 @@ def launch_resume(argv: list[str], *, timeout_s: float = 30.0) -> tuple[int, str
     return proc.returncode, proc.stdout, proc.stderr
 
 
-def _read_state_json(path: Path) -> dict[str, object] | None:
-    try:
-        raw = json.loads(path.read_text())
-    except OSError, json.JSONDecodeError:
-        return None
-    return raw if isinstance(raw, dict) else None
-
-
 @dataclass(frozen=True, slots=True)
 class _ResumePlan:
     repo_parent: Path
@@ -643,39 +423,34 @@ class _ResumePlan:
 
 
 def _resume_plan(
-    raw_state: Mapping[str, object],
-    run: InflightRun,
+    current: PipelineRun,
+    inflight: InflightRun,
     recorded_history: Sequence[HistoryRecord],
     *,
     now: datetime,
 ) -> tuple[_ResumePlan | None, str | None]:
     """Everything a safe automatic resume needs, or why this run is not eligible.
 
-    Never guesses: an old `state.json` without `repo_parent` (pre-issue-068) and a manual
+    Never guesses: an old state file without the parent clone (pre-issue-068) and a manual
     run without tick's `running` history record are both ineligible, not resumed with a
     default.
     """
-    repo_parent = raw_state.get("repo_parent")
-    if not isinstance(repo_parent, str) or not repo_parent:
+    if current.repo_parent is None:
         return None, "missing repo_parent in state.json"
-    artifacts = raw_state.get("artifact_paths")
-    report = artifacts.get("report") if isinstance(artifacts, dict) else None
-    if not isinstance(report, str) or not report:
+    if current.recorded_report is None:
         return None, "missing artifact_paths.report in state.json"
-    resume_count = raw_state.get("resume_count")
-    if not isinstance(resume_count, int) or isinstance(resume_count, bool):
-        resume_count = 0
-    if resume_count >= MAX_PIPELINE_RESUMES:
+    if current.resume_count >= MAX_PIPELINE_RESUMES:
         return None, (
-            f"resume_count cap reached (resume_count={resume_count}, "
+            f"resume_count cap reached (resume_count={current.resume_count}, "
             f"MAX_PIPELINE_RESUMES={MAX_PIPELINE_RESUMES})"
         )
+    run_id = inflight.run.run_id
     matching = next(
         (
             rec
             for rec in recorded_history
             if rec.state == "running"
-            and (rec.extra or {}).get("pipeline_run_id") == run.run_id
+            and (rec.extra or {}).get("pipeline_run_id") == run_id
         ),
         None,
     )
@@ -691,20 +466,20 @@ def _resume_plan(
         return None, "history already has a terminal record for this run"
     recorded_deadline = (matching.extra or {}).get("deadline_epoch")
     if not isinstance(recorded_deadline, int) or isinstance(recorded_deadline, bool):
-        recorded_deadline = run.deadline_epoch
+        recorded_deadline = inflight.deadline_epoch
     budget_ms = (recorded_deadline - int(matching.ts.timestamp())) * 1000
     if budget_ms <= 0:
         return None, f"non-positive original budget ({budget_ms} ms)"
     old_unit = (matching.extra or {}).get("unit")
     return (
         _ResumePlan(
-            repo_parent=Path(repo_parent),
-            report_path=Path(report),
+            repo_parent=current.repo_parent,
+            report_path=current.recorded_report,
             matching=matching,
             budget_ms=budget_ms,
             new_deadline=int(now.timestamp()) + budget_ms // 1000,
-            resume_count=resume_count + 1,
-            unit_name=f"{PIPELINE_UNIT_PREFIX}{run.run_id}-r{now.strftime('%H%M%S')}",
+            resume_count=current.resume_count + 1,
+            unit_name=f"{PIPELINE_UNIT_PREFIX}{run_id}-r{now.strftime('%H%M%S')}",
             resumed_from=old_unit if isinstance(old_unit, str) else None,
         ),
         None,
@@ -729,7 +504,7 @@ def _carried_extra(record: HistoryRecord) -> HistoryExtra:
     return carried
 
 
-def _resume_argv(plan: _ResumePlan, run: InflightRun) -> list[str]:
+def _resume_argv(plan: _ResumePlan, run: PipelineRun) -> list[str]:
     argv = [
         "systemd-run",
         "--user",
@@ -762,9 +537,9 @@ def _resume_argv(plan: _ResumePlan, run: InflightRun) -> list[str]:
 
 def _resume_run(
     client: HerdrClient,
-    run: InflightRun,
+    inflight: InflightRun,
     *,
-    raw_state: Mapping[str, object],
+    current: PipelineRun,
     recorded_history: Sequence[HistoryRecord],
     history_path: Path,
     reports_dir: Path,
@@ -774,7 +549,8 @@ def _resume_run(
 ) -> tuple[WatchdogAction | None, str | None]:
     """Try the one allowed resume. Returns (action, reason): `(None, reason)` means not
     eligible and the caller falls through to kill-and-report."""
-    plan, reason = _resume_plan(raw_state, run, recorded_history, now=now)
+    run = inflight.run
+    plan, reason = _resume_plan(current, inflight, recorded_history, now=now)
     if plan is None:
         return None, reason
     try:
@@ -820,19 +596,23 @@ def _resume_run(
                 e,
             )
 
-    state_payload = dict(raw_state)
-    state_payload["deadline_epoch"] = plan.new_deadline
-    state_payload["resume_count"] = plan.resume_count
-    state_payload["resumed_at"] = now.isoformat()
     try:
-        write_state_json(run.state_path, state_payload)
-    except OSError as e:
+        pipeline_state.record_resume(
+            run.state_path,
+            deadline_epoch=plan.new_deadline,
+            resume_count=plan.resume_count,
+            at=now,
+        )
+    except (OSError, ValueError, TypeError) as e:
         log.warning("%s: failed to rewrite state for resume: %s", run.run_id, e)
 
     stage_killed = next(
         (
             s
-            for s in (_stage_from_agent_name(n, run.run_id) for n in killed_agents)
+            for s in (
+                pipeline_state.stage_from_agent_name(n, run.run_id)
+                for n in killed_agents
+            )
             if s is not None
         ),
         None,
@@ -842,13 +622,13 @@ def _resume_run(
         heartbeat_last_line = _heartbeat_last_line(
             heartbeat_log_path(heartbeat_dir, run.run_id)
         )
-        report_path = reports_dir / f"pipeline-{run.run_id}.md"
+        report = pipeline_state.report_path(reports_dir, run.run_id)
         lines = [
             "watchdog_killed: false",
             f"host_rebooted_mid_run: {'true' if host_rebooted else 'false'}",
             "stage_killed: none",
-            f"last_known_stage: {run.current_stage if run.current_stage is not None else 'unknown'}",
-            f"stage_sessions_issue: {run.stage_sessions_issue or 'none'}",
+            f"last_known_stage: {run.passed_stage if run.passed_stage is not None else 'unknown'}",
+            f"stage_sessions_issue: {run.sessions_issue or 'none'}",
             f"deadline_epoch: {plan.new_deadline}",
             f"checked_at: {now.isoformat()}",
             f"killed_agents: {', '.join(sorted(killed_agents)) or 'none'}",
@@ -862,8 +642,8 @@ def _resume_run(
                 "fixed."
             ),
         ]
-        write_terminal_report(
-            report_path,
+        pipeline_state.write_report(
+            report,
             run_id=run.run_id,
             outcome="failed (resume_failed)",
             lines=lines,
@@ -872,14 +652,14 @@ def _resume_run(
         _notify(
             client,
             f"herdr-routines: pipeline {run.run_id} resume failed",
-            body=f"resume launch failed (rc {rc}); see {report_path}",
+            body=f"resume launch failed (rc {rc}); see {report}",
         )
         return (
             WatchdogAction(
                 run_id=run.run_id,
                 killed_agents=tuple(sorted(killed_agents)),
                 stage_killed=stage_killed,
-                report_path=report_path,
+                report_path=report,
                 resumed=False,
             ),
             None,
@@ -888,7 +668,7 @@ def _resume_run(
     _notify(
         client,
         f"herdr-routines: pipeline {run.run_id} stalled, resuming",
-        body=f"resumed from stage {run.current_stage} (unit {plan.unit_name}); "
+        body=f"resumed from stage {run.passed_stage} (unit {plan.unit_name}); "
         f"budget {plan.budget_ms // 1000}s",
     )
     return (
@@ -905,7 +685,7 @@ def _resume_run(
 
 def _reap_stalled_run(
     client: HerdrClient,
-    run: InflightRun,
+    inflight: InflightRun,
     *,
     reports_dir: Path,
     heartbeat_dir: Path,
@@ -915,8 +695,11 @@ def _reap_stalled_run(
 ) -> WatchdogAction | None:
     """One run's share of the sweep: None when it is healthy, spared, or can't be listed
     this cycle; otherwise the action taken."""
-    if not is_stalled(run, now=now, heartbeat_dir=heartbeat_dir, boot_epoch=boot_epoch):
+    if not is_stalled(
+        inflight, now=now, heartbeat_dir=heartbeat_dir, boot_epoch=boot_epoch
+    ):
         return None
+    run = inflight.run
     # Stale heartbeat is only a guess at death. A live unit (e.g. a resumed run, or an
     # orchestrator blocked in a long call) is left alone, quietly: the watchdog fires
     # every 15 min, so a notification would just repeat, and the unit is bounded by
@@ -931,18 +714,23 @@ def _reap_stalled_run(
             else "systemd liveness is unknown",
         )
         return None
-    host_rebooted = _host_rebooted_after_last_state_write(run, boot_epoch=boot_epoch)
+    host_rebooted = host_rebooted_after_state_write(
+        run.state_path, boot_epoch=boot_epoch
+    )
 
     # One automatic resume attempt (issue 068) before the terminal path. A missing
     # history file means no tick-launched run can be identified, so nothing is resumable.
-    raw_state = _read_state_json(run.state_path)
+    # Read again, after the unit check: time passes between the sweep's read and here
+    # (earlier runs in the same sweep close panes and wait for systemd), so the sweep's
+    # copy can be out of date. A linked worktree is not a reason: it is listed once.
+    current = pipeline_state.read_run(run.state_path)
     recorded_history = read_all(history_path) if history_path is not None else []
     resume_reason: str | None = None
-    if raw_state is not None and history_path is not None:
+    if current is not None and history_path is not None:
         resumed_action, resume_reason = _resume_run(
             client,
-            run,
-            raw_state=raw_state,
+            inflight,
+            current=current,
             recorded_history=recorded_history,
             history_path=history_path,
             reports_dir=reports_dir,
@@ -954,7 +742,7 @@ def _reap_stalled_run(
             return resumed_action
         if resume_reason is None:
             return None
-    elif raw_state is not None:
+    elif current is not None:
         resume_reason = "history missing, so no running record for this run"
 
     killed_agents: dict[str, str] = {}
@@ -987,21 +775,24 @@ def _reap_stalled_run(
     heartbeat_last_line = _heartbeat_last_line(
         heartbeat_log_path(heartbeat_dir, run.run_id)
     )
-    report_path = _write_report(
+    report = _write_report(
         reports_dir,
-        run,
+        inflight,
         killed_agents=killed_agents,
         heartbeat_last_line=heartbeat_last_line,
         now=now,
         host_rebooted=host_rebooted,
     )
     if resume_reason is not None:
-        with report_path.open("a") as handle:
+        with report.open("a") as handle:
             handle.write(f"\nresume_fallback_reason: {resume_reason}\n")
     stage_killed = next(
         (
             s
-            for s in (_stage_from_agent_name(n, run.run_id) for n in killed_agents)
+            for s in (
+                pipeline_state.stage_from_agent_name(n, run.run_id)
+                for n in killed_agents
+            )
             if s is not None
         ),
         None,
@@ -1011,26 +802,26 @@ def _reap_stalled_run(
             client,
             f"herdr-routines: pipeline {run.run_id} stalled, worker killed",
             body=f"stage {stage_killed} agent(s) {', '.join(sorted(killed_agents))} "
-            f"killed past deadline; see {report_path}",
+            f"killed past deadline; see {report}",
         )
     elif host_rebooted:
         _notify(
             client,
             f"herdr-routines: pipeline {run.run_id} failed, host rebooted mid-run",
             body=f"host booted after the orchestrator's last state write; "
-            f"failed early instead of waiting the deadline. See {report_path}",
+            f"failed early instead of waiting the deadline. See {report}",
         )
     else:
         _notify(
             client,
             f"herdr-routines: pipeline {run.run_id} stalled, no report",
-            body=f"deadline exceeded, no live worker found; see {report_path}",
+            body=f"deadline exceeded, no live worker found; see {report}",
         )
     return WatchdogAction(
         run_id=run.run_id,
         killed_agents=tuple(sorted(killed_agents)),
         stage_killed=stage_killed,
-        report_path=report_path,
+        report_path=report,
     )
 
 
@@ -1055,11 +846,11 @@ def run_watchdog(
     recorded_deadlines = (
         recorded_pipeline_deadlines(history_path) if history_path is not None else {}
     )
-    for run in find_inflight_runs(worktrees_root, reports_dir, recorded_deadlines):
+    for inflight in find_inflight_runs(worktrees_root, reports_dir, recorded_deadlines):
         try:
             action = _reap_stalled_run(
                 client,
-                run,
+                inflight,
                 reports_dir=reports_dir,
                 heartbeat_dir=heartbeat_dir,
                 now=now,
@@ -1067,7 +858,9 @@ def run_watchdog(
                 history_path=history_path,
             )
         except Exception:  # one run's failure, of any kind, must not abort the sweep
-            log.exception("%s: watchdog failed for this run; continuing", run.run_id)
+            log.exception(
+                "%s: watchdog failed for this run; continuing", inflight.run.run_id
+            )
             continue
         if action is not None:
             actions.append(action)
