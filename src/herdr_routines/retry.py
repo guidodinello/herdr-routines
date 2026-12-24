@@ -8,29 +8,24 @@ the current one on a sleep while the global lock is held.
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Literal
+from typing import Final, Literal
 
 from herdr_routines.config import Job
 from herdr_routines.dispatch_common import Occurrence
 from herdr_routines.history import (
-    NOT_A_RUN_REASONS,
     TERMINAL_STATES,
     TRIGGER_CRON,
     TRIGGER_EVENT,
     HistoryExtra,
     HistoryRecord,
 )
+from herdr_routines.reasons import rule
 from herdr_routines.runner import make_run_id
 from herdr_routines.schedule import Due, ScheduleResult
 
 TICK_INTERVAL_SECONDS = 300
-RETRY_PENDING_REASON = "retry_pending"
-RETRY_DROPPED_REASON = "retry_dropped"
-# Contention says "the retry is still owed", so it must not consume a pending retry.
-# `agent_name_live` is not in NOT_A_RUN_REASONS: unlike the skips that are, it does consume
-# the cron occurrence (`schedule.decide` counts from it).
-CONTENTION_REASONS = NOT_A_RUN_REASONS | {"agent_name_live"}
-
+RETRY_PENDING_REASON: Final = "retry_pending"
+RETRY_DROPPED_REASON: Final = "retry_dropped"
 RetryDecision = Literal["drop", "due", "wait"]
 
 
@@ -88,7 +83,7 @@ def pending_retry(records: list[HistoryRecord]) -> PendingRetry | None:
             record.state == "skipped"
             and reason == RETRY_DROPPED_REASON
             or record.state in TERMINAL_STATES
-            and (not isinstance(reason, str) or reason not in CONTENTION_REASONS)
+            and rule(reason).owed == "nothing"
         ):
             pending = None
     return pending

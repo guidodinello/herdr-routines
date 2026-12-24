@@ -95,6 +95,7 @@ from herdr_routines.pipeline_stages import (
 )
 from herdr_routines.pipeline_state import RunState, write_report
 from herdr_routines.pipeline_watchdog import heartbeat_log_path
+from herdr_routines.reasons import Reason, ReasonText
 from herdr_routines.review_post import (
     REVIEW_FILE_NAME,
     REVIEWED_LABEL,
@@ -178,7 +179,7 @@ class _Abort(Exception):
 
     def __init__(
         self,
-        reason: str,
+        reason: Reason | ReasonText,
         *,
         detail: str | None = None,
         lines: list[str] | None = None,
@@ -201,7 +202,7 @@ class RunOutcome:
 
     outcome: Outcome
     run_id: str
-    reason: str | None = None
+    reason: Reason | ReasonText | None = None
     error: str | None = None
     stage: int | None = None
 
@@ -674,7 +675,7 @@ QUOTA_KILLED_STATUS: Final = "quota_exhausted"
 _StageStatus = AgentStatus | None | Literal["quota_exhausted"]
 
 
-def _settle_outcome(status: _StageStatus) -> tuple[bool, str | None]:
+def _settle_outcome(status: _StageStatus) -> tuple[bool, Reason | None]:
     """Map a settled agent status onto (continue?, reason).
 
     `idle`/`done` is `herdr.SETTLED_AGENT_STATUSES`, the same set `agent_run` treats as
@@ -773,7 +774,7 @@ def _issue_committed_done(state: RunState, runner: Runner) -> tuple[bool, str]:
 # ---------------------------------------------------------------------------
 
 
-def _git_out(state: RunState, runner: Runner, *args: str, what: str) -> str:
+def _git_out(state: RunState, runner: Runner, *args: str, what: Reason) -> str:
     """stdout of `git -C <worktree> <args>`; `_Abort(what)` when git fails."""
     code, stdout, stderr = runner(
         ["git", "-C", str(state.worktree), *args], timeout_s=GIT_TIMEOUT_S
@@ -1852,7 +1853,7 @@ def run_pipeline(
 
     def finish(
         outcome: Outcome,
-        reason: str | None,
+        reason: Reason | ReasonText | None,
         *,
         error: str | None = None,
         stage: int | None = None,
@@ -2087,7 +2088,7 @@ def run_pipeline(
             notify(f"pipeline {run_id}: gate {spec.stage} failed")
             return finish(
                 "failed",
-                f"gate_{spec.stage}_failed",
+                ReasonText(f"gate_{spec.stage}_failed"),
                 stage=spec.stage,
                 lines=[
                     f"gate {spec.stage} failed: {verdict.reason}",
@@ -2107,7 +2108,7 @@ def run_pipeline(
             notify(f"pipeline {run_id}: session layout unverifiable")
             return finish(
                 "failed",
-                f"stage_sessions_invalid_{spec.stage}",
+                ReasonText(f"stage_sessions_invalid_{spec.stage}"),
                 stage=spec.stage,
                 lines=[f"stage_sessions: {issue}"],
             )

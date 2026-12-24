@@ -24,6 +24,7 @@ from typing import Final, Literal, TypedDict, TypeIs, get_args
 from logger import get_logger
 
 from herdr_routines.github import ReviewSelectMode
+from herdr_routines.reasons import Reason, ReasonText
 
 log = get_logger(__name__)
 
@@ -53,24 +54,6 @@ TRIGGER_MANUAL = "manual"
 # strand the operator until the record goes stale. For the same reason they ignore the
 # wait after a quota wall, and they always hear about a wall they hit (issue 105).
 PERSON_TRIGGERS: Final = frozenset({TRIGGER_MANUAL, TRIGGER_REQUEST})
-
-# Terminal-state records that report *contention*, not a finished run (issue 079). They
-# never feed `schedule.decide`: the occurrence they describe is still owed, and is consumed
-# by the terminal record of whichever run actually serves it.
-#   - `collapsed_earlier_occurrences`: occurrences skipped before the one being dispatched.
-#   - `dispatch_in_flight`: a dispatcher lost the job's non-blocking dispatch lock.
-#   - `checkout_busy`: a `workspace: root` dispatch lost its checkout's lock to another job.
-#   - `retry_dropped`: a pending retry lost to the next cron occurrence (issue 088).
-#   - `quota_wait`: a scheduled gated dispatch met the wait after a quota wall (issue 105).
-NOT_A_RUN_REASONS: frozenset[str] = frozenset(
-    {
-        "collapsed_earlier_occurrences",
-        "dispatch_in_flight",
-        "checkout_busy",
-        "retry_dropped",
-        "quota_wait",
-    }
-)
 
 
 def is_history_state(value: object) -> TypeIs[HistoryState]:
@@ -107,36 +90,6 @@ class VerifyRecord(TypedDict):
     reason: str | None
 
 
-# `WorkerFailedReason`: the closed set of `reason` values a fix worker writes when there
-# is no settled run to verify: no agent started, or its prompt failed or met the model's
-# quota wall (issue 084). An agent may still have worked before a failed prompt. A settled
-# agent whose screen shows the wall records `quota_exhausted` too, but is not a
-# `_WorkerFailed`. Defined here, not in tick.py, because tick imports auto_fix and
-# auto_fix must be able to type its consumer set without a cycle; history.py is the
-# write-side schema home for `extra` keys.
-#
-# Producers: the two mirrored worker functions (`_dispatch_event_worker` and
-# `_dispatch_fix_worker`), `dispatch_common._worker_result` (which names how their agent's
-# run ended) and `audit_flow._dispatch_audit_fix` (a worktree it cannot add) are the only
-# `_WorkerFailed` construction sites.
-# Consumers: the `worktree_reuse_not_clean` comparisons in the gated flows and
-# auto_fix._UNCOUNTED_FAILURE_REASONS, which decides whether a `failed` record consumes a
-# PR's retry budget. A new producer reason must widen this Literal deliberately; the
-# value set is closed, so nothing flows in from herdr error codes (those land in
-# `error`, not `reason`).
-WorkerFailedReason = Literal[
-    "clone_failed",
-    "repo_sync_failed",
-    "report_dir_creation_failed",
-    "worktree_reuse_not_clean",
-    "worktree_creation_failed",
-    "agent_start_failed",
-    "agent_not_interactive",
-    "agent_prompt_failed",
-    "quota_exhausted",
-]
-
-
 class HistoryExtra(TypedDict, total=False):
     """Every key a writer puts in a record's `extra`, merged into the JSONL line after
     the core fields. Write-side schema only: a record read back from disk carries
@@ -147,8 +100,8 @@ class HistoryExtra(TypedDict, total=False):
     `ReviewSelectMode` so the write-side schema cannot drift from the validated set.
     """
 
-    # why/where
-    reason: str
+    # why/where. Typed so that a new reason without a rule does not pass the type checker.
+    reason: Reason | ReasonText
     error: str | None
     gate: str
     target: str

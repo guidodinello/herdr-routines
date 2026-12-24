@@ -67,6 +67,7 @@ from herdr_routines.history import (
     read_job,
 )
 from herdr_routines.pipeline_state import branch_in_flight
+from herdr_routines.reasons import Reason, ReasonText
 from herdr_routines.repos import (
     CheckoutBusy,
     ensure_repo,
@@ -100,7 +101,7 @@ def _process_pr_target(
         # `skipped`/`checkout_busy` record under the occurrence's trigger.
         raise
     except (RuntimeError, OSError) as e:
-        reason = (
+        reason: Reason = (
             "clone_failed" if not (job.repo / ".git").exists() else "repo_sync_failed"
         )
         append(
@@ -363,7 +364,7 @@ def _process_pr_target(
 
         agent_name = build_worker_agent_name(job.name, elig_pr.pr.number, run_id)
         outcome_state: Literal["done", "failed"] = "failed"
-        outcome_reason: str | None = None
+        outcome_reason: Reason | ReasonText | None = None
         outcome_error: str | None = None
         outcome_report_path: str | None = None
         outcome_agent_status: AgentStatus | None = None

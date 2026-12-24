@@ -41,6 +41,7 @@ from herdr_routines.history import (
     append,
     default_reports_dir,
 )
+from herdr_routines.reasons import Reason, ReasonText
 from herdr_routines.repos import _ensure_checkout, ensure_repo
 from herdr_routines.review_prompt import review_marker
 from herdr_routines.review_scan import (
@@ -323,7 +324,7 @@ def _review_target_record(
     pane_id: str | None,
     report_path: Path | None,
     verified: bool | None,
-    reason: str | None = None,
+    reason: Reason | ReasonText | None = None,
     error: str | None = None,
 ) -> HistoryRecord:
     """One per-target history record, shaped per issue 055's "History and report". It carries
@@ -420,7 +421,7 @@ def _run_one_target(
     def record(
         state: HistoryState,
         *,
-        reason: str | None = None,
+        reason: Reason | ReasonText | None = None,
         error: str | None = None,
         agent: str | None = None,
         pane_id: str | None = None,
@@ -506,7 +507,7 @@ def _run_one_target(
         )
         return DISPATCHED
     failed_gate = next((r for r in outcome.verify if not r.passed), None)
-    reason = outcome.reason or outcome.state
+    reason = outcome.reason or ReasonText(outcome.state)
     record(
         outcome.state,
         reason=reason,

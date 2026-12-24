@@ -41,10 +41,10 @@ from herdr_routines.history import (
     PERSON_TRIGGERS,
     HistoryExtra,
     HistoryRecord,
-    WorkerFailedReason,
     append,
     read_job,
 )
+from herdr_routines.reasons import Reason, ReasonText
 
 log = get_logger(__name__)
 NotifyKind = Literal["progress", "success", "failure", "finding"]
@@ -64,7 +64,7 @@ class _WorkerFailed:
     met the quota wall before the agent finished (a blocked quota screen included). Why,
     and the pane it had already opened, if any."""
 
-    reason: WorkerFailedReason
+    reason: Reason
     error: str | None
     pane_id: str | None = None
     # Set for `worktree_reuse_not_clean` (issue 070): the dirty checkout the refusal names.
@@ -91,7 +91,7 @@ class _WorkerSettled:
     # read it (the gate then fails closed).
     dispatch_head_sha: str | None = None
     # Why `state` is `failed` (`blocked`, `unsettled_status_*`); None when it is `done`.
-    reason: str | None = None
+    reason: Reason | ReasonText | None = None
     # The quota marker on the settled screen of a `done` worker, for `_quota_verdict`.
     quota_error: str | None = None
     # The model of the second agent, when a quota wall led to one.
@@ -120,7 +120,7 @@ class _VerifyWorker(Protocol):
 
 
 # The reason recorded for an agent with no settled run to verify, by how it ended.
-_WORKER_FAILED_REASONS: Final[Mapping[AgentEndKind, WorkerFailedReason]] = {
+_WORKER_FAILED_REASONS: Final[Mapping[AgentEndKind, Reason]] = {
     "no_pane": "agent_start_failed",
     "start_failed": "agent_start_failed",
     "not_ready": "agent_not_interactive",

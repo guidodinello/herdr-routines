@@ -19,10 +19,12 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import Final
 
 from herdr_routines.config import Job, VerifyGate
 from herdr_routines.gates import GateVerdict
 from herdr_routines.github import Comment, GhClient, TrustedAuthors
+from herdr_routines.reasons import Reason, ReasonText
 
 log = logging.getLogger(__name__)
 
@@ -32,9 +34,9 @@ CODE_REVIEW_HEADER = "### Code review"
 
 # Gate reasons. A review target's record carries these as its `error` (its `reason` is
 # `verify_failed:review_posted`), the strings its post-condition used before it was a gate.
-REASON_TARGET_UNDECLARED = "target_undeclared"
-REASON_VERIFICATION_FAILED = "review_verification_failed"
-REASON_NOT_POSTED = "review_not_posted"
+REASON_TARGET_UNDECLARED: Final = "target_undeclared"
+REASON_VERIFICATION_FAILED: Final = "review_verification_failed"
+REASON_NOT_POSTED: Final = "review_not_posted"
 
 # `Target: <owner>/<repo>#<n>` on a line of its own, the shape `build_review_prompt` emits.
 _TARGET_RE = re.compile(
@@ -93,7 +95,7 @@ class VerifyContext:
 class VerifyResult:
     gate: VerifyGate
     passed: bool
-    reason: str | None
+    reason: Reason | ReasonText | None
 
 
 def parse_declared_target(text: str) -> VerifyTarget | None:
@@ -106,7 +108,7 @@ def parse_declared_target(text: str) -> VerifyTarget | None:
     return targets.pop() if len(targets) == 1 else None
 
 
-def _fail(reason: str) -> GateVerdict:
+def _fail(reason: Reason | ReasonText) -> GateVerdict:
     return GateVerdict(passed=False, reason=reason)
 
 
@@ -161,9 +163,9 @@ def review_posted(ctx: VerifyContext) -> GateVerdict:
     return _fail(REASON_NOT_POSTED)
 
 
-REASON_LEFT_UNCOMMITTED = "worker_left_uncommitted_changes"
-REASON_PUSHED_NOTHING = "worker_pushed_nothing"
-REASON_WORKER_UNVERIFIED = "worker_verification_failed"
+REASON_LEFT_UNCOMMITTED: Final = "worker_left_uncommitted_changes"
+REASON_PUSHED_NOTHING: Final = "worker_pushed_nothing"
+REASON_WORKER_UNVERIFIED: Final = "worker_verification_failed"
 _GIT_STATUS_TIMEOUT_S = 15
 
 
@@ -319,6 +321,8 @@ def run_verify_gates(
             verdict = VERIFY_GATES[name](ctx)
         except Exception as e:  # noqa: BLE001 — a gate that blows up has not passed
             log.warning("%s: verify gate %s raised: %s", ctx.job.name, name, e)
-            verdict = _fail(f"gate_error: {e}")
-        results.append(VerifyResult(name, verdict.passed, verdict.reason))
+            verdict = _fail(ReasonText(f"gate_error: {e}"))
+        # `_fail` above is where a gate's fixed reasons are checked against `Reason`.
+        reason = ReasonText(verdict.reason) if verdict.reason else None
+        results.append(VerifyResult(name, verdict.passed, reason))
     return tuple(results)

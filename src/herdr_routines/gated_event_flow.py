@@ -69,6 +69,7 @@ from herdr_routines.history import (
     default_reports_dir,
     read_job,
 )
+from herdr_routines.reasons import Reason, ReasonText
 from herdr_routines.repos import (
     CheckoutBusy,
     ensure_repo,
@@ -174,7 +175,7 @@ def _process_event_target(
         # `skipped`/`checkout_busy` record under the occurrence's trigger.
         raise
     except (RuntimeError, OSError) as e:
-        reason = (
+        reason: Reason = (
             "clone_failed" if not (job.repo / ".git").exists() else "repo_sync_failed"
         )
         append(
@@ -563,7 +564,7 @@ def _process_event_target(
             continue
 
         outcome_state: Literal["done", "failed"] = "failed"
-        outcome_reason: str | None = None
+        outcome_reason: Reason | ReasonText | None = None
         outcome_error: str | None = None
         outcome_report_path: str | None = None
         outcome_agent_status: AgentStatus | None = None

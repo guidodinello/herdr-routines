@@ -32,6 +32,7 @@ from herdr_routines.herdr import (
     opencode_session_create_args,
 )
 from herdr_routines.history import default_reports_dir
+from herdr_routines.reasons import Reason, ReasonText
 from herdr_routines.repos import CheckoutBusy, ensure_repo
 from herdr_routines.review_post import (
     PENDING_REVIEW_LABEL,
@@ -139,7 +140,7 @@ class TargetPlacement:
 class RunOutcome:
     state: RunState  # see docs/plan-v1.md §4
     run_id: str
-    reason: str | None = None
+    reason: Reason | ReasonText | None = None
     error: str | None = None
     agent_name: str | None = None
     pane_id: str | None = None
@@ -585,11 +586,11 @@ def execute_run(
         )
     failed_gate = next((r for r in verify_results if not r.passed), None)
     if failed_gate is not None:
-        # Not retryable (verify_failed:* is outside VALID_RETRY_REASONS): a retry could
+        # Not retryable (`reasons.retryable` holds no verify_failed:*): a retry could
         # post a second review, the same duplicate-side-effect risk as issue 032.
         return RunOutcome(
             state="failed",
-            reason=f"verify_failed:{failed_gate.gate}",
+            reason=ReasonText(f"verify_failed:{failed_gate.gate}"),
             session_id=session_id,
             nudged=nudged,
             resigned_commits=resigned_commits,

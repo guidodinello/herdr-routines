@@ -32,35 +32,13 @@ from herdr_routines.github import (
     PullRequest,
     TrustedAuthors,
 )
-from herdr_routines.history import HistoryState, WorkerFailedReason, read_job
+from herdr_routines.history import read_job
+from herdr_routines.reasons import uses_fix_attempt, uses_review_attempt
 from herdr_routines.runner_seam import BoundedRunner as Runner
 
 log = logging.getLogger(__name__)
 
 TIMEOUT_EXIT_CODE = 124
-
-# Only count real fix attempts toward the retry budget — skipped records the tick
-# appends each time a PR exceeds max_attempts must not increment the counter,
-# otherwise a fixed-then-broken PR is permanently abandoned (review finding F).
-_COUNTABLE_STATES = frozenset({"done", "failed"})
-# A `failed` record with one of these reasons spends no attempt: the refusal to reuse a
-# dirty worktree (issue 070) and a model quota wall (issue 105) must not walk a PR or an
-# event to max_attempts_exceeded. A dirty-worktree refusal written as `failed` by older
-# code stops counting too. Walls from before issue 105 were not recorded as such, so the
-# attempts already spent on them stay spent.
-_UNCOUNTED_FAILURE_REASONS: frozenset[WorkerFailedReason] = frozenset(
-    {"worktree_reuse_not_clean", "quota_exhausted"}
-)
-
-
-def _is_countable_attempt(state: HistoryState, extra: object) -> bool:
-    if state not in _COUNTABLE_STATES:
-        return False
-    return not (
-        state == "failed"
-        and isinstance(extra, dict)
-        and extra.get("reason") in _UNCOUNTED_FAILURE_REASONS
-    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -246,9 +224,9 @@ def attempt_count_for_pr(history_path: Path, job_name: str, pr_number: int) -> i
     count = 0
     for r in records:
         if (
-            _is_countable_attempt(r.state, r.extra)
-            and r.extra
+            r.extra
             and r.extra.get("pr_number") == pr_number
+            and uses_fix_attempt(r.state, r.extra.get("reason"))
         ):
             count += 1
     return count
@@ -376,46 +354,9 @@ def build_review_agent_name(job_name: str, target_key: str, run_id: str) -> str:
     return f"{prefix}-{tail}"
 
 
-# Failure reasons that still consume a review target's budget: the agent got the prompt and
-# ran to settle (or to a state we cannot tell from it), so a review may well have landed — an
-# unread or missing marker, a report the agent skipped after posting, a post that failed
-# without GitHub's answer (`review_post_failed`), or an unusable review file from an agent
-# that may have posted by itself (`review_file_invalid`). Re-dispatching would risk a
-# duplicate review. Every other failure happens before anything could be posted and must not
-# burn the target's only attempt: worktree, agent start/prompt, quota, and
-# `review_post_not_attempted` (code could not read the PR, so it never sent the review).
-# `review_not_posted` / `review_verification_failed` are the reasons the review-only dispatch
-# recorded (issue 055); they stay counted for the history already on disk.
-_REVIEW_COUNTABLE_FAILURES = frozenset(
-    {
-        "review_not_posted",
-        "review_verification_failed",
-        "verify_failed:review_posted",
-        "review_file_invalid",
-        "review_post_failed",
-        "no_report",
-        "blocked",
-    }
-)
-_REVIEW_COUNTABLE_PREFIXES = ("unsettled_status_",)
-
-
-def _review_attempt_consumed(state: HistoryState, reason: object) -> bool:
-    if state in ("done", "interrupted_unknown"):
-        return True
-    return (
-        state == "failed"
-        and isinstance(reason, str)
-        and (
-            reason in _REVIEW_COUNTABLE_FAILURES
-            or reason.startswith(_REVIEW_COUNTABLE_PREFIXES)
-        )
-    )
-
-
 def attempt_count_for_target(history_path: Path, job_name: str, target_key: str) -> int:
     """Count prior review attempts for this job+target_key: ``done`` records, plus failed
-    ones whose agent actually ran (``_REVIEW_COUNTABLE_FAILURES``) and runs that ended
+    ones whose agent actually ran (`reasons.uses_review_attempt`) and runs that ended
     ``interrupted_unknown``. Sibling of ``attempt_count_for_pr``, keyed on the full
     ``owner/repo#N`` so ``#7`` in one repo is independent of ``#7`` in another. Skips and
     pre-agent infra failures must not consume budget — with the default budget of 1, a
@@ -425,7 +366,7 @@ def attempt_count_for_target(history_path: Path, job_name: str, target_key: str)
     for r in records:
         if not r.extra or r.extra.get("target_key") != target_key:
             continue
-        if _review_attempt_consumed(r.state, r.extra.get("reason")):
+        if uses_review_attempt(r.state, r.extra.get("reason")):
             count += 1
     return count
 
@@ -993,9 +934,9 @@ def attempt_count_for_event(history_path: Path, job_name: str, event_id: str) ->
     count = 0
     for r in records:
         if (
-            _is_countable_attempt(r.state, r.extra)
-            and r.extra
+            r.extra
             and r.extra.get("event_id") == event_id
+            and uses_fix_attempt(r.state, r.extra.get("reason"))
         ):
             count += 1
     return count

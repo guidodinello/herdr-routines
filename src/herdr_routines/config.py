@@ -114,43 +114,6 @@ TargetSelector = Literal["oldest_unreviewed_pr", "my_open_prs"]
 # `max_targets_per_run` above 1, and `select:` / `include_auto_branches:` configure them.
 MULTI_TARGET_SELECTORS: frozenset[TargetSelector] = frozenset({"my_open_prs"})
 
-# Closed set of known terminal RunOutcome.reason values eligible for retry.
-# Derived from runner.py + tick.py failure sites. Unknown strings in retry_on
-# raise `config_file.ConfigError` to catch typos and drift as new reasons are added.
-VALID_RETRY_REASONS = frozenset(
-    {
-        "agent_start_failed",
-        "agent_not_interactive",
-        "pane_creation_failed",
-        "clone_failed",
-        "repo_sync_failed",
-        "agent_prompt_failed",
-        "tmp_full",
-        "report_dir_creation_failed",
-        "blocked",
-        "no_report",
-        "quota_exhausted",
-        # Note: `interrupted_unknown` and `unsettled_status_unknown` are excluded —
-        # they are emitted with state="interrupted_unknown", not "failed", so a
-        # tick-scheduled retry (which requires a `failed` record) cannot match them.
-    }
-)
-
-# The safe default whitelist: every reason produced before an agent starts. An agent that
-# already ran could have side effects (a review posted, a PR pushed), so post-agent reasons
-# are opt-in only. Sorted at the point of use for a stable config value.
-PRE_AGENT_RETRY_REASONS = frozenset(
-    {
-        "clone_failed",
-        "repo_sync_failed",
-        "pane_creation_failed",
-        "agent_start_failed",
-        "report_dir_creation_failed",
-    }
-)
-# Retries happen on later ticks, so one extra attempt is a low-cost default.
-DEFAULT_RETRY_ATTEMPTS = 1
-
 # A pipeline job's fixed catch_up_minutes. NOT 0: `schedule.decide()`'s grace window is a
 # strict `late <= grace`, and tick only samples every 5 minutes and evaluates jobs
 # sequentially under one lock — a job listed after a slow gated job (e.g. babysit-prs
