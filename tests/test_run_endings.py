@@ -553,6 +553,28 @@ def test_a_lock_that_fails_to_release_after_a_done_run_adds_nothing(
     ]
 
 
+def test_a_lock_that_fails_to_release_after_a_busy_checkout_loses_no_occurrence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config, history_path = _daily_routine(tmp_path, monkeypatch)
+    _fail_lock_releases(monkeypatch)
+    client = FakeClient()
+
+    def busy(*args: Any, **kwargs: Any) -> Any:
+        raise CheckoutBusy("held by another dispatch")
+
+    with monkeypatch.context() as first_pass:
+        patch_dispatch(first_pass, "execute_run", busy)
+        run_tick(config, history_path, client=client, now=CRON_AT)  # type: ignore[arg-type]
+    assert client.notifications == []
+
+    run_tick(config, history_path, client=client, now=CRON_AT + TICK_INTERVAL)  # type: ignore[arg-type]
+
+    name = config.jobs[0].name
+    states = _states(read_job(history_path, name))
+    assert states == ["registered", "running", "skipped", "running", "done"]
+
+
 def test_a_pipeline_launch_stays_open_when_the_lock_then_fails_to_release(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

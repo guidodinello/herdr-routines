@@ -508,8 +508,8 @@ def _dispatch_fix_worker(
     # Create report dir
     try:
         report_path.parent.mkdir(parents=True, exist_ok=True)
-        # A run served again has the same run_id: a report here is an earlier pass's.
-        # Set aside, not deleted: only `prune` removes reports, this file included.
+        # A run served again has the same run_id: a report here is an earlier pass's. The
+        # last one is kept for a person to read, until `prune` deletes it by age.
         if report_path.exists():
             report_path.replace(report_path.with_suffix(".earlier.md"))
     except OSError as e:

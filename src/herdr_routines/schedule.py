@@ -295,8 +295,8 @@ def is_progress(record: HistoryRecord) -> bool:
 
 def open_run(records: Sequence[HistoryRecord]) -> HistoryRecord | None:
     """The latest `running` record whose run has not written its own ending since, however
-    old. An ending before it is an earlier pass's: a run that a busy checkout ended is served
-    again under the same run_id.
+    old. An ending before it is an earlier pass's: a cron run that a busy checkout ended is
+    served again under the same run_id.
 
     A row about one PR, target or event reports progress and does not end the run: it has a
     `pr_number`, or an `event_id` and no `trigger`. A polled event run of a gated job writes
