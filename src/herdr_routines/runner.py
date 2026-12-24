@@ -302,8 +302,8 @@ def execute_run(
         if placement is None:
             ensure_repo(job)
     except CheckoutBusy:
-        # Contention with another dispatch, not a run failure (issue 079): the callers in
-        # tick.py turn this into a `skipped`/`checkout_busy` record rather than a failure.
+        # Contention with another dispatch, not a run failure (issue 079). The tick puts the
+        # run off (`skipped`/`checkout_busy`); a routine's fallback ends as `quota_exhausted`.
         raise
     except (RuntimeError, OSError) as e:
         return RunOutcome(
