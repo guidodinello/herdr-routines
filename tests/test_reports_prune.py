@@ -28,7 +28,6 @@ from herdr_routines.history import (
 )
 from herdr_routines.reports_prune import (
     PruneResult,
-    protected_paths,
     prune_reports,
     prune_rolled_history,
 )
@@ -36,6 +35,12 @@ from herdr_routines.tick import run_tick
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 NOW = datetime(2026, 9, 28, 5, 15, 15, tzinfo=UTC)
+
+
+@pytest.fixture(autouse=True)
+def _hermetic_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`prune reports` reads `~/.herdr/worktrees`; never the developer's own."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
 
 
 def _write(path: Path, text: str = "x", *, age_days: float = 0) -> Path:
@@ -48,21 +53,16 @@ def _write(path: Path, text: str = "x", *, age_days: float = 0) -> Path:
     return path
 
 
-def _plant_pipeline_state(
-    reports_dir: Path,
-    run_id: str,
-    *,
-    report_path: str | None = None,
-    age_days: float = 0,
-) -> Path:
-    """A `state.json` of the shape `ps.scan_pipeline_runs` reads. With *report_path* the run
-    records where its final report is going to land (and it has not landed yet, so the run
-    reads as in progress); without one, ps falls back to the two naming conventions and
-    still resolves to a not-yet-written report as long as neither exists."""
-    raw: dict[str, Any] = {"run_id": run_id, "current_stage": 3}
-    if report_path is not None:
-        raw["artifact_paths"] = {"report": report_path}
-    return _write(reports_dir / "state.json", json.dumps(raw), age_days=age_days)
+def _worktrees_root() -> Path:
+    return Path.home() / ".herdr" / "worktrees" / "herdr-routines"
+
+
+def _plant_run_worktree(dir_run_id: str, *, state: str = "{}") -> Path:
+    """A pipeline run's shared worktree, holding its `state.json`."""
+    worktree = _worktrees_root() / f"auto-pipeline-{dir_run_id}"
+    worktree.mkdir(parents=True)
+    (worktree / "state.json").write_text(state)
+    return worktree
 
 
 # -- prune reports ------------------------------------------------------------
@@ -107,75 +107,72 @@ def test_prune_reports_deletes_only_expired(tmp_path: Path) -> None:
     assert dry.exists()
 
 
-def test_prune_reports_protects_inflight_pipeline_run(tmp_path: Path) -> None:
-    """Acceptance 13: the reports and `state.json` of an in-flight pipeline run survive a
-    prune however old they are. Deleting that `state.json` would make `ps` drop the row
-    entirely and let `pick_feature` re-pick the same issue; deleting the report would make
-    `pipeline_watchdog` read a finished run as stalled again.
-
-    The in-flight predicate is reused from `ps` rather than reinvented: a run is in flight
-    exactly while its final report has not been written yet. Run A exercises the awkward
-    case where report files do exist but `state.json` points its final report somewhere
-    else, so ps still calls the run in flight — its report files are protected too, not just
-    its state. Run C is the same shape but *finished* (its report is where the convention
-    says it will be), and its files are collectable: protecting those as well is what would
-    make the reports dir grow without bound, which is what the command is for.
-    """
+def test_prune_reports_keeps_a_runs_report_as_long_as_its_worktree(
+    tmp_path: Path,
+) -> None:
+    """A report gone while the worktree stays would make the watchdog read the finished
+    run as unfinished and write a false "failed" report for it."""
     reports = tmp_path / "reports"
     reports.mkdir()
-    reported_elsewhere = str(tmp_path / "not-here-yet" / "pipeline-runA.md")
-    state_a = _plant_pipeline_state(
-        reports, "runA", report_path=reported_elsewhere, age_days=300
-    )
-    a_pipeline = _write(reports / "pipeline-runA.md", age_days=300)
-    a_plain = _write(reports / "runA.md", age_days=300)
+    run_id = "20260101T050000Z"
+    report = _write(reports / f"pipeline-{run_id}.md", age_days=300)
+    worktree = _plant_run_worktree(run_id.lower(), state=json.dumps({"run_id": run_id}))
+
+    result = prune_reports(reports, older_than_days=90)
+
+    assert result.protected == (report,)
+    assert report.exists()
+
+    (worktree / "state.json").unlink()
+    worktree.rmdir()
+    assert prune_reports(reports, older_than_days=90).removed == (report,)
+
+
+@pytest.mark.parametrize("lowercase", [False, True], ids=["as_is", "lowercased_dir"])
+def test_prune_reports_protects_every_file_of_an_unfinished_run(
+    tmp_path: Path, lowercase: bool
+) -> None:
+    """Even when its `state.json` cannot be parsed."""
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    run_id = "20260101T050000Z"
+    _plant_run_worktree(run_id.lower() if lowercase else run_id, state="{not json")
+    tail = _write(reports / f"nightly-pipeline-{run_id}.tail.txt", age_days=300)
     expired = _write(reports / "a-20200101T000000Z.md", age_days=300)
 
     result = prune_reports(reports, older_than_days=90)
 
-    assert set(result.protected) == {state_a, a_pipeline, a_plain}
-    assert state_a.exists(), "in-flight state.json must survive"
-    assert a_pipeline.exists() and a_plain.exists(), "in-flight reports must survive"
-    assert set(result.removed) == {expired}
-    assert not expired.exists()
-
-    # A run whose report has not been written at all protects its state.json alone.
-    inflight = tmp_path / "inflight"
-    inflight.mkdir()
-    state_d = _plant_pipeline_state(inflight, "runD", age_days=300)
-    d_result = prune_reports(inflight, older_than_days=90)
-    assert d_result.protected == (state_d,)
-    assert d_result.removed == ()
-    assert state_d.exists()
-
-    # A finished run's report is collectable, state.json included.
-    done = tmp_path / "done"
-    done.mkdir()
-    state_c = _plant_pipeline_state(done, "runC", age_days=300)
-    c_report = _write(done / "pipeline-runC.md", age_days=300)
-    c_result = prune_reports(done, older_than_days=90)
-    assert c_result.protected == ()
-    assert set(c_result.removed) == {state_c, c_report}
-    assert not c_report.exists()
+    assert result.protected == (tail,)
+    assert result.removed == (expired,)
 
 
-def test_protected_paths_covers_ps_scan_dirs(tmp_path: Path) -> None:
-    """The protected set covers the same candidates `ps._resolve_report_path` and
-    `pipeline_watchdog._candidate_report_paths` consult — beside the state file and beside its
-    parent — so a `state.json` dropped beside history.jsonl rather than under reports/ still
-    protects its run (ps would still find that run, so prune must spare it too)."""
-    state_dir = tmp_path / "state"
-    reports = state_dir / "reports"
-    reports.mkdir(parents=True)
-    strayed = _plant_pipeline_state(state_dir, "runE", age_days=300)
+@pytest.mark.parametrize("unreadable", ["worktrees_root", "state_json"])
+def test_prune_reports_removes_nothing_when_runs_cannot_be_listed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unreadable: str
+) -> None:
+    """Fails closed: not knowing which runs exist must not read as "none"."""
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    worktree = _plant_run_worktree("20260101T050000Z")
+    old = _write(reports / "pipeline-20260101T050000Z.md", age_days=300)
+    target = (
+        _worktrees_root() if unreadable == "worktrees_root" else worktree / "state.json"
+    )
+    method = "iterdir" if unreadable == "worktrees_root" else "stat"
+    real = getattr(Path, method)
 
-    protected = protected_paths([reports, state_dir])
-    assert strayed in protected
-    assert state_dir / "pipeline-runE.md" in protected
-    assert tmp_path / "pipeline-runE.md" in protected
-    assert state_dir / "runE.md" in protected
-    # Scanned out of reach, so nothing is known about the run and nothing is protected.
-    assert protected_paths([reports]) == set()
+    def denied(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self == target:
+            raise PermissionError(13, "Permission denied")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, method, denied)
+
+    with pytest.raises(PermissionError):
+        prune_reports(reports, older_than_days=90)
+
+    monkeypatch.undo()
+    assert old.exists()
 
 
 def test_prune_reports_survives_per_entry_error(

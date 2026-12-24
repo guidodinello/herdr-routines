@@ -8,7 +8,7 @@ import json
 import os
 import re
 import subprocess
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -950,12 +950,14 @@ def _resume_candidate(
     repo_parent: str | None | object = _DEFAULT_REPO_PARENT,
     resume_count: int = 0,
     with_history: bool = True,
+    launch_extra: dict[str, Any] | None = None,
+    closed: bool = False,
 ) -> ResumeFixture:
     """A stalled run that is otherwise resume-eligible: unit inactive (autouse), stale
     heartbeat, tick's recorded deadline + `running` record on file, `repo_parent` and
     `artifact_paths.report` in state.json. Everything eligibility needs except good
-    fortune. `repo_parent=None` (or "") and `with_history=False` are the knobs the
-    ineligible-cases test turns."""
+    fortune. `repo_parent=None` (or ""), `with_history=False` and `closed=True` (tick
+    already wrote a terminal record) are the knobs the ineligible-cases test turns."""
     worktrees_root = tmp_path / "worktrees"
     reports_dir = tmp_path / "reports"
     heartbeat_dir = tmp_path / "tmp"
@@ -986,7 +988,14 @@ def _resume_candidate(
     )
     if with_history:
         history_path.parent.mkdir(parents=True, exist_ok=True)
-        append(history_path, _launch_record(deadline_epoch=recorded_deadline))
+        record = _launch_record(deadline_epoch=recorded_deadline)
+        record = replace(record, extra={**(record.extra or {}), **(launch_extra or {})})
+        append(history_path, record)
+        if closed:
+            append(
+                history_path,
+                HistoryRecord(ts=NOW, job=JOB, state="failed", run_id=record.run_id),
+            )
     state_path = pipeline_watchdog.pipeline_state_json_path(worktrees_root, RUN_ID)
     assert state_path is not None
     return ResumeFixture(
@@ -1152,6 +1161,35 @@ def test_run_watchdog_resumes_a_stalled_run_once(
     assert _argv_value(argv, "--deadline-epoch") == str(fx.new_deadline)
     assert _argv_value(argv, "--agent-name")
     assert _argv_value(argv, "--wait-timeout-ms") == str(fx.budget_ms)
+    # A launch record written before markers were recorded: the launcher's defaults.
+    assert "--failure-marker" not in argv
+
+
+def test_run_watchdog_resume_keeps_the_launch_records_job_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    carried = {
+        "trigger": "manual",
+        "attempt": 2,
+        "failure_markers": ["out of credits"],
+    }
+    fx = _resume_candidate(tmp_path, launch_extra=carried)
+    launched = _patch_launch(monkeypatch, [])
+
+    run_watchdog(
+        client=FakeWatchdogClient(),  # type: ignore[arg-type]
+        worktrees_root=fx.worktrees_root,
+        reports_dir=fx.reports_dir,
+        heartbeat_dir=fx.heartbeat_dir,
+        history_path=fx.history_path,
+        now=NOW,
+        boot_epoch=0,
+    )
+
+    extra = read_all(fx.history_path)[-1].extra or {}
+    assert {key: extra.get(key) for key in carried} == carried
+    (argv,) = launched
+    assert _argv_value(argv, "--failure-marker") == "out of credits"
 
 
 @pytest.mark.parametrize(
@@ -1173,6 +1211,11 @@ def test_run_watchdog_resumes_a_stalled_run_once(
             {"budget_seconds": 0},
             "budget",
             id="budget_non_positive",
+        ),
+        pytest.param(
+            {"closed": True},
+            "terminal record",
+            id="already_closed",
         ),
     ],
 )

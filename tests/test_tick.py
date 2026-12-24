@@ -11,6 +11,8 @@ from typing import Any
 
 import pytest
 
+from herdr_routines import pipeline_watchdog
+from herdr_routines import tick as tick_module
 from herdr_routines.auto_fix import attempt_count_for_pr
 from herdr_routines.config import (
     PIPELINE_CATCH_UP_MINUTES,
@@ -19,6 +21,7 @@ from herdr_routines.config import (
     RoutinesConfig,
 )
 from herdr_routines.dispatch_common import (
+    Occurrence,
     _is_job_agent,
     _live_agent_exists,
     _reap_agents_of_rebooted_run,
@@ -28,6 +31,8 @@ from herdr_routines.dispatch_common import (
 )
 from herdr_routines.herdr import HerdrCliError, PromptWatchdogKilled
 from herdr_routines.history import (
+    TRIGGER_MANUAL,
+    HistoryExtra,
     HistoryRecord,
     append,
     read_job,
@@ -35,7 +40,9 @@ from herdr_routines.history import (
     rolled_path,
 )
 from herdr_routines.pipeline_flow import _classify_pipeline_outcome
-from herdr_routines.tick import _process_pipeline_job, run_tick
+from herdr_routines.runner import make_run_id
+from herdr_routines.self_update import pipeline_run_open
+from herdr_routines.tick import DispatchOutcome, _process_pipeline_job, run_tick
 from tests.dispatch_modules import patch_dispatch
 
 
@@ -1966,31 +1973,245 @@ def test_pipeline_done_report_trusted_when_state_json_absent(
     assert outcome.summaries == ("nightly-pipeline: done",)
 
 
-def test_pipeline_fails_fast_on_host_reboot_before_deadline(
+# -- a pipeline run across a host reboot (issue 107) ----------------------------------
+
+_REAL_STAGE_SESSIONS = {
+    "1": "ses_a1b2c3d4e5f6a1b2c3d4e5f6a1",
+    "2": "ses_b1b2c3d4e5f6a1b2c3d4e5f6b2",
+    "3": "ses_c1b2c3d4e5f6a1b2c3d4e5f6c3",
+}
+
+
+class RebootPipelineClient(FakePipelineClient):
+    """Adds the pane lookups the watchdog makes; no agent survived the reboot."""
+
+    def pipeline_agent_panes(self, run_id: str) -> dict[str, str]:
+        return {}
+
+    def live_pipeline_agent_panes(self, run_id: str) -> dict[str, str]:
+        return {}
+
+
+class _RebootedHost:
+    """A dispatched pipeline run on a host that went down for `outage` and came back 5
+    minutes ago. Real `run_tick` and `run_watchdog`; only herdr, systemd and the boot
+    time are faked."""
+
+    def __init__(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        outage: timedelta = timedelta(minutes=30),
+        manual: bool = False,
+        resume_count: int = 0,
+        **job_overrides: Any,
+    ) -> None:
+        monkeypatch.setenv("HERDR_PLUGIN_STATE_DIR", str(tmp_path / "state"))
+        self._monkeypatch = monkeypatch
+        self.history = tmp_path / "state" / "history.jsonl"
+        self.reports = tmp_path / "state" / "reports"
+        self.job = make_pipeline_job(tmp_path, **job_overrides)
+        (self.job.repo / ".git").mkdir(parents=True, exist_ok=True)
+        self.config = RoutinesConfig(jobs=(self.job,))
+        self.client = RebootPipelineClient()
+        self.launches: list[list[str]] = []
+        self.resumes: list[list[str]] = []
+        self.now = datetime.now(UTC).replace(microsecond=0)
+        self.boot = self.now - timedelta(minutes=5)
+        self._heartbeats = tmp_path / "heartbeats"
+        # Where `_isolate_pipeline_worktrees_root` points the tick.
+        self._worktrees = tmp_path / "home" / ".herdr" / "worktrees" / "herdr-routines"
+
+        def launch(argv: list[str], **_kwargs: Any) -> tuple[int, str, str]:
+            self.launches.append(argv)
+            return 0, "", ""
+
+        def resume(argv: list[str], **_kwargs: Any) -> tuple[int, str, str]:
+            self.resumes.append(argv)
+            return 0, "", ""
+
+        patch_dispatch(monkeypatch, "launch_pipeline", launch)
+        patch_dispatch(monkeypatch, "system_boot_epoch", self.boot.timestamp)
+        monkeypatch.setattr(pipeline_watchdog, "launch_resume", resume)
+        self.unit_is_active(False)  # it died with the host
+
+        last_state_write = self.boot - outage
+        launched_at = last_state_write - timedelta(minutes=15)
+        self.tick(launched_at - timedelta(minutes=1))  # registers the job
+        if manual:
+            self.manual_run(launched_at)
+        else:
+            self.tick(launched_at)
+        running = next(
+            r for r in read_job(self.history, self.job.name) if r.state == "running"
+        )
+        assert running.run_id is not None
+        self.run_id = running.run_id
+        self.bare_run_id = running.run_id.removeprefix(f"{self.job.name}-")
+
+        # What `pipeline-prepare` writes, where it writes it (the shared worktree).
+        worktree = self._worktrees / f"auto-pipeline-{self.bare_run_id}"
+        worktree.mkdir(parents=True)
+        state_path = worktree / "state.json"
+        state_path.write_text(
+            json.dumps(
+                {
+                    "run_id": self.bare_run_id,
+                    "current_stage": 3,
+                    "deadline_epoch": int(
+                        (launched_at + timedelta(hours=7)).timestamp()
+                    ),
+                    "repo_parent": str(self.job.repo),
+                    "resume_count": resume_count,
+                    "artifact_paths": {"report": str(self._report_path())},
+                    "stage_sessions": _REAL_STAGE_SESSIONS,
+                }
+            )
+        )
+        os.utime(state_path, (last_state_write.timestamp(),) * 2)
+
+    def _report_path(self) -> Path:
+        return self.reports / f"pipeline-{self.bare_run_id}.md"
+
+    def unit_is_active(self, active: bool) -> None:
+        patch_dispatch(self._monkeypatch, "pipeline_unit_active", lambda run_id: active)
+        self._monkeypatch.setattr(
+            pipeline_watchdog, "pipeline_unit_active", lambda run_id: active
+        )
+
+    def tick(self, at: datetime) -> tuple[str, ...]:
+        return run_tick(self.config, self.history, client=self.client, now=at).summaries  # type: ignore[arg-type]
+
+    def watchdog(self, at: datetime) -> list[bool]:
+        """One sweep; `resumed` of each action it took."""
+        actions = pipeline_watchdog.run_watchdog(
+            client=self.client,  # type: ignore[arg-type]
+            worktrees_root=self._worktrees,
+            reports_dir=self.reports,
+            heartbeat_dir=self._heartbeats,
+            history_path=self.history,
+            now=at,
+            boot_epoch=self.boot.timestamp(),
+        )
+        return [action.resumed for action in actions]
+
+    def manual_run(self, at: datetime) -> DispatchOutcome:
+        return tick_module.dispatch_manual_occurrence(
+            self.job,
+            self.history,
+            Occurrence(
+                make_run_id(self.job.name, at), HistoryExtra(trigger=TRIGGER_MANUAL)
+            ),
+            client=self.client,  # type: ignore[arg-type]
+            now=at,
+        )
+
+    def finish_ok(self) -> None:
+        self.reports.mkdir(parents=True, exist_ok=True)
+        self._report_path().write_text("## Outcome: ok\n")
+
+    def records(self) -> list[tuple[str, str | None, object]]:
+        return [
+            (r.state, r.run_id, (r.extra or {}).get("reason"))
+            for r in read_job(self.history, self.job.name)
+        ]
+
+
+@pytest.mark.parametrize(
+    "outage",
+    [timedelta(minutes=30), timedelta(hours=10)],
+    ids=["short_outage", "past_stale_deadline"],
+)
+@pytest.mark.parametrize("order", ["tick_first", "watchdog_first"])
+def test_reboot_gives_the_same_history_whichever_timer_fires_first(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    order: str,
+    outage: timedelta,
+) -> None:
+    host = _RebootedHost(tmp_path, monkeypatch, outage=outage)
+
+    if order == "tick_first":
+        assert host.tick(host.now) == (f"nightly-pipeline: in flight ({host.run_id})",)
+    assert host.watchdog(host.now + timedelta(seconds=1)) == [True]
+    host.unit_is_active(True)
+
+    # While the resumed run is live, self-update waits and a manual run is refused.
+    later = host.now + timedelta(minutes=10)
+    assert host.tick(later) == ("nightly-pipeline: skipped (already running)",)
+    assert pipeline_run_open(host.config, host.history) == "nightly-pipeline"
+    launched = len(host.launches)
+    assert host.manual_run(later).refusal == "already_running"
+    assert len(host.launches) == launched
+
+    host.finish_ok()
+    assert host.tick(host.now + timedelta(minutes=15)) == ("nightly-pipeline: done",)
+
+    assert host.records() == [
+        ("registered", None, None),
+        ("running", host.run_id, None),
+        ("running", host.run_id, None),
+        ("skipped", None, "already_running"),
+        ("done", host.run_id, None),
+    ]
+    assert len(host.resumes) == 1
+    assert [t for t, _, _ in host.client.notifications if "failed" in t] == []
+
+
+def test_reboot_the_watchdog_gives_up_on_is_recorded_from_its_report(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """No report, deadline hours away — but the host booted after the orchestrator's
-    last state.json write, so tick fails the run now instead of 'in flight'."""
-    config, client, history_path, bare_run_id, wt = _dispatch_pipeline_and_get_run_id(
-        tmp_path, monkeypatch
-    )
-    now = datetime.now(UTC).replace(microsecond=0)
-    _write_state_json(
-        wt,
-        bare_run_id,
-        {"1": "ses_a1b2c3d4e5f6a1b2c3d4e5f6a1"},
-        mtime=now.timestamp() - 1800,
-    )
-    patch_dispatch(monkeypatch, "system_boot_epoch", lambda: now.timestamp() - 300)
+    host = _RebootedHost(tmp_path, monkeypatch, resume_count=1)
 
-    outcome = run_tick(
-        config, history_path, client=client, now=now + timedelta(minutes=3)
+    assert host.tick(host.now) == (f"nightly-pipeline: in flight ({host.run_id})",)
+    assert host.watchdog(host.now + timedelta(seconds=1)) == [False]
+    assert host.tick(host.now + timedelta(minutes=5)) == (
+        "nightly-pipeline: failed (watchdog_killed)",
     )
-    assert outcome.summaries == ("nightly-pipeline: failed (host_rebooted)",)
-    assert outcome.any_job_failed is True
-    last = read_job(history_path, "nightly-pipeline")[-1]
-    assert last.state == "failed"
-    assert last.extra is not None and last.extra["reason"] == "host_rebooted"
+
+    assert [r for r in host.records() if r[0] == "failed"] == [
+        ("failed", host.run_id, "watchdog_killed")
+    ]
+    assert host.resumes == []
+
+
+def test_reboot_without_a_watchdog_ends_as_no_report_and_is_never_resumed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The stale deadline stays as the backstop, held for an hour after boot so the
+    watchdog gets to act first."""
+    host = _RebootedHost(tmp_path, monkeypatch, outage=timedelta(hours=10))
+
+    assert host.tick(host.boot + timedelta(minutes=59)) == (
+        f"nightly-pipeline: in flight ({host.run_id})",
+    )
+    assert host.tick(host.boot + timedelta(minutes=61)) == (
+        "nightly-pipeline: failed (no_report)",
+    )
+    assert host.watchdog(host.boot + timedelta(minutes=62)) == [False]
+    assert host.resumes == []
+
+
+def test_reboot_resumes_a_manual_run_with_its_markers_and_trigger(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    markers = ("out of credits", "rate limit reached")
+    host = _RebootedHost(tmp_path, monkeypatch, manual=True, failure_markers=markers)
+
+    assert host.watchdog(host.now) == [True]
+    (argv,) = host.resumes
+    assert [argv[i + 1] for i, a in enumerate(argv) if a == "--failure-marker"] == list(
+        markers
+    )
+    host.unit_is_active(True)
+
+    host.finish_ok()
+    done_at = host.now + timedelta(minutes=15)
+    assert host.tick(done_at) == ("nightly-pipeline: done",)
+    # The resumed run is still a manual one, so it did not use up a cron occurrence.
+    (summary,) = host.tick(done_at + timedelta(seconds=1))
+    assert summary.startswith("nightly-pipeline: dispatched")
 
 
 def test_pipeline_skipped_while_agent_live(
