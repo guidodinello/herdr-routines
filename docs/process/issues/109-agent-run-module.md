@@ -1,7 +1,7 @@
 ---
 id: "109"
 title: "One module that runs an agent in a pane"
-status: in-progress
+status: done
 priority: medium
 area: runner
 ---
@@ -49,3 +49,10 @@ ignored. Multi-target runs keep their recorded rule of one attempt and no fallba
   would also need a pane that stays open until the stage's gate has passed, a heartbeat hook, a
   provider error read from the session export, a fallback without markers and its own `stage_*`
   reasons. Five behaviour changes, listed in the PR. `fallback_model` follows in the second PR.
+- **2026-12-24**: second PR, done. Gated and audit jobs now take `fallback_model`
+  (`run_agent_with_fallback`, [failure-reaping](../../failure-reaping.md) §11), and `validate` warns
+  where it can never act. Both agents share the job's one `timeout_ms`, so the run limit, the tick
+  budget and what the systemd unit must allow stay as they were. `telegram_spawn` keeps its own
+  start: it needs the branch and path of the worktree it creates for its reply, renames on a name
+  collision instead of closing the holder, and deliberately does not wait for readiness, so
+  `start_agent` would remove no code there.
