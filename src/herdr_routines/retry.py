@@ -109,12 +109,14 @@ def pending_retry(records: list[HistoryRecord]) -> PendingRetry | None:
 def dispatched_occurrence(records: list[HistoryRecord], run_id: str) -> Occurrence:
     """Rebuild, from its history, the occurrence a later tick is reconciling.
 
-    The launch is the *first* `running` record of the run: a watchdog resume appends a
-    later one under the same `run_id`, which copies `trigger` and `attempt` only from
-    issue 107 on. A record with no `trigger` predates issue 075 and was started by
-    cron."""
-    launch = next(r for r in records if r.state == "running" and r.run_id == run_id)
-    extra = launch.extra or {}
+    The launch is the latest `running` record of the run that has a `trigger`, since `run
+    --run-id` can reuse the `run_id` of an older run. A watchdog resume appends one too,
+    which copies `trigger` and `attempt` only from issue 107 on. A run with no `trigger` at
+    all predates issue 075 and was started by cron."""
+    launches = [
+        r.extra or {} for r in records if r.state == "running" and r.run_id == run_id
+    ]
+    extra = next((e for e in reversed(launches) if "trigger" in e), launches[0])
     trigger = extra.get("trigger")
     occurrence_extra = HistoryExtra(
         trigger=trigger if isinstance(trigger, str) else TRIGGER_CRON

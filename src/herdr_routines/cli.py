@@ -913,8 +913,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
     now = datetime.now(UTC)
 
-    # A resumed pipeline run (`--run-id`) keeps the launch-only relaunch path: its history
-    # run_id already has a terminal record, so a new `running` one would never be reconciled.
+    # A resumed pipeline run (`--run-id`) keeps the launch-only relaunch path: it writes no
+    # `running` record, so a run that had ended stays ended for the tick.
     if job.kind == "pipeline" and (args.dry_run or args.run_id):
         return _cmd_run_pipeline(job, args, now=now)
 

@@ -33,6 +33,7 @@ from herdr_routines.history import (
     VerifyRecord,
     append,
 )
+from herdr_routines.repos import CheckoutBusy
 from herdr_routines.routine_targets_flow import (
     _run_routine_targets,
 )
@@ -187,14 +188,23 @@ def _run_routine(
             facts=_with_retry_meta(occ, _outcome_extra(outcome, target=target))
         )
         run_id = run.occurrence.run_id
-        outcome = execute_run(
-            replace(job, model=job.fallback_model),
-            client,
-            run_id=run_id,
-            trusted_review_authors=trusted_review_authors,
-            gh=gh,
-            target=target,
-        )
+        try:
+            outcome = execute_run(
+                replace(job, model=job.fallback_model),
+                client,
+                run_id=run_id,
+                trusted_review_authors=trusted_review_authors,
+                gh=gh,
+                target=target,
+            )
+        except CheckoutBusy as e:
+            # Not put off, as a first attempt is: that one has used up the occurrence.
+            outcome = RunOutcome(
+                state="failed",
+                run_id=run_id,
+                reason="quota_exhausted",
+                error=f"fallback_model={job.fallback_model} did not start: {e}",
+            )
 
     # Terminal record for this attempt. A tick-scheduled retry carries its attempt index
     # in the occurrence; a first run records zeros.

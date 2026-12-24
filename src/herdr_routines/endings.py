@@ -6,9 +6,9 @@ message leaves this module.
 
 A failure that lasts is told once while it lasts: the quota wall of a gated job, and its
 repository or GitHub out of reach, are told by the first run that meets one, then once a
-day, until another run of the job finishes. So is what keeps raising in one. So is an
-event poll's outage, until a poll that answered is recorded: one that finds an event and
-whose dispatch is skipped records nothing. A run a person asked for always tells.
+day, until another run of the job finishes. So is what keeps raising in one, and an event
+poll's outage, until a poll that answered is recorded. A run a person asked for always
+tells.
 
 `Run.end` closes a run. `Run.progress` reports on one PR, target or event of a run and
 `Run.fall_back` hands a run to another model, so neither closes it. What never became a
@@ -523,14 +523,14 @@ def pass_over(
         )
 
 
-def _has_ended(records: list[HistoryRecord], run_id: str) -> bool:
-    """Whether the run wrote its ending. A row that leaves the occurrence owed is none:
-    the run is served again under the same run_id."""
+def _has_ended(records: list[HistoryRecord], run_id: str, *, since: datetime) -> bool:
+    """Whether the run wrote its ending at or after `since`. An older one is an earlier
+    pass's: a cron run that a busy checkout ended is served again under the same run_id."""
     return any(
         r.run_id == run_id
+        and r.ts >= since
         and r.state in TERMINAL_STATES
         and not is_progress(r)
-        and rule((r.extra or {}).get("reason")).owed != "occurrence"
         for r in records
     )
 
@@ -581,7 +581,7 @@ def _record_unexpected(
     if job.kind == "pipeline" and run and run.run_id and run.run_id in (own, held):
         log.warning("%s: leaving run %s open: its unit ends it", job.name, run.run_id)
         return False
-    if held is None and own is not None and _has_ended(records, own):
+    if held is None and own is not None and _has_ended(records, own, since=now):
         log.warning("%s: run %s had already ended", job.name, own)
         return False
 

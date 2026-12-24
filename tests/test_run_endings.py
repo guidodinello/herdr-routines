@@ -8,6 +8,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +23,13 @@ from herdr_routines.auto_fix import (
 from herdr_routines.cli import main
 from herdr_routines.config import GateCheck, Job, RoutinesConfig
 from herdr_routines.herdr import HerdrCliError
-from herdr_routines.history import TERMINAL_STATES, HistoryRecord, append, read_job
+from herdr_routines.history import (
+    TERMINAL_STATES,
+    HistoryExtra,
+    HistoryRecord,
+    append,
+    read_job,
+)
 from herdr_routines.reasons import retried_by_default
 from herdr_routines.repos import CheckoutBusy
 from herdr_routines.schedule import open_run
@@ -546,6 +553,28 @@ def test_a_lock_that_fails_to_release_after_a_done_run_adds_nothing(
     ]
 
 
+def test_a_lock_that_fails_to_release_after_a_busy_checkout_loses_no_occurrence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config, history_path = _daily_routine(tmp_path, monkeypatch)
+    _fail_lock_releases(monkeypatch)
+    client = FakeClient()
+
+    def busy(*args: Any, **kwargs: Any) -> Any:
+        raise CheckoutBusy("held by another dispatch")
+
+    with monkeypatch.context() as first_pass:
+        patch_dispatch(first_pass, "execute_run", busy)
+        run_tick(config, history_path, client=client, now=CRON_AT)  # type: ignore[arg-type]
+    assert client.notifications == []
+
+    run_tick(config, history_path, client=client, now=CRON_AT + TICK_INTERVAL)  # type: ignore[arg-type]
+
+    name = config.jobs[0].name
+    states = _states(read_job(history_path, name))
+    assert states == ["registered", "running", "skipped", "running", "done"]
+
+
 def test_a_pipeline_launch_stays_open_when_the_lock_then_fails_to_release(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -599,6 +628,96 @@ def test_a_stale_run_is_told_when_the_tick_closes_it(
     assert (last.state, last.run_id) == ("interrupted_unknown", "lost")
     assert client.notifications == [
         (f"herdr-routines: {name} failed", "stale_running_record", "request")
+    ]
+
+
+def test_a_run_served_again_and_then_killed_is_closed_and_told(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A busy checkout ended its first pass; the second one has the same run_id."""
+    config, history_path = _daily_routine(tmp_path, monkeypatch)
+    name = config.jobs[0].name
+    row = partial(HistoryRecord, job=name, run_id="lost")
+    busy = HistoryExtra(reason="checkout_busy", trigger="cron")
+    append(history_path, row(ts=CRON_AT, state="running"))
+    append(history_path, row(ts=CRON_AT, state="skipped", extra=busy))
+    append(history_path, row(ts=CRON_AT + TICK_INTERVAL, state="running"))
+    client = FakeClient()
+
+    run_tick(config, history_path, client=client, now=PAST_THE_DEADLINE)  # type: ignore[arg-type]
+
+    last = read_job(history_path, name)[-1]
+    assert (last.state, last.run_id) == ("interrupted_unknown", "lost")
+    assert [body for _, body, _ in client.notifications] == ["stale_running_record"]
+
+
+def test_a_killed_rerun_of_an_old_run_is_closed_as_what_started_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`run --run-id` can name a run that cron started and that has ended."""
+    config, history_path = _daily_routine(tmp_path, monkeypatch)
+    name = config.jobs[0].name
+    run_tick(config, history_path, client=FakeClient(), now=CRON_AT)  # type: ignore[arg-type]
+    rerun = HistoryRecord(
+        ts=CRON_AT + TICK_INTERVAL,
+        job=name,
+        state="running",
+        run_id=read_job(history_path, name)[-1].run_id,
+        extra=HistoryExtra(trigger="manual"),
+    )
+    append(history_path, rerun)
+
+    run_tick(config, history_path, client=FakeClient(), now=PAST_THE_DEADLINE)  # type: ignore[arg-type]
+
+    last = read_job(history_path, name)[-1]
+    assert (last.state, last.run_id) == ("interrupted_unknown", rerun.run_id)
+    assert (last.extra or {})["trigger"] == "manual"
+
+
+def test_a_fallback_that_finds_the_checkout_busy_ends_its_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The first attempt has used up the occurrence, so the fallback is not put off: the
+    run failed on the quota wall."""
+    config, history_path = _daily_routine(
+        tmp_path,
+        monkeypatch,
+        agent_kind="opencode",
+        model="primary-model",
+        fallback_model="fallback-model",
+        retry_attempts=1,
+        retry_on=("quota_exhausted",),
+    )
+    name = config.jobs[0].name
+    syncs = iter([False, True])
+
+    def busy_the_second_time(job: Job) -> Path:
+        if next(syncs):
+            raise CheckoutBusy("held by another dispatch")
+        return job.repo
+
+    _patch_ensure_repo(monkeypatch, busy_the_second_time)
+    client = FakeClient(settle_status="idle", quota_exhausted_for_model="primary-model")
+
+    run_tick(config, history_path, client=client, now=CRON_AT)  # type: ignore[arg-type]
+
+    records = read_job(history_path, name)
+    assert _states(records) == [
+        "registered",
+        "running",
+        "failed",
+        "running",
+        "failed",
+        "scheduled",
+    ]
+    fallback = records[4]
+    assert open_run(records) is None
+    assert fallback.run_id == records[3].run_id
+    assert (fallback.extra or {})["reason"] == "quota_exhausted"
+    assert "held by another dispatch" in str((fallback.extra or {})["error"])
+    assert (records[5].extra or {})["retry_of"] == fallback.run_id
+    assert client.notifications == [
+        (f"herdr-routines: {name} failed", "quota_exhausted", "request")
     ]
 
 
