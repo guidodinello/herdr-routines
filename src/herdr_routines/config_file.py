@@ -15,8 +15,10 @@ Supports two config layouts:
 import re
 import warnings
 from collections.abc import Callable, Mapping
+from dataclasses import MISSING, fields, replace
+from functools import partial
 from pathlib import Path
-from typing import Final, NamedTuple, TypeGuard, get_args
+from typing import Final, Literal, TypeGuard, get_args, get_origin, get_type_hints
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
@@ -28,6 +30,7 @@ from herdr_routines.config import (
     DEFAULT_REPORTS_MAX_AGE_DAYS,
     DEFAULT_TMP_DIR,
     DEFAULT_TRUSTED_REVIEW_AUTHORS,
+    JOB_KEY,
     MODEL_SELECTABLE_KINDS,
     MULTI_TARGET_SELECTORS,
     NAME_RE,
@@ -38,11 +41,12 @@ from herdr_routines.config import (
     GateCheck,
     GateCheckKind,
     GithubEventMatch,
+    IgnoredBecause,
+    IgnoredKey,
     Job,
+    JobKey,
     JobKind,
     JobTarget,
-    NotifyPolicy,
-    OnMissed,
     Retention,
     RoutinesConfig,
     SpawnAlias,
@@ -51,6 +55,7 @@ from herdr_routines.config import (
     TmpHygieneConfig,
     VerifyGate,
     WorkspaceMode,
+    WrittenKind,
     default_repos_dir,
     is_private_chat_id,
     split_provider_model,
@@ -58,6 +63,7 @@ from herdr_routines.config import (
 from herdr_routines.github import ReviewSelectMode
 from herdr_routines.reasons import retried_by_default, retryable
 from herdr_routines.review_prompt import build_review_prompt
+from herdr_routines.schedule import event_trigger_for
 
 log = get_logger(__name__)
 
@@ -77,15 +83,13 @@ def _check_model_form(model: str, agent_kind: object) -> str | None:
 
 
 VALID_WORKSPACE_MODES: frozenset[WorkspaceMode] = frozenset(get_args(WorkspaceMode))
-VALID_ON_MISSED: frozenset[OnMissed] = frozenset(get_args(OnMissed))
-VALID_NOTIFY_POLICIES: frozenset[NotifyPolicy] = frozenset(get_args(NotifyPolicy))
 VALID_JOB_KINDS: frozenset[JobKind] = frozenset(get_args(JobKind))
 
 # `kind: review` (issue 055) is accepted in a job file as config sugar (issue 076): it loads
 # as a `kind: routine` job with `pick: my_open_prs`, `verify: [review_posted]`, the engine
 # review prompt and `max_targets_per_run = max_workers_per_tick`, so no `Job` ever has it.
-REVIEW_SUGAR_KIND = "review"
-ACCEPTED_KIND_VALUES = VALID_JOB_KINDS | {REVIEW_SUGAR_KIND}
+REVIEW_SUGAR_KIND: Final = "review"
+ACCEPTED_KIND_VALUES: frozenset[WrittenKind] = VALID_JOB_KINDS | {REVIEW_SUGAR_KIND}
 VALID_VERIFY_GATES: frozenset[VerifyGate] = frozenset(get_args(VerifyGate))
 # Gates the gated fix-worker path (issues 070, 078) always runs itself. They need a
 # worktree, a dispatch-time head, the threads the worker was given, or a gh probe of the
@@ -97,24 +101,6 @@ FIX_WORKER_VERIFY_GATES: frozenset[VerifyGate] = frozenset(
 VALID_TARGET_SELECTORS: frozenset[TargetSelector] = frozenset(get_args(TargetSelector))
 
 VALID_REVIEW_SELECT: frozenset[str] = frozenset(get_args(ReviewSelectMode))
-
-_DEFAULTS_ALLOWED_KEYS = frozenset(
-    {
-        "agent_kind",
-        "workspace",
-        "timeout_ms",
-        "start_timeout_ms",
-        "catch_up_minutes",
-        "timezone",
-        "on_missed",
-        "failure_markers",
-        "fallback_model",
-        "tmp_hygiene",
-        "notify_policy",
-        "verify",
-        "pick",
-    }
-)
 
 _JOB_REQUIRED_KEYS = frozenset({"name"})
 _RETENTION_ALLOWED_KEYS = frozenset(
@@ -146,51 +132,6 @@ _SPAWN_ALIAS_ALLOWED_KEYS = frozenset(
 )
 
 
-_JOB_ALLOWED_KEYS = (
-    _JOB_REQUIRED_KEYS
-    | _DEFAULTS_ALLOWED_KEYS
-    | frozenset(
-        {
-            "enabled",
-            "base",
-            "model",
-            "prompt",
-            "checks",
-            "target",
-            "max_workers_per_tick",
-            "max_targets_per_run",
-            "max_attempts_per_target",
-            "repo",
-            "repository",
-            "kind",
-            "prompt_file",
-            "deadline_ms",
-            "tmp_hygiene",
-            "retry_attempts",
-            "retry_on",
-            # kind: audit (issue 057). Deliberately NOT in _DEFAULTS_ALLOWED_KEYS:
-            # an audit's identity (which skill/command) and its budget are per-job.
-            "audit",
-            "max_findings_per_dispatch",
-            "ledger_retention_days",
-            "adopt_baseline",
-            "fix_prompt",
-            # `pick: my_open_prs` / kind: review (issues 055, 076). Deliberately NOT in
-            # _DEFAULTS_ALLOWED_KEYS: what a review job watches is per-job identity, not a
-            # shared default.
-            "select",
-            "include_auto_branches",
-            # Labels that make `pick: oldest_unreviewed_pr` skip a PR (issue 101).
-            # Deliberately NOT in _DEFAULTS_ALLOWED_KEYS: which labels are exempt is that
-            # job's identity, and the key only makes sense with one specific pick.
-            "pick_skip_labels",
-            # Triggers (issue 075): `cron:` is shorthand for `trigger: {cron: ...}`. Exactly
-            # one of the two is required (`_build_trigger`); neither is a defaults key.
-            "cron",
-            "trigger",
-        }
-    )
-)
 VALID_TARGETS: frozenset[JobTarget] = frozenset(get_args(JobTarget))
 
 # Closed set of `github_event` query strings (issue 014, spec v2 §1). A poll-based
@@ -203,45 +144,15 @@ VALID_GITHUB_EVENT_QUERIES = frozenset({"prs:labels", "issues:opened", "ci:faile
 # callers beyond the labelled-PR case yet. Closing it here keeps config pure.
 VALID_GITHUB_EVENT_MATCH_KEYS = frozenset({"label", "branch", "author"})
 
-_JOB_DEFAULTS = {
-    "enabled": True,
-    "agent_kind": "claude",
-    "workspace": "worktree",
-    "base": "main",
-    "model": None,
-    "repo": None,
-    "prompt": "",
-    "timeout_ms": 1_800_000,
-    "start_timeout_ms": 120_000,
-    "catch_up_minutes": 120,
-    "timezone": "UTC",
-    "on_missed": "log",
-    "notify_policy": "terminal",
-    "failure_markers": None,
-    "fallback_model": None,
-    "checks": None,
-    "target": None,
-    "max_workers_per_tick": 3,
-    "max_targets_per_run": 1,
-    "max_attempts_per_target": 3,
-    "repository": None,
-    "kind": "routine",
-    "prompt_file": None,
-    "deadline_ms": None,
-    "tmp_hygiene": None,
-    "verify": None,
-    "pick": None,
-    # kind: audit (issue 057). None for every other kind.
-    "audit": None,
-    "max_findings_per_dispatch": 10,
-    "ledger_retention_days": 90,
-    "adopt_baseline": True,
-    "fix_prompt": "",
-    # `pick: my_open_prs` (issues 055, 076). None for every other job.
-    "select": None,
-    "include_auto_branches": False,
-    # `pick: oldest_unreviewed_pr` (issue 101). Empty for every other job.
-    "pick_skip_labels": (),
+_JOB_KEYS: Final[Mapping[str, JobKey]] = {
+    f.name: f.metadata[JOB_KEY] for f in fields(Job) if JOB_KEY in f.metadata
+}
+# The one key that is not a field: `cron: X` is shorthand for `trigger: {cron: X}`.
+_TRIGGER_KEY = "trigger"
+_JOB_FILE_KEYS: Final = frozenset(_JOB_KEYS) | {_TRIGGER_KEY}
+_SHARED_KEYS: Final = frozenset(name for name, key in _JOB_KEYS.items() if key.shared)
+_FIELD_DEFAULTS: Final[Mapping[str, object]] = {
+    f.name: f.default for f in fields(Job) if f.default is not MISSING
 }
 
 
@@ -313,7 +224,7 @@ def _load_config_file(path: Path) -> RoutinesConfig:
     raw_defaults = raw.get("defaults") or {}
     if not isinstance(raw_defaults, dict):
         raise ConfigError("'defaults' must be a mapping")
-    unknown_defaults = set(raw_defaults) - _DEFAULTS_ALLOWED_KEYS
+    unknown_defaults = set(raw_defaults) - _SHARED_KEYS
     if unknown_defaults:
         raise ConfigError(
             f"unknown key(s) under 'defaults': {sorted(unknown_defaults)}"
@@ -525,7 +436,7 @@ def _load_yaml_or_error(path: Path, *, kind: str) -> dict[str, object]:
 def _validate_defaults_keys(raw: Mapping[str, object], path: Path) -> None:
     """Reject unknown keys in ``defaults.yaml`` (same contract as the legacy top-level
     ``defaults:`` block)."""
-    unknown = set(raw) - _DEFAULTS_ALLOWED_KEYS
+    unknown = set(raw) - _SHARED_KEYS
     if unknown:
         raise ConfigError(f"{path}: unknown key(s): {sorted(unknown)}")
 
@@ -862,46 +773,107 @@ def _is_choice[T: str](value: object, choices: frozenset[T]) -> TypeGuard[T]:
     return isinstance(value, str) and value in choices
 
 
-def _int_field(
-    source: Mapping[str, object], key: str, label: str, *, positive: bool
-) -> int:
-    value = source[key]
-    if (
-        not isinstance(value, int)
-        or isinstance(value, bool)
-        or (value <= 0 if positive else value < 0)
-    ):
-        article = "a positive" if positive else "a non-negative"
+def _read_int(key: str, minimum: int, value: object, label: str) -> int:
+    if not isinstance(value, int) or isinstance(value, bool) or value < minimum:
+        article = "a positive" if minimum > 0 else "a non-negative"
         raise ConfigError(f"{label}: '{key}' must be {article} integer")
     return value
 
 
-def _bool_field(source: Mapping[str, object], key: str, label: str) -> bool:
-    value = source[key]
+def _read_bool(key: str, value: object, label: str) -> bool:
     if not isinstance(value, bool):
         raise ConfigError(f"{label}: '{key}' must be a boolean")
     return value
 
 
+def _read_str(key: str, value: object, label: str) -> str:
+    if not isinstance(value, str):
+        raise ConfigError(f"{label}: '{key}' must be a string")
+    return value
+
+
+def _read_choice(key: str, choices: frozenset[str], value: object, label: str) -> str:
+    if not _is_choice(value, choices):
+        raise ConfigError(f"{label}: '{key}' must be one of {sorted(choices)}")
+    return value
+
+
+type _Reader = Callable[[object, str], object]  # (value, label) -> the checked value
+
+
+def _plain_reader(name: str, hint: object) -> _Reader:
+    """The reader a plain key's annotation picks."""
+    if hint is bool:
+        return partial(_read_bool, name)
+    if hint is int:
+        return partial(_read_int, name, _JOB_KEYS[name].minimum)
+    if hint is str:
+        return partial(_read_str, name)
+    if get_origin(hint) is Literal:
+        return partial(_read_choice, name, frozenset(get_args(hint)))
+    raise TypeError(
+        f"Job.{name} is a plain key of type {hint!r}, which has no reader: "
+        "declare it resolved"
+    )
+
+
+_JOB_HINTS = get_type_hints(Job)
+_PLAIN_READERS: Final[Mapping[str, _Reader]] = {
+    name: _plain_reader(name, _JOB_HINTS[name])
+    for name, key in _JOB_KEYS.items()
+    if not key.resolved
+}
+
+
+def _draft_job(
+    merged: Mapping[str, object],
+    written_kind: WrittenKind,
+    label: str,
+    *,
+    name: str,
+    cron: str | None,
+    repo: Path,
+) -> Job:
+    """A `Job` holding the plain keys, for `_build_job` to complete. A key `merged` does
+    not give keeps the field's default.
+
+    The values are set on the new instance one by one: each reader follows its field's
+    annotation, which mypy cannot see through a loop over the declarations. Passing them
+    to the constructor as a dict would need `Any`, which `src/` does not allow."""
+    draft = Job(name=name, cron=cron, repo=repo)
+    for plain, read in _PLAIN_READERS.items():
+        key = _JOB_KEYS[plain]
+        unchecked = (
+            key.unchecked_elsewhere
+            and key.kinds is not None
+            and written_kind not in key.kinds
+        )
+        if plain in merged and not unchecked:
+            object.__setattr__(draft, plain, read(merged[plain], label))
+    return draft
+
+
+def _reject_refused(
+    raw_job: Mapping[str, object], written_kind: WrittenKind, label: str
+) -> None:
+    """Reject the keys the job's own file sets that its kind cannot take. A value
+    inherited from `defaults.yaml` is never refused: it is shared with other kinds."""
+    for name, key in _JOB_KEYS.items():
+        if name in raw_job and written_kind in key.refused:
+            raise ConfigError(f"{label}: '{name}' {key.refused[written_kind]}")
+
+
 def _build_repo(
     merged: Mapping[str, object],
-    raw_job: Mapping[str, object],
     label: str,
     name: str,
     review_sugar: bool,
 ) -> tuple[Path, str | None]:
     """Resolve `(repo, repository)`: the checkout path and the URL it is cloned from."""
-    repo_raw = merged["repo"]
-    repository = merged["repository"]
+    repo_raw = merged.get("repo")
+    repository = merged.get("repository")
 
     if review_sugar:
-        for not_applicable in ("repo", "repository", "workspace", "checks"):
-            if not_applicable in raw_job:
-                raise ConfigError(
-                    f"{label}: '{not_applicable}' is not applicable to kind: review "
-                    "(the job has no single checkout or gate; per-repo checkouts are "
-                    "discovered at tick time)"
-                )
         # Overload is safe only because `execute_run` skips `ensure_repo` for a run that
         # has a per-target placement (issue 076): `repo` is just the base dir per-repo
         # checkouts land under, `<base>/<owner>/<repo>`.
@@ -939,7 +911,7 @@ def _build_models(
     agent_kind: object,
 ) -> tuple[str | None, str | None, str | None]:
     """Resolve `(model, fallback_model, ignored_fallback_model)`."""
-    model = merged["model"]
+    model = merged.get("model")
     if model is not None and not isinstance(model, str):
         raise ConfigError(f"{label}: 'model' must be a string or null")
     if model is not None and agent_kind not in MODEL_SELECTABLE_KINDS:
@@ -950,7 +922,7 @@ def _build_models(
     if model is not None and (bad := _check_model_form(model, agent_kind)):
         raise ConfigError(f"{label}: 'model': {bad}")
 
-    fallback_model = merged["fallback_model"]
+    fallback_model = merged.get("fallback_model")
     if fallback_model is not None and not isinstance(fallback_model, str):
         raise ConfigError(f"{label}: 'fallback_model' must be a string or null")
     ignored_fallback_model: str | None = None
@@ -977,7 +949,7 @@ def _build_models(
 def _build_prompt(
     merged: Mapping[str, object], label: str, name: str, review_sugar: bool
 ) -> str | None:
-    prompt = merged["prompt"]
+    prompt = merged.get("prompt", "")
     if not isinstance(prompt, str):
         raise ConfigError(f"{label}: 'prompt' must be a string")
     # An empty prompt is "not set"; whitespace-only stays a string (readers differ).
@@ -996,7 +968,7 @@ def _build_prompt(
 def _build_failure_markers(
     merged: Mapping[str, object], label: str
 ) -> tuple[str, ...] | None:
-    failure_markers_raw = merged["failure_markers"]
+    failure_markers_raw = merged.get("failure_markers")
     failure_markers: tuple[str, ...] | None = None
     if failure_markers_raw is not None:
         if not isinstance(failure_markers_raw, list) or not all(
@@ -1145,36 +1117,24 @@ def _resolve_trigger_event(
     return trigger_event
 
 
-class _AuditFields(NamedTuple):
-    audit: AuditSpec | None
-    max_findings_per_dispatch: int
-    ledger_retention_days: int
-    adopt_baseline: bool
-
-
 # kind: audit (issue 057 Phase A)
 #
 # An audit is a report-diff gate: it schedules an audit skill/command, parses the
 # resulting findings manifest, and diffs against a ledger. Unlike a gated job its
 # "gate" is the diff, not a checks list, and it always targets base.
-def _build_audit_fields(
-    merged: Mapping[str, object], raw_job: Mapping[str, object], label: str
-) -> _AuditFields:
-    if merged["workspace"] != "worktree":
+def _build_audit(
+    merged: Mapping[str, object], workspace: WorkspaceMode, label: str
+) -> AuditSpec:
+    if workspace != "worktree":
         raise ConfigError(
             f"{label}: 'workspace' must be 'worktree' for kind: audit "
             "(the fix worker edits source; an audit never runs in a live checkout)"
         )
-    target_raw_for_audit = merged.get("target")
-    if target_raw_for_audit is not None and target_raw_for_audit != "base":
+    target_raw = merged.get("target")
+    if target_raw is not None and target_raw != "base":
         raise ConfigError(f"{label}: 'target' must be 'base' for kind: audit")
-    if "max_workers_per_tick" in raw_job:
-        raise ConfigError(
-            f"{label}: 'max_workers_per_tick' is not applicable to kind: audit "
-            "(use 'max_findings_per_dispatch')"
-        )
 
-    audit_raw = merged["audit"]
+    audit_raw = merged.get("audit")
     if audit_raw is None:
         raise ConfigError(f"{label}: kind: audit requires an 'audit' mapping")
     if not isinstance(audit_raw, dict):
@@ -1203,37 +1163,7 @@ def _build_audit_fields(
         or audit_timeout <= 0
     ):
         raise ConfigError(f"{label}: 'audit.timeout_ms' must be a positive integer")
-    return _AuditFields(
-        audit=AuditSpec(
-            skill=audit_skill, command=audit_command, timeout_ms=audit_timeout
-        ),
-        max_findings_per_dispatch=_int_field(
-            merged, "max_findings_per_dispatch", label, positive=True
-        ),
-        ledger_retention_days=_int_field(
-            merged, "ledger_retention_days", label, positive=True
-        ),
-        adopt_baseline=_bool_field(merged, "adopt_baseline", label),
-    )
-
-
-def _inert_audit_fields(
-    merged: Mapping[str, object], raw_job: Mapping[str, object], label: str
-) -> _AuditFields:
-    if "audit" in raw_job:
-        raise ConfigError(f"{label}: 'audit' requires kind: audit")
-    # Inert outside kind: audit, so a malformed inherited value is not an error: store
-    # the default.
-    return _AuditFields(
-        audit=None,
-        max_findings_per_dispatch=_int_field(
-            _JOB_DEFAULTS, "max_findings_per_dispatch", label, positive=True
-        ),
-        ledger_retention_days=_int_field(
-            _JOB_DEFAULTS, "ledger_retention_days", label, positive=True
-        ),
-        adopt_baseline=_bool_field(_JOB_DEFAULTS, "adopt_baseline", label),
-    )
+    return AuditSpec(skill=audit_skill, command=audit_command, timeout_ms=audit_timeout)
 
 
 def _build_review_select(
@@ -1263,7 +1193,10 @@ def _build_review_select(
                     f"{label}: 'select[{si}]' must be one of {sorted(VALID_REVIEW_SELECT)}"
                 )
         select = tuple(select_raw)
-        include_auto_branches = _bool_field(merged, "include_auto_branches", label)
+        if "include_auto_branches" in merged:
+            include_auto_branches = _read_bool(
+                "include_auto_branches", merged["include_auto_branches"], label
+            )
     elif "select" in raw_job or "include_auto_branches" in raw_job:
         raise ConfigError(
             f"{label}: 'select'/'include_auto_branches' require kind: review "
@@ -1272,88 +1205,37 @@ def _build_review_select(
     return select, include_auto_branches
 
 
-def _pipeline_run_limits(
-    merged: Mapping[str, object],
-    raw_job: Mapping[str, object],
-    label: str,
-    configured_catch_up_minutes: int,
-) -> tuple[int, str | None, int | None]:
-    """Resolve `(catch_up_minutes, prompt_file, deadline_ms)` for kind: pipeline."""
-    if "workspace" in raw_job:
-        raise ConfigError(
-            f"{label}: 'workspace' is not applicable to kind: pipeline "
-            "(the orchestrator owns its own worktree, created from the parent clone)"
-        )
-    if "catch_up_minutes" in raw_job:
-        raise ConfigError(
-            f"{label}: 'catch_up_minutes' is not applicable to kind: pipeline "
-            f"(fixed at PIPELINE_CATCH_UP_MINUTES={PIPELINE_CATCH_UP_MINUTES} — "
-            "enough to absorb ordinary same-night tick delay, not to fire late into "
-            "the workday; remove the key)"
-        )
-    # Fixed per-kind value, independent of defaults.yaml's shared value.
-    catch_up_minutes = PIPELINE_CATCH_UP_MINUTES
+def _build_run_files(
+    merged: Mapping[str, object], label: str, kind: JobKind
+) -> tuple[str | None, int | None]:
+    """Resolve `(prompt_file, deadline_ms)`, which kind: pipeline requires."""
+    prompt_file = merged.get("prompt_file")
+    deadline_ms = merged.get("deadline_ms")
 
-    prompt_file = merged["prompt_file"]
-    if not isinstance(prompt_file, str) or not prompt_file:
-        raise ConfigError(f"{label}: 'prompt_file' is required for kind: pipeline")
+    if kind == "pipeline":
+        if not isinstance(prompt_file, str) or not prompt_file:
+            raise ConfigError(f"{label}: 'prompt_file' is required for kind: pipeline")
+        if (
+            not isinstance(deadline_ms, int)
+            or isinstance(deadline_ms, bool)
+            or deadline_ms <= 0
+        ):
+            raise ConfigError(
+                f"{label}: 'deadline_ms' must be a positive integer for kind: pipeline"
+            )
+        return prompt_file, deadline_ms
 
-    deadline_ms = merged["deadline_ms"]
-    if (
-        not isinstance(deadline_ms, int)
-        or isinstance(deadline_ms, bool)
-        or deadline_ms <= 0
-    ):
-        raise ConfigError(
-            f"{label}: 'deadline_ms' must be a positive integer for kind: pipeline"
-        )
-    return catch_up_minutes, prompt_file, deadline_ms
-
-
-def _default_run_limits(
-    merged: Mapping[str, object],
-    raw_job: Mapping[str, object],
-    label: str,
-    configured_catch_up_minutes: int,
-) -> tuple[int, str | None, int | None]:
-    """Resolve `(catch_up_minutes, prompt_file, deadline_ms)` for every kind but pipeline."""
-    catch_up_minutes = configured_catch_up_minutes
-
-    deadline_ms = merged["deadline_ms"]
     if deadline_ms is not None and (
         not isinstance(deadline_ms, int)
         or isinstance(deadline_ms, bool)
         or deadline_ms <= 0
     ):
         raise ConfigError(f"{label}: 'deadline_ms' must be a positive integer or null")
-
-    prompt_file = merged["prompt_file"]
     if prompt_file is not None and (
         not isinstance(prompt_file, str) or not prompt_file
     ):
         raise ConfigError(f"{label}: 'prompt_file' must be a non-empty string or null")
-    return catch_up_minutes, prompt_file, deadline_ms
-
-
-class _KindRules(NamedTuple):
-    """The build steps that differ by job kind. `_build_job` runs them in a fixed order."""
-
-    check_checks: Callable[[tuple[GateCheck, ...] | None, str], None]
-    audit_fields: Callable[
-        [Mapping[str, object], Mapping[str, object], str], _AuditFields
-    ]
-    run_limits: Callable[
-        [Mapping[str, object], Mapping[str, object], str, int],
-        tuple[int, str | None, int | None],
-    ]
-
-
-_KIND_RULES: Final[dict[JobKind, _KindRules]] = {
-    "routine": _KindRules(_reject_checks, _inert_audit_fields, _default_run_limits),
-    "gated": _KindRules(_require_checks, _inert_audit_fields, _default_run_limits),
-    "audit": _KindRules(_reject_checks, _build_audit_fields, _default_run_limits),
-    "pipeline": _KindRules(_reject_checks, _inert_audit_fields, _pipeline_run_limits),
-}
+    return prompt_file, deadline_ms
 
 
 def _build_target(
@@ -1475,7 +1357,7 @@ def _build_retry(
 # verify (issue 071)
 #
 # Like the kind rules above, an explicit per-job `verify` on a kind that never reaches
-# `execute_run` is rejected, while an inherited one is kept aside as `ignored_verify`
+# `execute_run` is rejected, while an inherited one is reported in `ignored_keys`
 # (a shared defaults.yaml must not invalidate every gated/audit job). `kind: review`
 # fixes it: the review's post-condition is not the job's to choose.
 def _build_verify(
@@ -1487,12 +1369,7 @@ def _build_verify(
     review_sugar: bool,
 ) -> tuple[tuple[VerifyGate, ...], tuple[VerifyGate, ...]]:
     """Resolve `(verify, ignored_verify)`."""
-    if review_sugar and "verify" in raw_job:
-        raise ConfigError(
-            f"{label}: 'verify' is fixed by kind: review (it is "
-            "[review_posted]); use kind: routine with pick: my_open_prs to choose gates"
-        )
-    verify_raw = ["review_posted"] if review_sugar else merged["verify"]
+    verify_raw = ["review_posted"] if review_sugar else merged.get("verify")
     verify: tuple[VerifyGate, ...] = ()
     if verify_raw is not None:
         if not isinstance(verify_raw, list):
@@ -1526,7 +1403,7 @@ def _build_verify(
 
 # pick (issue 073)
 # Same rule as `verify`: explicit on a kind that never reaches the routine dispatch is
-# an error, inherited is kept aside as `ignored_pick` for `validate` to report.
+# an error, inherited is reported in `ignored_keys`.
 def _build_pick(
     merged: Mapping[str, object],
     raw_job: Mapping[str, object],
@@ -1536,12 +1413,7 @@ def _build_pick(
     review_sugar: bool,
 ) -> tuple[TargetSelector | None, TargetSelector | None]:
     """Resolve `(pick, ignored_pick)`."""
-    if review_sugar and "pick" in raw_job:
-        raise ConfigError(
-            f"{label}: 'pick' is fixed by kind: review (it is my_open_prs); "
-            "use kind: routine with pick: my_open_prs"
-        )
-    pick_raw = "my_open_prs" if review_sugar else merged["pick"]
+    pick_raw = "my_open_prs" if review_sugar else merged.get("pick")
     pick: TargetSelector | None = None
     if pick_raw is not None:
         if not _is_choice(pick_raw, VALID_TARGET_SELECTORS):
@@ -1596,6 +1468,64 @@ def _build_pick_skip_labels(
     return tuple(raw)
 
 
+def _unread_in_this_shape(
+    job: Job, written_kind: WrittenKind
+) -> dict[str, IgnoredBecause]:
+    """The keys `job`'s kind reads in some shapes only, and not in this one."""
+    unread: dict[str, IgnoredBecause] = {}
+    if written_kind == "gated" and job.target == "base":
+        unread["max_workers_per_tick"] = "base_target_does_not_read"
+    if written_kind == "routine" and job.pick not in MULTI_TARGET_SELECTORS:
+        unread["max_attempts_per_target"] = "single_target_does_not_read"
+
+    event, event_is_gate = event_trigger_for(job)
+    schedule_keys = ("on_missed", "catch_up_minutes")
+    retry_keys = ("retry_attempts", "retry_on")
+    if event_is_gate:
+        # Its own loop: polled every tick, an event tried `max_attempts_per_target` times.
+        unread |= dict.fromkeys(
+            (*schedule_keys, *retry_keys), "event_check_does_not_read"
+        )
+        if job.checks is not None and len(job.checks) > 1:
+            unread["checks"] = "only_first_event_is_polled"
+    elif job.cron is None:
+        unread |= dict.fromkeys(schedule_keys, "cronless_does_not_read")
+        if event is None and job.retry_attempts:  # with 0, "no retry" is what happens
+            unread |= dict.fromkeys(retry_keys, "request_only_does_not_read")
+    return unread
+
+
+def _ignored_keys(
+    job: Job,
+    raw_job: Mapping[str, object],
+    written_kind: WrittenKind,
+    dropped: Mapping[str, tuple[object, IgnoredBecause]],
+) -> tuple[IgnoredKey, ...]:
+    """`Job.ignored_keys`: the inherited keys whose value the builders `dropped`, then the
+    keys the job file gives a value that this job does not read. An empty value is not one:
+    it says "none", which is what happens."""
+    inherited = [
+        IgnoredKey(name, because, written_kind)
+        for name, (value, because) in dropped.items()
+        if value
+    ]
+    shape = _unread_in_this_shape(job, written_kind)
+    unread: list[IgnoredKey] = []
+    for name, key in _JOB_KEYS.items():
+        if raw_job.get(name) in (None, "", []):
+            continue
+        if key.kinds is not None and written_kind not in key.kinds:
+            because: IgnoredBecause = (
+                "kind_does_not_read" if key.kinds else "only_defaults_are_read"
+            )
+        elif name in shape:
+            because = shape[name]
+        else:
+            continue
+        unread.append(IgnoredKey(name, because, written_kind))
+    return (*inherited, *unread)
+
+
 def _build_job(
     raw_job: Mapping[str, object],
     defaults: Mapping[str, object],
@@ -1603,7 +1533,7 @@ def _build_job(
     index: int,
     label_prefix: str | None = None,
 ) -> Job:
-    unknown = set(raw_job) - _JOB_ALLOWED_KEYS
+    unknown = set(raw_job) - _JOB_FILE_KEYS
     if unknown:
         prefix = label_prefix or f"jobs[{index}]"
         raise ConfigError(f"{prefix}: unknown key(s): {sorted(unknown)}")
@@ -1613,7 +1543,7 @@ def _build_job(
         prefix = label_prefix or f"jobs[{index}]"
         raise ConfigError(f"{prefix}: missing required key(s): {sorted(missing)}")
 
-    merged: dict[str, object] = {**_JOB_DEFAULTS, **defaults, **raw_job}
+    merged: dict[str, object] = {**defaults, **raw_job}
     name = merged["name"]
     if label_prefix:
         label = f"{label_prefix} ({name!r})" if isinstance(name, str) else label_prefix
@@ -1630,63 +1560,35 @@ def _build_job(
 
     cron, trigger_event, request = _build_trigger(raw_job, label)
 
-    # kind is read here (not only where its rules live below) because a
-    # `kind: review` job has no single checkout: it derives `repo` from the managed
-    # base dir and never calls `ensure_repo`, so the repo/repository machinery must be
-    # bypassed before it runs.
-    if not _is_choice(merged["kind"], ACCEPTED_KIND_VALUES):
+    # The kind comes first: which keys the job file may set depends on it, and a
+    # `kind: review` job has no single checkout, so `repo` is not read for it.
+    written_kind = merged.get("kind", _FIELD_DEFAULTS["kind"])
+    if not _is_choice(written_kind, ACCEPTED_KIND_VALUES):
         raise ConfigError(
             f"{label}: 'kind' must be one of {sorted(ACCEPTED_KIND_VALUES)}"
         )
-    review_sugar = merged["kind"] == REVIEW_SUGAR_KIND
+    # `kind: review` is sugar (issue 076): the job is a routine, and `review_sugar` marks
+    # the few places that still need to know it was spelled that way.
+    review_sugar = written_kind == REVIEW_SUGAR_KIND
+    kind: JobKind = "routine" if written_kind == "review" else written_kind
+    _reject_refused(raw_job, written_kind, label)
 
-    repo, repository = _build_repo(merged, raw_job, label, name, review_sugar)
+    repo, repository = _build_repo(merged, label, name, review_sugar)
 
-    declared_workspace = merged["workspace"]
-    if not _is_choice(declared_workspace, VALID_WORKSPACE_MODES):
-        raise ConfigError(
-            f"{label}: 'workspace' must be one of {sorted(VALID_WORKSPACE_MODES)}"
-        )
-    workspace = declared_workspace
-    if review_sugar:
-        # Whatever defaults.yaml says: each review closes its own pane, as the review-only
-        # dispatch always did, and the agent runs in the target's own worktree anyway.
-        workspace = "worktree"
-
-    agent_kind = merged["agent_kind"]
+    agent_kind = merged.get("agent_kind", _FIELD_DEFAULTS["agent_kind"])
     if not _is_choice(agent_kind, VALID_AGENT_KINDS):
         raise ConfigError(
             f"{label}: 'agent_kind' must be one of {sorted(VALID_AGENT_KINDS)}"
         )
 
-    on_missed = merged["on_missed"]
-    if not _is_choice(on_missed, VALID_ON_MISSED):
-        raise ConfigError(
-            f"{label}: 'on_missed' must be one of {sorted(VALID_ON_MISSED)}"
-        )
-
-    notify_policy = merged["notify_policy"]
-    if not _is_choice(notify_policy, VALID_NOTIFY_POLICIES):
-        raise ConfigError(
-            f"{label}: 'notify_policy' must be one of {sorted(VALID_NOTIFY_POLICIES)}"
-        )
-
-    timeout_ms = _int_field(merged, "timeout_ms", label, positive=True)
-    start_timeout_ms = _int_field(merged, "start_timeout_ms", label, positive=True)
-    configured_catch_up_minutes = _int_field(
-        merged, "catch_up_minutes", label, positive=False
-    )
-
-    enabled = merged["enabled"]
-    if not isinstance(enabled, bool):
-        raise ConfigError(f"{label}: 'enabled' must be a boolean")
+    job = _draft_job(merged, written_kind, label, name=name, cron=cron, repo=repo)
 
     model, fallback_model, ignored_fallback_model = _build_models(
         merged, raw_job, label, agent_kind
     )
     prompt = _build_prompt(merged, label, name, review_sugar)
 
-    timezone = merged["timezone"]
+    timezone = merged.get("timezone", _FIELD_DEFAULTS["timezone"])
     if not isinstance(timezone, str):
         raise ConfigError(f"{label}: 'timezone' must be a string")
     try:
@@ -1698,43 +1600,12 @@ def _build_job(
             f"{label}: 'timezone' is not a valid IANA zone: {timezone!r}"
         ) from e
 
-    base = merged["base"]
-    if not isinstance(base, str):
-        raise ConfigError(f"{label}: 'base' must be a string")
-
     failure_markers = _build_failure_markers(merged, label)
-
-    # -- Unified gate model: checks / target / max_workers / max_attempts -----------
     checks, inferred_target = _build_checks(merged, label)
-    max_workers_per_tick = _int_field(
-        merged, "max_workers_per_tick", label, positive=True
-    )
-    max_attempts_per_target = _int_field(
-        merged, "max_attempts_per_target", label, positive=True
-    )
-
-    # -- kind (issue 049: kind is the exhaustive single dispatch key) ----------------
-    #
-    # Rules key off `raw_job`, never the merged value: a shared `defaults.yaml` (e.g. the
-    # live Pi's `workspace: worktree` + `catch_up_minutes: 120`) must not retroactively
-    # invalidate every pipeline job — only an *explicit* per-job setting is rejected.
-
-    # `kind: review` is sugar (issue 076): from here on the job is a routine, and
-    # `review_sugar` marks the few places that still need to know it was spelled that way.
-    kind: JobKind
-    if review_sugar:
-        kind = "routine"
+    if kind == "gated":
+        _require_checks(checks, label)
     else:
-        declared_kind = merged["kind"]
-        if not _is_choice(declared_kind, VALID_JOB_KINDS):
-            raise ConfigError(
-                f"{label}: 'kind' must be one of {sorted(ACCEPTED_KIND_VALUES)}"
-            )
-        kind = declared_kind
-
-    # The steps that differ by kind come from one table; they run in this fixed order.
-    rules = _KIND_RULES[kind]
-    rules.check_checks(checks, label)
+        _reject_checks(checks, label)
 
     trigger_event = _resolve_trigger_event(
         trigger_event,
@@ -1750,36 +1621,32 @@ def _build_job(
         raise ConfigError(f"{label}: 'fix_prompt' must be a string")
     fix_prompt = fix_prompt or None
 
-    audit_fields = rules.audit_fields(merged, raw_job, label)
+    audit = _build_audit(merged, job.workspace, label) if kind == "audit" else None
 
     # -- pick: my_open_prs (issues 055, 076) ---------------------------------------------
-    reviews_my_prs = review_sugar or merged["pick"] == "my_open_prs"
+    reviews_my_prs = review_sugar or merged.get("pick") == "my_open_prs"
     select, include_auto_branches = _build_review_select(
         merged, raw_job, label, reviews_my_prs
     )
 
+    prompt_file, deadline_ms = _build_run_files(merged, label, kind)
+
+    # What the kind decides over the value read above. An inherited value was still
+    # checked, so a malformed `defaults.yaml` fails every job.
+    if review_sugar:
+        # Whatever defaults.yaml says: each review closes its own pane, as the review-only
+        # dispatch always did, and the agent runs in the target's own worktree anyway.
+        # A `kind: review` job has always spelled its per-run cap `max_workers_per_tick`.
+        job = replace(
+            job, workspace="worktree", max_targets_per_run=job.max_workers_per_tick
+        )
+    if kind == "pipeline":
+        # Fixed per-kind value, independent of defaults.yaml's shared value.
+        job = replace(job, catch_up_minutes=PIPELINE_CATCH_UP_MINUTES)
     # A review that landed is never redone, and a review that failed to land is a miss to
     # report, not to retry — so the budget is 1 unless the job explicitly asks otherwise.
     if reviews_my_prs and "max_attempts_per_target" not in raw_job:
-        max_attempts_per_target = 1
-
-    # How many targets one run acts on (issue 076). A `kind: review` job has always spelled
-    # this `max_workers_per_tick`, so that is where the sugar reads it from.
-    if review_sugar:
-        if "max_targets_per_run" in raw_job:
-            raise ConfigError(
-                f"{label}: 'max_targets_per_run' is not applicable to kind: review "
-                "(its cap is 'max_workers_per_tick')"
-            )
-        max_targets_per_run = max_workers_per_tick
-    else:
-        max_targets_per_run = _int_field(
-            merged, "max_targets_per_run", label, positive=True
-        )
-
-    catch_up_minutes, prompt_file, deadline_ms = rules.run_limits(
-        merged, raw_job, label, configured_catch_up_minutes
-    )
+        job = replace(job, max_attempts_per_target=1)
 
     target = _build_target(
         merged,
@@ -1787,7 +1654,7 @@ def _build_job(
         kind=kind,
         inferred_target=inferred_target,
         review_sugar=review_sugar,
-        base=base,
+        base=job.base,
     )
 
     # -- tmp_hygiene (issue 027) ---------------------------------------------------
@@ -1812,55 +1679,48 @@ def _build_job(
     retry_attempts, retry_on = _build_retry(merged, raw_job, label, pick=pick)
 
     # Several targets need a selector that can return several (issue 076).
-    if max_targets_per_run > 1 and pick not in MULTI_TARGET_SELECTORS:
+    if job.max_targets_per_run > 1 and pick not in MULTI_TARGET_SELECTORS:
         raise ConfigError(
             f"{label}: 'max_targets_per_run' above 1 needs a multi-target selector "
             f"({sorted(MULTI_TARGET_SELECTORS)}) under 'pick'"
         )
 
-    return Job(
-        name=name,
-        enabled=enabled,
-        cron=cron,
+    # The resolved keys and the fields that are not keys; the rest is already set.
+    job = replace(
+        job,
         trigger_event=trigger_event,
         request=request,
-        repo=repo,
-        workspace=workspace,
-        base=base,
+        repository=repository,
         agent_kind=agent_kind,
         model=model,
         fallback_model=fallback_model,
-        ignored_fallback_model=ignored_fallback_model,
         prompt=prompt,
-        timeout_ms=timeout_ms,
-        start_timeout_ms=start_timeout_ms,
-        catch_up_minutes=catch_up_minutes,
         timezone=timezone,
-        on_missed=on_missed,
-        notify_policy=notify_policy,
-        repository=repository,
         failure_markers=failure_markers,
         checks=checks,
         target=target,
-        max_workers_per_tick=max_workers_per_tick,
-        max_targets_per_run=max_targets_per_run,
-        max_attempts_per_target=max_attempts_per_target,
         kind=kind,
         prompt_file=prompt_file,
         deadline_ms=deadline_ms,
         tmp_hygiene=tmp_hygiene,
         retry_attempts=retry_attempts,
         retry_on=retry_on,
-        audit=audit_fields.audit,
-        max_findings_per_dispatch=audit_fields.max_findings_per_dispatch,
-        ledger_retention_days=audit_fields.ledger_retention_days,
-        adopt_baseline=audit_fields.adopt_baseline,
+        audit=audit,
         fix_prompt=fix_prompt,
         select=select,
         include_auto_branches=include_auto_branches,
         verify=verify,
-        ignored_verify=ignored_verify,
         pick=pick,
-        ignored_pick=ignored_pick,
         pick_skip_labels=pick_skip_labels,
     )
+    ignored = _ignored_keys(
+        job,
+        raw_job,
+        written_kind,
+        {
+            "pick": (ignored_pick, "kind_drops_inherited"),
+            "verify": (ignored_verify, "kind_drops_inherited"),
+            "fallback_model": (ignored_fallback_model, "agent_kind_drops_inherited"),
+        },
+    )
+    return replace(job, ignored_keys=ignored)

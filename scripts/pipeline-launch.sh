@@ -43,9 +43,10 @@ Usage: pipeline-launch.sh --run-id ID --repo-parent PATH --report PATH --agent-n
                       verbatim (default: now + --wait-timeout-ms, for a tick that predates
                       this flag)
   --failure-marker   text `pipeline-run` watches each stage's screen for (repeatable;
-                      default: runner.py's
+                      default: agent_run.py's
                       DEFAULT_FAILURE_MARKERS, applied by `pipeline-run` when none are
-                      passed). Two consecutive sightings of the same
+                      passed; one empty value means watch for nothing). Two
+                      consecutive sightings of the same
                       marker resume that stage on its fallback model instead of waiting
                       out the stage's timeout.
   --resume           resume an existing run: skip pipeline-prepare and use the state
@@ -178,8 +179,8 @@ RUN_RC=0
 # verbatim rather than scanned for here. Each marker must stay ONE argv entry: the markers
 # contain spaces, and an unquoted `$(printf ...)` expansion word-split them, which argparse
 # rejected with exit 2 every night from 2026-10-02 to 2026-10-07. With none given the
-# array stays empty and `pipeline-run` applies runner.DEFAULT_FAILURE_MARKERS (one source of
-# truth), so the empty expansion below is guarded against `set -u` on older bash.
+# array stays empty and `pipeline-run` applies agent_run.DEFAULT_FAILURE_MARKERS (one source
+# of truth), so the empty expansion below is guarded against `set -u` on older bash.
 MARKER_ARGS=()
 for marker in "${FAILURE_MARKERS[@]}"; do
   MARKER_ARGS+=(--failure-marker "$marker")

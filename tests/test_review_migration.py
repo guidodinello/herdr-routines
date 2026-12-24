@@ -781,7 +781,7 @@ def test_kind_review_sugar_resolves_before_defaults_can_leak_in(tmp_path: Path) 
     assert job.verify == ("review_posted",)
     assert job.pick == "my_open_prs"
     assert job.workspace == "worktree"  # each review closes its own pane
-    assert (job.ignored_verify, job.ignored_pick) == ((), None)
+    assert job.ignored_keys == ()
 
     capped = _loads(
         tmp_path / "capped",

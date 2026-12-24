@@ -153,6 +153,60 @@ def test_auto_fix_job_counts_max_prs_per_tick_worst_case(tmp_path: Path) -> None
     assert "1050" in problems[0]
 
 
+def unit_warnings(config: RoutinesConfig, unit: Path) -> list[str]:
+    """The warnings `check_config` pins on the systemd unit itself."""
+    return [
+        finding.message
+        for finding in check_config(config, systemd_unit=unit)
+        if finding.severity == "warning" and finding.message.startswith(f"{unit}: ")
+    ]
+
+
+@pytest.mark.parametrize(
+    ("timeout_start_sec", "errors", "warnings"),
+    [(1049, 1, 0), (1050, 0, 1), (1109, 0, 1), (1110, 0, 0)],
+    ids=["below_budget", "at_budget", "one_short_of_every_start", "every_start"],
+)
+def test_a_unit_that_skips_a_pr_gates_later_agent_starts_is_warned(
+    tmp_path: Path, timeout_start_sec: int, errors: int, warnings: int
+) -> None:
+    """A PR gate starts one agent per worker, and the required budget counts one start.
+    Raising the requirement would fail configs that pass today, so it only warns."""
+    pr_gate = replace(
+        make_job(tmp_path, 60_000, "afix"),  # 30s to start an agent
+        checks=(GateCheck(kind="pr_health"),),
+        target="pr",
+        max_workers_per_tick=3,
+        kind="gated",
+    )
+    disabled = replace(pr_gate, name="off", enabled=False, max_workers_per_tick=50)
+    unit = tmp_path / "x.service"
+    unit.write_text(f"[Service]\nTimeoutStartSec={timeout_start_sec}\n")
+    config = RoutinesConfig(jobs=(pr_gate, disabled))
+
+    assert len(unit_problems(config, unit)) == errors
+    found = unit_warnings(config, unit)
+    assert len(found) == warnings
+    assert all("1110s" in message for message in found)
+
+
+def test_a_base_gate_has_one_worker_and_no_later_starts(tmp_path: Path) -> None:
+    base_gate = replace(
+        make_job(tmp_path, 60_000, "green"),
+        checks=(GateCheck(kind="command", command="make"),),
+        target="base",
+        max_workers_per_tick=3,
+        kind="gated",
+    )
+    unit = tmp_path / "x.service"
+    # 30s start + 60s gate_slop + 120s check + 60s run = 270s, + 300s margin
+    unit.write_text("[Service]\nTimeoutStartSec=570\n")
+    config = RoutinesConfig(jobs=(base_gate,))
+
+    assert unit_problems(config, unit) == []
+    assert unit_warnings(config, unit) == []
+
+
 def test_systemd_timeout_skips_pipeline_job(tmp_path: Path) -> None:
     """kind: pipeline never runs in the tick process (issue 026) — a large default
     timeout_ms must not inflate the required TimeoutStartSec."""
@@ -356,12 +410,12 @@ def test_validate_does_not_warn_for_disabled_job_missing_report(tmp_path: Path) 
 
 
 def test_validate_empty_prompt_gets_distinct_warning(tmp_path: Path) -> None:
-    """Non-blocking finding on PR #18: an omitted/empty prompt defaults to "" (config_file._JOB_DEFAULTS)
+    """Non-blocking finding on PR #18: an omitted/empty prompt is no prompt
     and fails earlier as agent_prompt_failed, so the misdiagnosis as no_report is fixed."""
     repo = tmp_path / "repo"
     (repo / ".git").mkdir(parents=True)
     config_path = tmp_path / "jobs.yaml"
-    # Omit prompt entirely -> defaults to "" via config_file._JOB_DEFAULTS.
+    # Omit prompt entirely: `Job.prompt` stays None.
     config_path.write_text(
         f"version: 1\n"
         f"jobs:\n"

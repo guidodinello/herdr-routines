@@ -344,6 +344,9 @@ considered met). One-liner index; full detail in the issue file.
 - **What an event watermark was read with** — a job whose repository, `match` or trusted authors
   change takes no new baseline. →
   [`122`](docs/process/issues/122-event-watermark-does-not-record-how-it-was-read.md)
+- **Keys and flags nobody reads on a pipeline** — `prompt_file` is required and the tick passes
+  five launcher flags from the time an agent ran the pipeline. →
+  [`123`](docs/process/issues/123-unread-prompt-file-and-launcher-flags.md)
 
 ## Later
 

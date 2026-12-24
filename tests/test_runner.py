@@ -1223,9 +1223,7 @@ def test_failure_markers_have_one_source_of_truth(
             f"{name} still has an `or` fallback"
         )
 
-    # The only bare marker literals in src/ are the two in agent_run.DEFAULT_FAILURE_MARKERS.
-    # cli.py's --failure-marker help prose quotes the old wording inside a longer string,
-    # which the AST scan below deliberately does not treat as a marker literal.
+    # The only bare marker literals in src/ are the ones in agent_run.DEFAULT_FAILURE_MARKERS.
     for path in sorted(SRC_ROOT.glob("*.py")):
         tree = ast.parse(path.read_text())
         bare = sorted(
@@ -1239,9 +1237,9 @@ def test_failure_markers_have_one_source_of_truth(
             assert bare == sorted(MARKER_LITERALS)
         else:
             assert bare == [], f"hardcoded marker literal(s) in {path.name}: {bare}"
-    assert "'Free usage exceeded'" in (SRC_ROOT / "cli.py").read_text()
 
-    # An empty tuple reaches the launcher unchanged: no marker args at all.
+    # An empty tuple reaches the launcher as one empty marker: no flag at all would
+    # read as "use the defaults".
     assert effective_failure_markers(()) == ()
     pipeline_job = replace(
         make_job(tmp_path, failure_markers=()),
@@ -1256,7 +1254,8 @@ def test_failure_markers_have_one_source_of_truth(
         unit_name="u",
         deadline_epoch=1,
     )
-    assert "--failure-marker" not in argv
+    assert argv[-2:] == ["--failure-marker", ""]
+    assert argv.count("--failure-marker") == 1
 
     # `run_agent` resolves None to the shared defaults, not a private copy.
     recorded: list[tuple[str, ...]] = []

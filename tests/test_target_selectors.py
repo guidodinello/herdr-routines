@@ -14,7 +14,12 @@ import pytest
 import yaml
 
 from herdr_routines import cli, verify
-from herdr_routines.config import MULTI_TARGET_SELECTORS, Job, RoutinesConfig
+from herdr_routines.config import (
+    MULTI_TARGET_SELECTORS,
+    IgnoredKey,
+    Job,
+    RoutinesConfig,
+)
 from herdr_routines.config_file import (
     VALID_TARGET_SELECTORS,
     ConfigError,
@@ -575,10 +580,12 @@ def test_selector_config_validation(
     assert by_name["a"].pick == "oldest_unreviewed_pr"
     assert by_name["nopick"].pick is None
     assert by_name["g"].pick is None
-    assert by_name["g"].ignored_pick == "oldest_unreviewed_pr"
+    assert by_name["g"].ignored_keys == (
+        IgnoredKey("pick", "kind_drops_inherited", "gated"),
+    )
     # `kind: review` fixes its own selector: the default is overridden, not ignored.
     assert by_name["r"].pick == "my_open_prs"
-    assert by_name["r"].ignored_pick is None
+    assert by_name["r"].ignored_keys == ()
     findings = check_config(config, systemd_unit=tmp_path / "x.service")
     err = "\n".join(f.message for f in findings if f.severity == "warning")
     assert "g: inherits pick from defaults but kind gated does not honor it" in err

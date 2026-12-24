@@ -1,7 +1,7 @@
 ---
 id: "114"
 title: "Job types apart from the config parser, and `validate` rules out of the CLI"
-status: in-progress
+status: done
 priority: low
 area: config
 ---
@@ -36,3 +36,9 @@ module that takes a loaded config and returns findings, which the CLI prints.
   `config.py`, the loader is `config_file.py`, and the rules of `validate` are
   `validate.check_config`, which returns `ConfigFinding`s. Still to do: declare each job key once,
   as metadata on its `Job` field.
+- **2026-12-24**: second of two PRs. Each job key is declared once, as `JobKey` metadata on its
+  `Job` field, and the loader reads parsing, defaults and refusals from it. `validate` warns about a
+  key the job's kind does not read, and about a systemd unit that misses a PR gate's later agent
+  starts. `failure_markers: []` now turns the quota scan off for a pipeline too. The shipped
+  `feature-pipeline` job no longer sets `start_timeout_ms`, `agent_kind` or `model`, which
+  nothing reads for a pipeline.

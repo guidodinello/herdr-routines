@@ -9,6 +9,7 @@ import pytest
 from herdr_routines.config import (
     DEFAULT_TRUSTED_REVIEW_AUTHORS,
     PIPELINE_CATCH_UP_MINUTES,
+    IgnoredKey,
     Job,
     JobInvariantError,
 )
@@ -401,7 +402,7 @@ jobs:
 def test_fallback_model_settable_in_defaults_and_overridable_per_job(
     tmp_path: Path,
 ) -> None:
-    """fallback_model lives in _DEFAULTS_ALLOWED_KEYS (unlike model) so one entry in
+    """fallback_model is a shared key (unlike model) so one entry in
     defaults.yaml covers every job sharing a provider's free-tier pool; a job can still
     override it."""
     jobs_dir = _make_jobs_d(
@@ -817,7 +818,7 @@ def _make_jobs_d(tmp_path: Path, files: dict[str, str]) -> Path:
 def test_config_discovers_jobs_d(tmp_path: Path) -> None:
     """Acceptance 1: loader discovers every jobs.d/*.yaml sorted excluding defaults.yaml
     and merges defaults.yaml under each job's own fields with precedence
-    _JOB_DEFAULTS < defaults.yaml < job file."""
+    `Job` field default < defaults.yaml < job file."""
     defaults = "agent_kind: opencode\ncatch_up_minutes: 60\n"
     job_a = "name: a\ncron: '0 3 * * *'\nrepo: /repo/a\n"
     job_b = "name: b\ncron: '0 4 * * *'\nrepo: /repo/b\nagent_kind: claude\n"
@@ -903,7 +904,7 @@ def test_config_defaults_merge_precedence_and_absent(tmp_path: Path) -> None:
     jobs_dir = _make_jobs_d(tmp_path / "t1", {"a.yaml": job_content})
     cfg = load_config(jobs_dir)
     assert len(cfg.jobs) == 1
-    assert cfg.jobs[0].agent_kind == "claude"  # from _JOB_DEFAULTS
+    assert cfg.jobs[0].agent_kind == "claude"  # from the `Job` field's default
 
     # --- unknown keys in defaults.yaml ---
     bad_defaults = "bogus_key: 1\n"
@@ -2019,7 +2020,7 @@ def test_verify_on_a_kind_that_never_runs_gates(tmp_path: Path) -> None:
     )
     (job,) = load_config(inherited).jobs
     assert job.verify == ()
-    assert job.ignored_verify == ("report_wellformed",)
+    assert job.ignored_keys == (IgnoredKey("verify", "kind_drops_inherited", "gated"),)
 
     explicit = _make_jobs_d(
         tmp_path / "e", {"g.yaml": _VERIFY_GATED_JOB + "verify: [review_posted]\n"}
@@ -2041,7 +2042,7 @@ def test_kind_review_fixes_verify_whatever_defaults_say(tmp_path: Path) -> None:
     )
     (job,) = load_config(inherited).jobs
     assert job.verify == ("review_posted",)
-    assert job.ignored_verify == ()
+    assert job.ignored_keys == ()
 
 
 def test_deploy_fitted_pr_review_example_declares_its_verify_gates(

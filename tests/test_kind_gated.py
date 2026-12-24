@@ -5,6 +5,7 @@
 
 import ast
 import inspect
+import re
 import textwrap
 from pathlib import Path
 from typing import Literal, get_origin, get_type_hints
@@ -287,47 +288,21 @@ jobs:
 
 
 def test_no_checks_is_not_none_outside_gated_job() -> None:
-    """AC 7 supplement: grep src/herdr_routines/ for 'checks is not None' /
-    'checks is None' — must only appear in _process_gated_job's two asserts
-    and the checks-presence validation of config.py and config_file.py."""
-    import re
-
+    """AC 7 supplement: only the job types and their loader may ask whether a job has
+    checks. Everything else dispatches on `kind` (issue 049) and calls `require_checks`."""
     src_dir = Path(__file__).resolve().parent.parent / "src" / "herdr_routines"
-    pattern = re.compile(r"checks is not None|checks is None")
+    pattern = re.compile(r"\bchecks is (not )?None\b")
+    declaring = {"config.py", "config_file.py"}
 
-    allowed_files = {"tick.py", "config.py", "config_file.py"}
-    allowed_contexts = {
-        # tick.py: _process_gated_job's two asserts (intentional)
-        "assert job.checks is not None",
-    }
+    violations = [
+        f"{py_file.name}:{i}: {line.strip()}"
+        for py_file in sorted(src_dir.glob("**/*.py"))
+        if py_file.name not in declaring
+        for i, line in enumerate(py_file.read_text().splitlines(), 1)
+        if pattern.search(line)
+    ]
 
-    violations = []
-    for py_file in sorted(src_dir.glob("**/*.py")):
-        if py_file.name not in allowed_files:
-            continue
-        for i, line in enumerate(py_file.read_text().splitlines(), 1):
-            stripped = line.strip()
-            if pattern.search(stripped) and stripped not in allowed_contexts:
-                # config.py, config_file.py: validation/parsing lines are allowed
-                if py_file.name in ("config.py", "config_file.py") and any(
-                    kw in stripped
-                    for kw in (
-                        "checks_raw",
-                        "checks is None",
-                        "not gated",
-                        "requires kind: gated",
-                        "# (the old",
-                        "checks is not None and kind",  # gated validation
-                        "if checks is not None:",  # pipeline rejection guard
-                    )
-                ):
-                    continue
-                violations.append(f"{py_file.name}:{i}: {stripped}")
-
-    assert violations == [], (
-        "Found checks-is-None/is-Not-None discriminators outside allowed locations: "
-        + "; ".join(violations)
-    )
+    assert violations == []
 
 
 # -- AC 8: regression — routine and gated unchanged ----------------------------

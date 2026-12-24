@@ -61,6 +61,7 @@ from pathlib import Path
 from logger import get_logger
 
 from herdr_routines import pipeline_state
+from herdr_routines.agent_run import failure_marker_args
 from herdr_routines.herdr import LIVE_AGENT_STATUSES, HerdrClient, HerdrCliError
 from herdr_routines.history import (
     TERMINAL_STATES,
@@ -530,8 +531,10 @@ def _resume_argv(plan: _ResumePlan, run: PipelineRun) -> list[str]:
         "--wait-timeout-ms",
         str(plan.budget_ms),
     ]
-    for marker in _carried_extra(plan.matching).get("failure_markers", []):
-        argv += ["--failure-marker", marker]
+    # An older record has no markers, and `pipeline-run` then applies the defaults.
+    markers = _carried_extra(plan.matching).get("failure_markers")
+    if markers is not None:
+        argv += failure_marker_args(markers)
     return argv
 
 

@@ -1,6 +1,6 @@
 # Shared defaults merged under each job's own fields.
 # Same key set as the legacy top-level ``defaults:`` block in jobs.yaml.
-# Absent keys fall through to _JOB_DEFAULTS (config_file.py).
+# Absent keys fall through to the defaults of the `Job` fields (config.py).
 
 agent_kind: claude
 workspace: worktree
