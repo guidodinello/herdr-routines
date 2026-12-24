@@ -24,6 +24,9 @@ from pathlib import Path
 
 from herdr_routines.auto_fix import (
     GhClient,
+    check_name,
+    check_outcome,
+    failed_checks,
     is_trusted_author,
     repo_owner_and_name,
 )
@@ -35,15 +38,13 @@ from herdr_routines.runner_seam import BoundedRunner as Runner
 CI_POLL_TIMEOUT_S = 600.0
 CI_POLL_INTERVAL_S = 15.0
 
-# gh's statusCheckRollup mixes two GraphQL shapes: a CheckRun's terminal outcome is
-# its `conclusion` field (only meaningful once `status == "COMPLETED"`); a legacy
-# commit StatusContext instead carries `state` directly, with no separate pending
-# marker beyond `state == "PENDING"`.
-FAILING_CI_CONCLUSIONS = frozenset({"FAILURE"})
+# How long a rollup with no check in it counts as "not reported yet" rather than as a
+# repo without CI: GitHub takes a moment to create the checks of a new push.
+CI_EMPTY_ROLLUP_GRACE_S = 60.0
 
 # The complement for a *commit* self-update is about to deploy (spec
-# 20260929T050000Z). `evaluate_ci_checks` above tolerates everything that is not
-# FAILURE, which is right for a PR whose gate is about authoring a fix; it is wrong
+# 20260929T050000Z). `evaluate_ci_checks` below tolerates everything that is not a
+# failed outcome (`auto_fix.FAILING_CI_STATES`), which is right for a PR whose gate is about authoring a fix; it is wrong
 # here, because a CANCELLED / TIMED_OUT / ACTION_REQUIRED / STALE runner is not
 # green, and an unrecognised conclusion string is not evidence of anything. So this
 # set is an allowlist, not a denylist.
@@ -72,6 +73,8 @@ class GateVerdict:
 
     passed: bool
     reason: str | None = None
+    # False when the gate could not reach an answer, so `passed=False` is not a finding.
+    confirmed: bool = True
 
 
 def remote_owner_and_repo(repo_path: Path) -> tuple[str, str]:
@@ -93,31 +96,13 @@ def remote_owner_and_repo(repo_path: Path) -> tuple[str, str]:
 # ---------------------------------------------------------------------------
 
 
-def _is_pending_check(check: dict[str, object]) -> bool:
-    status = check.get("status")
-    if status is not None:
-        return status != "COMPLETED"
-    return check.get("state") == "PENDING"
-
-
-def _conclusion_of(check: dict[str, object]) -> str | None:
-    """The terminal outcome of one check, whichever of the two rollup shapes it is."""
-    conclusion = check.get("conclusion")
-    if conclusion is not None:
-        return str(conclusion)
-    state = check.get("state")
-    return str(state) if state is not None else None
-
-
 def evaluate_ci_checks(checks: Sequence[dict[str, object]]) -> GateVerdict:
-    """Evaluate an already-settled statusCheckRollup: fail on any FAILURE conclusion,
-    tolerate SKIPPED and NEUTRAL (and everything else that isn't FAILURE)."""
-    failing = [c for c in checks if _conclusion_of(c) in FAILING_CI_CONCLUSIONS]
+    """Evaluate an already-settled statusCheckRollup: fail on any failed outcome,
+    tolerate SKIPPED, NEUTRAL, CANCELLED and everything else."""
+    failing = failed_checks(list(checks))
     if not failing:
         return GateVerdict(passed=True)
-    names = ", ".join(
-        str(c.get("name") or c.get("context") or "unknown") for c in failing
-    )
+    names = ", ".join(c.name for c in failing)
     return GateVerdict(passed=False, reason=f"CI check(s) failed: {names}")
 
 
@@ -126,40 +111,12 @@ def evaluate_ci_checks(checks: Sequence[dict[str, object]]) -> GateVerdict:
 # ---------------------------------------------------------------------------
 
 
-def _normalise_token(value: object) -> str | None:
-    """Uppercase, whitespace-trimmed copy of one API token, or None if absent.
-
-    The REST check-runs API speaks lowercase (`"completed"`, `"success"`) and the
-    GraphQL rollup speaks uppercase (`"COMPLETED"`, `"SUCCESS"`). Comparing a raw
-    value against the uppercase constants above therefore classifies *every* real
-    REST check as pending.
-    """
-    if value is None:
-        return None
-    return str(value).strip().upper()
-
-
-def _is_pending_check_normalised(check: dict[str, object]) -> bool:
-    status = _normalise_token(check.get("status"))
-    if status is not None:
-        return status != "COMPLETED"
-    return _normalise_token(check.get("state")) == "PENDING"
-
-
-def _conclusion_of_normalised(check: dict[str, object]) -> str | None:
-    return _normalise_token(check.get("conclusion") or check.get("state"))
-
-
-def _check_name(check: dict[str, object]) -> str:
-    return str(check.get("name") or check.get("context") or "unknown")
-
-
 def evaluate_commit_checks(checks: Sequence[dict[str, object]]) -> GateVerdict:
     """Is this *commit* green enough to install? Case-normalised; safe for both the
     REST check-runs shape and the GraphQL rollup shape.
 
-    Deliberately stricter than `evaluate_ci_checks`, which fails only on `FAILURE`
-    and is right for a PR the orchestrator is about to fix up. A commit is
+    Deliberately stricter than `evaluate_ci_checks`, which fails only on a failed
+    outcome and is right for a PR the pipeline is about to fix up. A commit is
     different: the host is about to *deploy* it, so
 
     - an empty list defers — an unverifiable commit is not a green one. Note REST
@@ -177,21 +134,22 @@ def evaluate_commit_checks(checks: Sequence[dict[str, object]]) -> GateVerdict:
     if not checks:
         return GateVerdict(passed=False, reason="no check runs reported for the commit")
 
-    pending = [c for c in checks if _is_pending_check_normalised(c)]
+    outcomes = [(check_name(c), check_outcome(c)) for c in checks]
+    pending = [name for name, outcome in outcomes if outcome is None]
     if pending:
-        names = ", ".join(_check_name(c) for c in pending)
-        return GateVerdict(passed=False, reason=f"check(s) still pending: {names}")
+        return GateVerdict(
+            passed=False, reason=f"check(s) still pending: {', '.join(pending)}"
+        )
 
     unaccepted = [
-        c
-        for c in checks
-        if _conclusion_of_normalised(c) not in ACCEPTED_COMMIT_CONCLUSIONS
+        f"{name} ({outcome})"
+        for name, outcome in outcomes
+        if outcome not in ACCEPTED_COMMIT_CONCLUSIONS
     ]
     if unaccepted:
-        names = ", ".join(
-            f"{_check_name(c)} ({_conclusion_of_normalised(c)})" for c in unaccepted
+        return GateVerdict(
+            passed=False, reason=f"check(s) not green: {', '.join(unaccepted)}"
         )
-        return GateVerdict(passed=False, reason=f"check(s) not green: {names}")
 
     return GateVerdict(passed=True)
 
@@ -202,17 +160,20 @@ def run_ci_gate(
     owner: str,
     repo: str,
     pr: int,
+    head_sha: str | None = None,
     timeout_s: float = CI_POLL_TIMEOUT_S,
     poll_interval_s: float = CI_POLL_INTERVAL_S,
+    empty_rollup_grace_s: float = CI_EMPTY_ROLLUP_GRACE_S,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> GateVerdict:
-    """Poll ``gh pr view --json statusCheckRollup`` until every check is non-pending,
-    then evaluate. A FAILURE conclusion routes the PR to stage 7 as a must-fix item
-    (it is not itself a pipeline abort — a lint slip is exactly what stage 7 exists to
-    clean up); this function only reports pass/fail, the caller decides what to do
-    with it. Bounded to `timeout_s` so a stuck check can't eat the deadline."""
-    deadline = clock() + timeout_s
+    """Poll ``gh pr view --json statusCheckRollup`` until every check has an outcome,
+    then evaluate. With `head_sha`, only the checks of that commit count: right after a
+    push GitHub can still answer with the previous head's. This function only reports
+    the result, the caller decides what to do with it. Bounded to `timeout_s` so a stuck
+    check can't eat the deadline; running out of it is an unconfirmed verdict."""
+    start = clock()
+    deadline = start + timeout_s
     while True:
         view = gh.pr_view(owner=owner, repo=repo, number=pr)
         raw_checks = view.get("statusCheckRollup")
@@ -221,14 +182,23 @@ def run_ci_gate(
             if isinstance(raw_checks, list)
             else []
         )
+        stale = head_sha is not None and view.get("headRefOid") != head_sha
 
-        if not checks or all(not _is_pending_check(c) for c in checks):
-            return evaluate_ci_checks(checks)
+        if not stale:
+            if checks:
+                if all(check_outcome(c) is not None for c in checks):
+                    return evaluate_ci_checks(checks)
+            elif clock() >= start + empty_rollup_grace_s:
+                return evaluate_ci_checks(checks)
 
         if clock() >= deadline:
+            waiting = (
+                f" (the PR head is not {head_sha} yet)" if stale and head_sha else ""
+            )
             return GateVerdict(
                 passed=False,
-                reason=f"CI checks still pending after {timeout_s:.0f}s",
+                reason=f"CI checks still pending after {timeout_s:.0f}s{waiting}",
+                confirmed=False,
             )
         sleep(poll_interval_s)
 
@@ -241,7 +211,7 @@ GATE7_REVIEW_THREADS_QUERY = """
 query($owner: String!, $repo: String!, $pr: Int!) {
   repository(owner: $owner, name: $repo) {
     pullRequest(number: $pr) {
-      reviewThreads(first: 50) {
+      reviewThreads(first: 100) {
         nodes {
           id
           isResolved
@@ -366,16 +336,22 @@ def _parse_review_threads(data: dict[str, object]) -> list[ReviewThread]:
 
 
 def evaluate_gate7(
-    threads: Sequence[ReviewThread], *, trusted_authors: frozenset[str] | None = None
+    threads: Sequence[ReviewThread],
+    *,
+    trusted_authors: frozenset[str] | None = None,
+    given_thread_ids: frozenset[str] | None = None,
 ) -> GateVerdict:
-    """Reply coverage: every unresolved thread must carry at least one reply. Kept
-    separate from — and in addition to — the blocking-tag check: neither the old
-    prose gate nor its stricter substitute counted replies at all (issue 035).
+    """Reply coverage and the blocking-tag check. Kept separate from each other: neither
+    the old prose gate nor its stricter substitute counted replies at all (issue 035).
 
-    With ``trusted_authors``, only threads opened by a trusted author count: stage 7 is
-    only given those threads to act on (`pipeline_run._review_feedback`), so a thread
-    from anyone else is not one it was asked to answer. None keeps every thread in
-    scope, which is what the standalone `gate 7` CLI checks."""
+    With ``trusted_authors``, only threads opened by a trusted author count; None keeps
+    every thread in scope, which is what the standalone `gate 7` CLI checks.
+
+    ``given_thread_ids`` are the threads stage 7 was told to answer. A reply is required
+    on exactly those, whatever their state is now (the stage's own push outdates the
+    ones it fixed, and resolving is not answering), and one that is gone counts as
+    unanswered. None requires a reply on every unresolved thread in scope. The
+    blocking-tag check covers every unresolved thread in scope either way."""
     unresolved = [
         t
         for t in threads
@@ -385,19 +361,24 @@ def evaluate_gate7(
             or is_trusted_author(t.first_comment_author, trusted_authors)
         )
     ]
-    unreplied = [t for t in unresolved if not has_reply(t)]
     blocking = [t for t in unresolved if BLOCKING_TAG in t.first_comment_body]
 
-    if not unreplied and not blocking:
-        return GateVerdict(passed=True)
-
     reasons: list[str] = []
-    if unreplied:
-        reasons.append(f"{len(unreplied)} unresolved thread(s) with no reply")
+    if given_thread_ids is None:
+        unreplied = sum(not has_reply(t) for t in unresolved)
+        if unreplied:
+            reasons.append(f"{unreplied} unresolved thread(s) with no reply")
+    else:
+        replied = {t.thread_id for t in threads if has_reply(t)}
+        unanswered = len(given_thread_ids - replied)
+        if unanswered:
+            reasons.append(f"{unanswered} thread(s) stage 7 was given have no reply")
     if blocking:
         reasons.append(
             f"{len(blocking)} unresolved thread(s) still tagged {BLOCKING_TAG}"
         )
+    if not reasons:
+        return GateVerdict(passed=True)
     return GateVerdict(passed=False, reason="; ".join(reasons))
 
 
@@ -418,10 +399,13 @@ def run_gate7(
     repo: str,
     pr: int,
     trusted_authors: frozenset[str] | None = None,
+    given_thread_ids: frozenset[str] | None = None,
 ) -> GateVerdict:
     """Fetch review threads and evaluate reply coverage."""
     threads = fetch_review_threads(gh, owner=owner, repo=repo, pr=pr)
-    return evaluate_gate7(threads, trusted_authors=trusted_authors)
+    return evaluate_gate7(
+        threads, trusted_authors=trusted_authors, given_thread_ids=given_thread_ids
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -706,6 +690,8 @@ def run_stage_gate(
     branch: str | None = None,
     runner: Runner | None = None,
     trusted_authors: frozenset[str] | None = None,
+    given_thread_ids: frozenset[str] | None = None,
+    head_sha: str | None = None,
 ) -> GateVerdict:
     """Dispatch one gate by its CLI stage token. Raises `ValueError` for an unknown token
     or a missing requirement, so the CLI can exit 2 / the pipeline can abort rather than
@@ -744,12 +730,17 @@ def run_stage_gate(
         if pr is None:
             raise ValueError("gate 7 requires a PR number")
         return run_gate7(
-            gh, owner=owner, repo=repo, pr=pr, trusted_authors=trusted_authors
+            gh,
+            owner=owner,
+            repo=repo,
+            pr=pr,
+            trusted_authors=trusted_authors,
+            given_thread_ids=given_thread_ids,
         )
     if token == "ci":
         if pr is None:
             raise ValueError("gate ci requires a PR number")
-        return run_ci_gate(gh, owner=owner, repo=repo, pr=pr)
+        return run_ci_gate(gh, owner=owner, repo=repo, pr=pr, head_sha=head_sha)
     raise ValueError(
         f"unknown gate stage {stage!r} (expected one of {', '.join(GATE_STAGE_CHOICES)})"
     )

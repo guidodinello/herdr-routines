@@ -30,7 +30,10 @@ from herdr_routines.runner_seam import BoundedRunner as Runner
 
 log = logging.getLogger(__name__)
 
-FAILING_CI_STATES = frozenset({"FAILURE", "ERROR", "TIMED_OUT"})
+# The check outcomes that mean the code is at fault, so someone has to fix it. CANCELLED
+# (CI cancels superseded runs), STALE (set by GitHub) and ACTION_REQUIRED (waits for a
+# human) are not.
+FAILING_CI_STATES = frozenset({"FAILURE", "ERROR", "TIMED_OUT", "STARTUP_FAILURE"})
 TIMEOUT_EXIT_CODE = 124
 
 # The branch every pipeline PR is opened against (the pipeline's human merge gate is
@@ -574,8 +577,7 @@ class RealGhClient:
         ``{"total_count": N, "check_runs": [...]}`` — a dict, not a list, so the
         ``check_runs`` key has to be unwrapped. The entries use the *lowercase* REST
         vocabulary (``status: "completed"``, ``conclusion: "success"``), which is
-        why ``gates.evaluate_commit_checks`` normalises case rather than reusing
-        ``_is_pending_check`` (spec 20260929T050000Z finding F5)."""
+        why ``check_outcome`` normalises case (spec 20260929T050000Z finding F5)."""
         exit_code, stdout, stderr = self._run(
             ["gh", "api", f"repos/{owner}/{repo}/commits/{sha}/check-runs"]
         )
@@ -719,6 +721,53 @@ def list_open_prs(
     return result
 
 
+def _token(value: object) -> str:
+    """Uppercase, trimmed copy of one API token, "" when absent. The REST check-runs API
+    speaks lowercase (`"completed"`) and the GraphQL rollup uppercase (`"COMPLETED"`)."""
+    return "" if value is None else str(value).strip().upper()
+
+
+def check_outcome(check: Mapping[str, object]) -> str | None:
+    """The outcome of one check, or None while it is still running.
+
+    GitHub reports two shapes: an Actions check has a `status` and, once that is
+    COMPLETED, a `conclusion`; a commit status has only a `state`. A finished check that
+    names no outcome is "UNKNOWN", which no caller may read as still running."""
+    status = check.get("status")
+    if status is not None and _token(status) != "COMPLETED":
+        return None
+    outcome = _token(check.get("conclusion")) or _token(check.get("state"))
+    if outcome in ("PENDING", "EXPECTED"):
+        return None
+    return outcome or "UNKNOWN"
+
+
+def check_name(check: Mapping[str, object]) -> str:
+    return str(check.get("name") or check.get("context") or "unknown")
+
+
+@dataclass(frozen=True, slots=True)
+class FailedCheck:
+    name: str
+    outcome: str
+    url: str  # "" when GitHub gave none
+
+
+def failed_checks(checks: object) -> list[FailedCheck]:
+    """The failed entries of a `statusCheckRollup`; none when it is not a list."""
+    if not isinstance(checks, list):
+        return []
+    failed: list[FailedCheck] = []
+    for check in checks:
+        if not isinstance(check, dict):
+            continue
+        outcome = check_outcome(check)
+        if outcome in FAILING_CI_STATES:
+            url = check.get("detailsUrl") or check.get("targetUrl") or ""
+            failed.append(FailedCheck(check_name(check), outcome, str(url)))
+    return failed
+
+
 def _has_ci_failure(gh: GhClient, *, owner: str, repo: str, number: int) -> bool:
     """Check if any statusCheckRollup entry is in a failing state."""
     try:
@@ -727,13 +776,7 @@ def _has_ci_failure(gh: GhClient, *, owner: str, repo: str, number: int) -> bool
         log.warning("gh pr view %d failed: %s", number, e)
         return False
 
-    rollup = view.get("statusCheckRollup")
-    if not isinstance(rollup, list):
-        return False
-    for check in rollup:
-        if isinstance(check, dict) and check.get("state") in FAILING_CI_STATES:
-            return True
-    return False
+    return bool(failed_checks(view.get("statusCheckRollup")))
 
 
 def fetch_failing_checks(gh: GhClient, *, owner: str, repo: str, number: int) -> str:
@@ -748,14 +791,7 @@ def fetch_failing_checks(gh: GhClient, *, owner: str, repo: str, number: int) ->
     if not isinstance(rollup, list):
         return "(no check data available)"
 
-    failing: list[str] = []
-    for check in rollup:
-        if not isinstance(check, dict):
-            continue
-        state = check.get("state", "")
-        if state in FAILING_CI_STATES:
-            name = check.get("name", check.get("context", "unknown"))
-            failing.append(f"  - {name}: {state}")
+    failing = [f"  - {c.name}: {c.outcome}" for c in failed_checks(rollup)]
     return "\n".join(failing) if failing else "(no failing checks found)"
 
 

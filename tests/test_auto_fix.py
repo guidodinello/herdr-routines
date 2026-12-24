@@ -111,6 +111,23 @@ def _stub_ensure_repo(monkeypatch: pytest.MonkeyPatch) -> None:
 # ---------------------------------------------------------------------------
 
 
+# Real `statusCheckRollup` entries, trimmed: an Actions check has a `status` and a
+# `conclusion` and no `state`.
+FAILED_ACTIONS_CHECK: dict[str, object] = {
+    "__typename": "CheckRun",
+    "name": "Tests (Python)",
+    "workflowName": "CI",
+    "status": "COMPLETED",
+    "conclusion": "FAILURE",
+}
+GREEN_ACTIONS_CHECK = FAILED_ACTIONS_CHECK | {"conclusion": "SUCCESS"}
+TIMED_OUT_ACTIONS_CHECK = FAILED_ACTIONS_CHECK | {"conclusion": "TIMED_OUT"}
+RUNNING_ACTIONS_CHECK = FAILED_ACTIONS_CHECK | {
+    "status": "IN_PROGRESS",
+    "conclusion": "",
+}
+
+
 class FakeGhClient:
     """In-memory gh client for testing."""
 
@@ -303,11 +320,11 @@ def test_auto_fix_finds_eligible_prs(tmp_path: Path) -> None:
         ],
         pr_views={
             10: {
-                "statusCheckRollup": [{"state": "FAILURE"}],
+                "statusCheckRollup": [FAILED_ACTIONS_CHECK],
                 "headRefName": "auto/fix-1",
             },
             20: {
-                "statusCheckRollup": [{"state": "SUCCESS"}],
+                "statusCheckRollup": [GREEN_ACTIONS_CHECK],
                 "headRefName": "auto/fix-2",
             },
         },
@@ -415,7 +432,7 @@ def test_auto_fix_ignores_non_auto_branch(tmp_path: Path) -> None:
         ],
         pr_views={
             30: {
-                "statusCheckRollup": [{"state": "FAILURE"}],
+                "statusCheckRollup": [FAILED_ACTIONS_CHECK],
                 "headRefName": "feature/not-auto",
             },
         },
@@ -453,7 +470,7 @@ def test_auto_fix_ignores_foreign_author(tmp_path: Path) -> None:
         ],
         pr_views={
             40: {
-                "statusCheckRollup": [{"state": "FAILURE"}],
+                "statusCheckRollup": [FAILED_ACTIONS_CHECK],
                 "headRefName": "auto/fix-foreign",
             },
         },
@@ -492,7 +509,7 @@ def test_auto_fix_caps_max_prs_per_tick(tmp_path: Path) -> None:
         ],
         pr_views={
             n: {
-                "statusCheckRollup": [{"state": "FAILURE"}],
+                "statusCheckRollup": [FAILED_ACTIONS_CHECK],
                 "headRefName": f"auto/fix-{n}",
             }
             for n in [10, 20, 30, 40, 50]
@@ -852,20 +869,23 @@ def test_auto_fix_graphql_thread_eligibility(tmp_path: Path) -> None:
         user="testuser",
         pr_views={
             1: {
-                "statusCheckRollup": [{"state": "PENDING"}],
+                "statusCheckRollup": [{"context": "ci", "state": "PENDING"}],
                 "headRefName": "auto/fix-1",
             },
             2: {
-                "statusCheckRollup": [{"state": "IN_PROGRESS"}],
+                "statusCheckRollup": [RUNNING_ACTIONS_CHECK],
                 "headRefName": "auto/fix-2",
             },
             3: {
-                "statusCheckRollup": [{"state": "FAILURE"}],
+                "statusCheckRollup": [FAILED_ACTIONS_CHECK],
                 "headRefName": "auto/fix-3",
             },
-            4: {"statusCheckRollup": [{"state": "ERROR"}], "headRefName": "auto/fix-4"},
+            4: {
+                "statusCheckRollup": [{"context": "ci", "state": "ERROR"}],
+                "headRefName": "auto/fix-4",
+            },
             5: {
-                "statusCheckRollup": [{"state": "TIMED_OUT"}],
+                "statusCheckRollup": [TIMED_OUT_ACTIONS_CHECK],
                 "headRefName": "auto/fix-5",
             },
         },
@@ -1388,7 +1408,7 @@ def test_auto_fix_pr_trigger_unchanged(tmp_history_path: Path) -> None:
         user="testuser",
         pr_views={
             1: {
-                "statusCheckRollup": [{"state": "FAILURE"}],
+                "statusCheckRollup": [FAILED_ACTIONS_CHECK],
                 "headRefName": "auto/fix-1",
             },
         },

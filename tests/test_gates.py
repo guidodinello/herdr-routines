@@ -7,6 +7,8 @@ deploy (spec 20260929T050000Z finding F5).
 
 from collections.abc import Mapping, Sequence
 
+import pytest
+
 from herdr_routines.auto_fix import GhClient, PostedBody, RealGhClient, ReviewSearch
 from herdr_routines.gates import (
     BLOCKING_TAG,
@@ -220,6 +222,170 @@ def test_run_ci_gate_bounds_the_poll() -> None:
     assert "pending" in (verdict.reason or "")
 
 
+def _actions_check(conclusion: str, *, name: str = "pytest") -> dict[str, object]:
+    return {
+        "__typename": "CheckRun",
+        "name": name,
+        "status": "COMPLETED",
+        "conclusion": conclusion,
+    }
+
+
+_RUNNING_CHECK: dict[str, object] = {
+    "__typename": "CheckRun",
+    "name": "pytest",
+    "status": "IN_PROGRESS",
+    "conclusion": "",
+}
+
+
+class _FakeClock:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
+@pytest.mark.parametrize("conclusion", ["FAILURE", "TIMED_OUT", "STARTUP_FAILURE"])
+def test_ci_gate_fails_on_every_failed_outcome(conclusion: str) -> None:
+    verdict = evaluate_ci_checks([_actions_check(conclusion)])
+    assert verdict.passed is False
+    assert "pytest" in (verdict.reason or "")
+
+
+@pytest.mark.parametrize(
+    "conclusion", ["CANCELLED", "SKIPPED", "NEUTRAL", "STALE", "ACTION_REQUIRED"]
+)
+def test_ci_gate_tolerates_outcomes_that_are_not_the_codes_fault(
+    conclusion: str,
+) -> None:
+    assert evaluate_ci_checks([_actions_check(conclusion)]).passed is True
+
+
+def test_ci_gate_reads_a_commit_status() -> None:
+    verdict = evaluate_ci_checks([{"context": "CLA Signing", "state": "FAILURE"}])
+    assert verdict.passed is False
+    assert "CLA Signing" in (verdict.reason or "")
+
+
+@pytest.mark.parametrize(
+    "first_view",
+    [[{"context": "deploy", "state": "EXPECTED"}], []],
+    ids=["expected-status", "nothing-reported-yet"],
+)
+def test_run_ci_gate_waits_for_a_check_that_has_not_reported(
+    first_view: list[dict[str, object]],
+) -> None:
+    gh = FakeGhClient(
+        pr_views=[
+            {"statusCheckRollup": first_view},
+            {"statusCheckRollup": [_actions_check("FAILURE")]},
+        ]
+    )
+    clock = _FakeClock()
+
+    verdict = run_ci_gate(gh, owner="o", repo="r", pr=1, clock=clock, sleep=clock.sleep)
+
+    assert verdict.passed is False
+    assert "CI check(s) failed" in (verdict.reason or "")
+
+
+def test_run_ci_gate_passes_a_repo_without_ci_after_a_grace_time() -> None:
+    gh = FakeGhClient(pr_views=[{"statusCheckRollup": []}])
+    clock = _FakeClock()
+
+    verdict = run_ci_gate(gh, owner="o", repo="r", pr=1, clock=clock, sleep=clock.sleep)
+
+    assert verdict.passed is True
+    assert 0 < clock.now < 600
+
+
+def test_run_ci_gate_ignores_the_checks_of_another_commit() -> None:
+    """Right after a push GitHub can still answer with the previous head's checks."""
+    gh = FakeGhClient(
+        pr_views=[
+            {
+                "headRefOid": "old",
+                "statusCheckRollup": [_actions_check("SUCCESS")],
+            },
+            {
+                "headRefOid": "new",
+                "statusCheckRollup": [_actions_check("FAILURE")],
+            },
+        ]
+    )
+    clock = _FakeClock()
+
+    verdict = run_ci_gate(
+        gh,
+        owner="o",
+        repo="r",
+        pr=1,
+        head_sha="new",
+        clock=clock,
+        sleep=clock.sleep,
+    )
+
+    assert verdict.passed is False
+    assert verdict.confirmed is True
+    assert "CI check(s) failed" in (verdict.reason or "")
+
+
+def test_run_ci_gate_says_when_it_could_not_confirm() -> None:
+    gh = FakeGhClient(pr_views=[{"statusCheckRollup": [_RUNNING_CHECK]}])
+    clock = _FakeClock()
+
+    verdict = run_ci_gate(
+        gh,
+        owner="o",
+        repo="r",
+        pr=1,
+        timeout_s=30.0,
+        clock=clock,
+        sleep=clock.sleep,
+    )
+
+    assert verdict.passed is False
+    assert verdict.confirmed is False
+
+
+def _unanswered_thread(thread_id: str) -> dict[str, object]:
+    node = {
+        "id": thread_id,
+        "isResolved": False,
+        "comments": {
+            "totalCount": 1,
+            "nodes": [{"author": {"login": "me"}, "body": "[non-blocking] fyi"}],
+        },
+    }
+    pull_request = {"reviewThreads": {"nodes": [node]}}
+    return {"data": {"repository": {"pullRequest": pull_request}}}
+
+
+@pytest.mark.parametrize(
+    ("given", "passed"),
+    [
+        (None, False),
+        (frozenset({"T1"}), False),
+        (frozenset({"T_gone"}), False),
+        (frozenset(), True),
+    ],
+    ids=["standalone", "given", "given-but-missing", "nothing-given"],
+)
+def test_gate7_asks_for_replies_on_the_given_threads(
+    given: frozenset[str] | None, passed: bool
+) -> None:
+    gh = FakeGhClient(review_threads=_unanswered_thread("T1"))
+
+    verdict = run_gate7(gh, owner="o", repo="r", pr=1, given_thread_ids=given)
+
+    assert verdict.passed is passed, verdict.reason
+
+
 # ---------------------------------------------------------------------------
 # Gate 6 — reply coverage (issue 035 acceptance criteria)
 # ---------------------------------------------------------------------------
@@ -341,11 +507,11 @@ def test_evaluate_commit_checks_accepts_rest_and_graphql_shapes() -> None:
 
 def test_evaluate_commit_checks_defers_on_empty_pending_and_bad_conclusions() -> None:
     """Criterion 12. Three ways to fail closed, each a *defer* rather than the
-    FAILURE-only semantics `evaluate_ci_checks` keeps for PRs: an empty list (a
+    failed-outcomes-only semantics `evaluate_ci_checks` keeps for PRs: an empty list (a
     repo that only uses commit statuses yields nothing here — unverifiable is not
     green), anything still pending, and any conclusion outside
     {SUCCESS, SKIPPED, NEUTRAL}. For a commit about to be *deployed* a CANCELLED or
-    TIMED_OUT runner is not green, which is the deliberate divergence from the PR
+    STALE runner is not green, which is the deliberate divergence from the PR
     gate."""
     assert evaluate_commit_checks([]).passed is False
 
@@ -384,7 +550,7 @@ def test_evaluate_commit_checks_defers_on_empty_pending_and_bad_conclusions() ->
         is False
     )
 
-    # The PR gate keeps its existing FAILURE-only semantics, unchanged.
+    # The PR gate tolerates what is not a failed outcome.
     assert (
         evaluate_ci_checks(
             [{"name": "a", "status": "COMPLETED", "conclusion": "CANCELLED"}]

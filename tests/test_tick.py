@@ -1009,6 +1009,33 @@ def test_auto_fix_tick_max_attempts_skip(
 # which a unit test of the predicate alone would never catch.
 
 
+# Real `gh pr view --json statusCheckRollup` entries, trimmed: an Actions check has a
+# `status` and a `conclusion` and no `state`; a commit status has only a `state`.
+_ACTIONS_CHECK_FAILED: dict[str, object] = {
+    "__typename": "CheckRun",
+    "name": "Tests (Python)",
+    "workflowName": "CI",
+    "status": "COMPLETED",
+    "conclusion": "FAILURE",
+    "startedAt": "2026-11-30T05:13:43Z",
+    "completedAt": "2026-11-30T05:15:11Z",
+    "detailsUrl": "https://github.com/guidodinello/herdr-routines/actions/runs/46358153629/job/141646984550",
+}
+_ACTIONS_CHECK_RUNNING: dict[str, object] = _ACTIONS_CHECK_FAILED | {
+    "name": "Lint Python",
+    "status": "IN_PROGRESS",
+    "conclusion": "",
+    "completedAt": "0001-01-01T00:00:00Z",
+}
+_COMMIT_STATUS_FAILED: dict[str, object] = {
+    "__typename": "StatusContext",
+    "context": "CLA Signing",
+    "state": "FAILURE",
+    "startedAt": "2026-12-24T17:00:42Z",
+    "targetUrl": "",
+}
+
+
 class EligiblePrGhClient:
     """gh client returning one PR (#42) eligible via a failing CI check, so the
     pr-target dispatch loop actually reaches `_dispatch_fix_worker` instead of stopping
@@ -1030,7 +1057,7 @@ class EligiblePrGhClient:
         ]
 
     def pr_view(self, *, owner, repo, number):
-        return {"statusCheckRollup": [{"name": "ci", "state": "FAILURE"}]}
+        return {"statusCheckRollup": [_ACTIONS_CHECK_FAILED]}
 
     def graphql(self, query, **variables):
         return {
@@ -1416,6 +1443,95 @@ def test_notify_policy_on_finding_surfaces_fallback_retry_but_on_failure_does_no
     title, body, _sound = client2.notifications[0]
     assert title == "herdr-routines: a done"
     assert body == "via fallback_model=fallback-model"
+
+
+# -- failed checks in both rollup shapes (issue 106) -----------------------------------
+
+
+class RollupGhClient(EligiblePrGhClient):
+    """PR #42 with the given checks and no review thread."""
+
+    def __init__(self, *checks: dict[str, object]) -> None:
+        self._checks = list(checks)
+
+    def pr_view(self, *, owner, repo, number):
+        return {"statusCheckRollup": self._checks}
+
+
+class PromptRecordingClient(FakePrDispatchClient):
+    def __init__(self) -> None:
+        super().__init__()
+        self.prompts: list[str] = []
+
+    def agent_prompt_wait_with_watchdog(self, *, target, text, **kwargs: Any):
+        self.prompts.append(text)
+        return super().agent_prompt_wait_with_watchdog(
+            target=target, text=text, **kwargs
+        )
+
+
+def _auto_fix_tick_over_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *checks: dict[str, object]
+) -> tuple[list[str], list[Any], str]:
+    """One `babysit-prs` tick over PR #42: the prompts sent, the PR's history rows and
+    the job summary."""
+    client = PromptRecordingClient()
+    job = make_auto_fix_job(tmp_path)
+    history_path, outcome = _register_and_run_auto_fix_job(
+        job, tmp_path, monkeypatch, gh_client=RollupGhClient(*checks), client=client
+    )
+    rows = [
+        r
+        for r in read_job(history_path, job.name)
+        if r.extra and r.extra.get("pr_number") == 42
+    ]
+    return client.prompts, rows, outcome.summaries[0]
+
+
+def test_auto_fix_tick_dispatches_for_a_failed_actions_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prompts, rows, _summary = _auto_fix_tick_over_checks(
+        tmp_path, monkeypatch, _ACTIONS_CHECK_FAILED
+    )
+
+    assert rows[-1].extra["eligible_reason"] == "ci_failure"
+    assert "Tests (Python): FAILURE" in prompts[0]
+
+
+def test_auto_fix_tick_does_not_wait_for_the_other_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed check is final, so one that is still running does not delay the fix, and
+    is not itself reported as a failure."""
+    prompts, _rows, _summary = _auto_fix_tick_over_checks(
+        tmp_path, monkeypatch, _ACTIONS_CHECK_RUNNING, _ACTIONS_CHECK_FAILED
+    )
+
+    assert "Tests (Python): FAILURE" in prompts[0]
+    assert "Lint Python" not in prompts[0]
+
+
+def test_auto_fix_tick_leaves_a_pr_with_only_a_running_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prompts, rows, summary = _auto_fix_tick_over_checks(
+        tmp_path, monkeypatch, _ACTIONS_CHECK_RUNNING
+    )
+
+    assert "eligible=0" in summary
+    assert prompts == []
+    assert rows == []
+
+
+def test_auto_fix_tick_dispatches_for_a_failed_commit_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prompts, _rows, _summary = _auto_fix_tick_over_checks(
+        tmp_path, monkeypatch, _COMMIT_STATUS_FAILED
+    )
+
+    assert "CLA Signing: FAILURE" in prompts[0]
 
 
 # -- repository: <url> ensure_repo gate (issue 016) ------------------------------------
