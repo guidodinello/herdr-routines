@@ -1,7 +1,7 @@
 ---
 id: "110"
 title: "One module for facts read from GitHub"
-status: in-progress
+status: done
 priority: medium
 area: runner
 ---
@@ -50,3 +50,8 @@ behind the seam, with a fake for tests. The rule for which authors are trusted l
   A live read of every query found one more: GitHub refused the `issues:opened` query for
   declaring variables it did not use, so such a poll had never succeeded. The `gh` reads that
   run inside a checkout (`gc`, `pick_feature`, `issue_refinement`) are the third PR.
+- **2026-12-24**: third PR, done. The `gh` reads made from a checkout moved to `github.py`
+  (`own_open_prs`, `open_pr_paths`, `merged_prs`, `has_open_pr`), and with them the two
+  copies of the same-repository rule. No module outside `github.py` runs a `gh` read or
+  reads what one prints. `gc` now also warns when `gh` prints something that is not JSON
+  or not a list; a full list of PRs is warned about like the others.

@@ -424,8 +424,8 @@ def maybe_rotate(
     lock is a bounded wait (`HISTORY_LOCK_TIMEOUT_S`, then `RuntimeError`), not a skip; the
     non-blocking skip-and-warn is `run_tick`'s, on the global tick lock it takes around this
     call (issue 079). `Retention`-independent on purpose — the thresholds are
-    passed in, so rotation itself reads no config (the module's only config import is the
-    write-side `ReviewSelectMode` above).
+    passed in, so rotation itself reads no config (the module imports nothing from
+    `config`).
     """
     if max_bytes is None and max_age_days is None:
         return None

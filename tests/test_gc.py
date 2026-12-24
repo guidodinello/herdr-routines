@@ -1568,6 +1568,7 @@ def test_gc_worktrees_root_override_respected(
 # ---------------------------------------------------------------------------
 
 _real_fetch_merged_pr_heads = gc.fetch_merged_pr_heads
+_REAL_CHECK_OPEN_PR = gc.check_open_pr
 
 
 def _fake_gh_merged_prs(
@@ -1730,7 +1731,11 @@ def test_fetch_merged_pr_heads_parses_canned_gh_output(
 
 @pytest.mark.parametrize("stdout", ["not json", '{"headRefName": "auto/a"}', "null"])
 def test_fetch_merged_pr_heads_tolerates_a_malformed_payload(
-    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stdout: str
+    repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stdout: str,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     bin_dir = tmp_path / "fake-bin"
     bin_dir.mkdir()
@@ -1739,7 +1744,11 @@ def test_fetch_merged_pr_heads_tolerates_a_malformed_payload(
     gh.chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
 
+    monkeypatch.setattr(gc, "fetch_merged_pr_heads", _real_fetch_merged_pr_heads)
+
     assert gc.fetch_merged_pr_heads(repo) == {}
+    # "Could not read" is said, so it never passes for "nothing merged".
+    assert "gh pr list --state merged" in capsys.readouterr().err
 
 
 def test_merged_pr_without_a_head_commit_vouches_for_nothing(repo: Path) -> None:
@@ -1818,3 +1827,39 @@ def test_gc_delete_removes_a_merged_branch_whose_worktree_dir_is_gone(
     assert code == 0
     assert f"deleted: {branch}" in out
     assert not _branch_exists(repo, branch)
+
+
+@pytest.mark.parametrize(
+    ("gh_script", "kept"),
+    [
+        ("exit 1", True),
+        ("echo 'not json'", True),
+        ("""echo '{"message": "Bad credentials"}'""", True),
+        ("echo '[]'", False),
+    ],
+    ids=["gh-fails", "not-json", "not-a-list", "no-open-pr"],
+)
+def test_gc_delete_keeps_a_pipeline_branch_it_cannot_ask_about(
+    repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    gh_script: str,
+    kept: bool,
+) -> None:
+    """A merged, idle pipeline branch is deleted only when GitHub says it has no open PR."""
+    branch = "auto/pipeline-20260822T000000Z"
+    _git(repo, "branch", branch, "main")
+    bin_dir = tmp_path / "fake-bin"
+    bin_dir.mkdir()
+    gh = bin_dir / "gh"
+    gh.write_text(f"#!/bin/sh\n{gh_script}\n")
+    gh.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(gc, "check_open_pr", _REAL_CHECK_OPEN_PR)
+
+    code, _, err = _gc_delete(repo, capsys)
+
+    assert code == 0
+    assert _branch_exists(repo, branch) is kept
+    assert (f"gh pr list for {branch}" in err) is kept

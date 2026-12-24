@@ -16,12 +16,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, TextIO
 
+from herdr_routines.github import GitHubError, MergedPr, has_open_pr, merged_prs
+
 OrphanKind = Literal["dangling-symlink", "nonempty-dir", "empty-dir"]
 
 BRANCH_PATTERN = "refs/heads/auto/*"
 PIPELINE_PREFIX = "auto/pipeline-"
 GIT_TIMEOUT_SECONDS = 30
-GH_TIMEOUT_SECONDS = 30
 DEFAULT_OLDER_THAN_DAYS = 14
 
 # Issue 045: debris left in the worktree parent dir once `gc` removes a registered
@@ -170,44 +171,17 @@ def list_auto_branches(repo: Path) -> list[str] | None:
 
 
 def check_open_pr(repo: Path, branch: str) -> bool:
-    """True when ``branch`` has an open PR upstream, via ``gh pr list --head``.
+    """True when ``branch`` has an open PR upstream, or when that cannot be read.
 
-    Any ``gh`` failure (not installed, not authenticated, no configured remote) warns
-    and reports False rather than raising. That is the "assume collectable" direction,
-    which is safe here because this only feeds the dry-run *listing* — issue 039 keeps
-    the delete half unconditionally excluding every ``auto/pipeline-*`` branch, so a
-    wrong False here can misreport an inventory row, never cause a deletion.
+    ``gc --delete`` asks too, so a ``gh`` that cannot answer (not installed, not
+    authenticated, no configured remote, an unreadable reply) warns and counts as an
+    open PR: a branch that cannot be judged is kept.
     """
     try:
-        proc = subprocess.run(
-            [
-                "gh",
-                "pr",
-                "list",
-                "--head",
-                branch,
-                "--state",
-                "open",
-                "--json",
-                "number",
-            ],
-            cwd=repo,
-            capture_output=True,
-            text=True,
-            timeout=GH_TIMEOUT_SECONDS,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as e:
-        _warn(f"gh pr list failed for {branch}: {e}")
-        return False
-    if proc.returncode != 0:
-        _warn(f"gh pr list failed for {branch}: {proc.stderr.strip()}")
-        return False
-    try:
-        data = json.loads(proc.stdout)
-    except json.JSONDecodeError:
-        return False
-    return bool(data)
+        return has_open_pr(repo, branch)
+    except GitHubError as e:
+        _warn(str(e))
+        return True
 
 
 def _default_pipeline_worktrees_root() -> Path:
@@ -327,19 +301,6 @@ def detect_base(repo: Path) -> str:
     return "main"
 
 
-GH_MERGED_PR_LIMIT = 500
-
-
-@dataclass(frozen=True, slots=True)
-class MergedPr:
-    """One merged PR as ``gh`` reports it: the commit its head branch ended on and when
-    it merged. ``head_oid`` is None when ``gh`` did not report one, which can vouch for
-    nothing."""
-
-    head_oid: str | None
-    merged_at: str | None
-
-
 def fetch_merged_pr_heads(repo: Path) -> dict[str, list[MergedPr]]:
     """``headRefName`` -> every merged PR that used that head branch name, via a single
     batched ``gh pr list`` call.
@@ -352,7 +313,7 @@ def fetch_merged_pr_heads(repo: Path) -> dict[str, list[MergedPr]]:
     open-PR check) keeps the network cost flat as the branch count grows.
 
     A branch *name* is not an identity: it can be reused after its PR merged, shared with
-    a fork's PR, or gain commits afterwards. So each PR carries its ``headRefOid`` and
+    a fork's PR, or gain commits afterwards. So each PR carries its head commit and
     every PR of a name is kept; ``merged_pr_for`` decides which, if any, covers the local
     branch.
 
@@ -365,49 +326,10 @@ def fetch_merged_pr_heads(repo: Path) -> dict[str, list[MergedPr]]:
     alone, same "degrade to the old, safe answer" direction as ``check_open_pr``.
     """
     try:
-        proc = subprocess.run(
-            [
-                "gh",
-                "pr",
-                "list",
-                "--state",
-                "merged",
-                "--limit",
-                str(GH_MERGED_PR_LIMIT),
-                "--json",
-                "headRefName,headRefOid,mergedAt",
-            ],
-            cwd=repo,
-            capture_output=True,
-            text=True,
-            timeout=GH_TIMEOUT_SECONDS,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as e:
-        _warn(f"gh pr list --state merged failed: {e}")
+        return merged_prs(repo)
+    except GitHubError as e:
+        _warn(str(e))
         return {}
-    if proc.returncode != 0:
-        _warn(f"gh pr list --state merged failed: {proc.stderr.strip()}")
-        return {}
-    try:
-        data = json.loads(proc.stdout)
-    except json.JSONDecodeError:
-        return {}
-    if not isinstance(data, list):
-        return {}
-    prs: dict[str, list[MergedPr]] = {}
-    for item in data:
-        if not isinstance(item, dict) or not isinstance(item.get("headRefName"), str):
-            continue
-        oid = item.get("headRefOid")
-        merged_at = item.get("mergedAt")
-        prs.setdefault(item["headRefName"], []).append(
-            MergedPr(
-                head_oid=oid if isinstance(oid, str) else None,
-                merged_at=merged_at if isinstance(merged_at, str) else None,
-            )
-        )
-    return prs
 
 
 def _parse_iso_datetime(value: str | None) -> datetime | None:

@@ -619,7 +619,7 @@ def test_pipeline_structural_derivation(
             )
         return original_run(cmd, **kwargs)
 
-    monkeypatch.setattr(pick_feature_module.subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "run", fake_run)
     out = io.StringIO()
     code = run_pick_feature(
         issues_dir,
@@ -790,7 +790,7 @@ def _fake_gh_pr_list(
             stderr="" if returncode == 0 else "boom",
         )
 
-    monkeypatch.setattr(pick_feature_module.subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "run", fake_run)
 
 
 def test_open_pr_issue_ids_scans_only_own_same_repo_prs(
