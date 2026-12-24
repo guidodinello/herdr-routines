@@ -263,7 +263,7 @@ def test_open_issues(monkeypatch: pytest.MonkeyPatch) -> None:
         "author": {"login": "me"},
         "labels": {"nodes": [{"name": "bug"}]},
     }
-    Recorded(monkeypatch, _issue_page([node, {}], cursor=None))
+    Recorded(monkeypatch, _issue_page([node], cursor=None))
 
     (issue,) = RealGhClient().open_issues(owner="o", repo="r")
 
@@ -283,6 +283,16 @@ def test_open_issues_reads_every_page() -> None:
 
     assert [issue.number for issue in issues] == list(range(250, 0, -1))
     assert len(wire.argvs) == 3
+
+
+@pytest.mark.parametrize("node", [{}, "junk"])
+def test_an_unreadable_issue_is_not_left_out(
+    monkeypatch: pytest.MonkeyPatch, node: object
+) -> None:
+    Recorded(monkeypatch, _issue_page([{"number": 1}, node], cursor=None))
+
+    with pytest.raises(GitHubError):
+        RealGhClient().open_issues(owner="o", repo="r")
 
 
 @pytest.mark.parametrize("cursor", ["", "c1"], ids=["no-cursor", "cursor-not-moving"])

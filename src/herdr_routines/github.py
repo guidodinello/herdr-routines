@@ -572,8 +572,7 @@ class RealGhClient:
             owner=owner,
             repo=repo,
         )
-        issues = (_issue(node) for _, nodes in pages for node in nodes)
-        return tuple(issue for issue in issues if issue is not None)
+        return tuple(_issue(node) for _, nodes in pages for node in nodes)
 
     def pull_request(self, *, owner: str, repo: str, number: int) -> PullRequestDetail:
         what = f"gh pr view {number}"
@@ -1028,12 +1027,11 @@ def _pull_request(node: object) -> PullRequest | None:
     )
 
 
-def _issue(node: object) -> Issue | None:
-    if not isinstance(node, dict):
-        return None
+def _issue(value: object) -> Issue:
+    node = _object(value, "issue")
     number = _int(node.get("number"))
     if number is None:
-        return None
+        raise GitHubError("an open issue has no number")
     login = _login(node)
     return Issue(
         number=number,
