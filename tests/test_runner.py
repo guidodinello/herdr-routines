@@ -885,6 +885,7 @@ def test_execute_run_keeps_underlying_reason_when_disk_not_full(
     outcome = execute_run(job, client, run_id="a-run-038c")  # type: ignore[arg-type]
     assert outcome.state == "failed"
     assert outcome.reason == "agent_not_interactive"
+    assert outcome.error is not None and "boom" in outcome.error
 
 
 # ---------------------------------------------------------------------------

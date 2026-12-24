@@ -71,6 +71,7 @@ class FakeHerdr:
         self.started: list[dict[str, Any]] = []
         self.prompts: list[str] = []
         self.timeouts: list[int] = []
+        self.read_lines: list[int] = []
 
     def _open(self, how: str, **kwargs: Any) -> str:
         self.calls.append(how)
@@ -124,6 +125,7 @@ class FakeHerdr:
 
     def agent_read_visible(self, target: str, *, lines: int = 200) -> str:
         self.calls.append("read_screen")
+        self.read_lines.append(lines)
         if self.on_read is not None:
             self.on_read()
         if self.read_error is not None:
@@ -384,6 +386,7 @@ _ENDS = {
     "settled": lambda: FakeHerdr("idle"),
     "blocked": lambda: FakeHerdr("blocked"),
     "blocked_on_wall": lambda: FakeHerdr("blocked", screen=WALL),
+    "settled_on_wall": lambda: FakeHerdr("idle", screen=WALL),
     "unknown": lambda: FakeHerdr("unknown"),
     "working": lambda: FakeHerdr("working"),
     "killed_on_wall": lambda: FakeHerdr(
@@ -394,7 +397,13 @@ _ENDS = {
 _LEFT_OPEN: dict[KeepPane, set[str]] = {
     "never": set(),
     "for_a_person": {"blocked", "unknown"},
-    "once_settled": {"blocked", "unknown", "settled", "blocked_on_wall"},
+    "once_settled": {
+        "blocked",
+        "unknown",
+        "settled",
+        "blocked_on_wall",
+        "settled_on_wall",
+    },
 }
 
 
@@ -422,6 +431,7 @@ def test_the_screen_is_saved_before_the_session_id_is_read_and_the_pane_closed(
     end = _run(client, _task(tmp_path))
 
     assert client.calls[-3:] == ["read_screen", "session_id", "close"]
+    assert client.read_lines == [200]
     assert _tail(tmp_path).read_text() == "stuck"
     assert end.tail == ""
 
@@ -773,3 +783,4 @@ def test_run_agent_returns_when_a_wind_up_call_fails(
 
     assert end.pane_id == "w1:p1"
     assert end.kind in ("blocked", "settled")
+    assert client.calls[-1] == "close"
