@@ -8,13 +8,14 @@ Design notes (see the issue for the full incident writeup):
   `~/.herdr/worktrees/herdr-routines/auto-pipeline-*/` (the shared worktree the
   orchestrator creates, `orchestrator-prompt.md` Prerequisite 1) that have no terminal
   report yet.
-- A run is failed immediately, no deadline wait, when the host booted after the
+- A run is acted on immediately, no deadline wait, when the host booted after the
   orchestrator's last `state.json` write (`system_boot_epoch` vs the file's mtime): a
   reboot kills the orchestrator *and* its `systemd-run` launcher unit outright, so the
   run is definitively over — waiting out its 7h deadline just delays the failure
   notification (real incident: 2026-09-07 run, host rebooted 16 min in, watchdog only
   reaped it 7.5h later). A rebooted run still goes through the resume path when it is
-  otherwise eligible.
+  otherwise eligible. After a reboot this sweep alone decides what happens to the run
+  (resume or report); tick only records the report (issue 107).
 - Otherwise a run is only touched when **both** hold: `now > deadline_epoch + grace`
   (30 min grace so this never races a live orchestrator that is itself draining an
   in-flight `--wait` and about to write its own partial report at deadline,
@@ -41,7 +42,9 @@ Design notes (see the issue for the full incident writeup):
   stage-7 report, and fires the same notification channel routine job failures already
   use.
 - At most `MAX_PIPELINE_RESUMES` automatic resumes total (tracked by `resume_count`);
-  after that it falls back to kill-and-report.
+  after that it falls back to kill-and-report. A run that history already closed goes
+  straight to kill-and-report, and a resumed one keeps its launch's trigger, attempt and
+  failure markers.
 
 Deliberately **not** wired through `tick.py`'s job-dispatch model: every job there
 issues an agent prompt (`_process_job`/`_process_gated_job`/`_process_pipeline_job`
@@ -63,7 +66,13 @@ from pathlib import Path
 from logger import get_logger
 
 from herdr_routines.herdr import HerdrClient, HerdrCliError
-from herdr_routines.history import HistoryExtra, HistoryRecord, append, read_all
+from herdr_routines.history import (
+    TERMINAL_STATES,
+    HistoryExtra,
+    HistoryRecord,
+    append,
+    read_all,
+)
 from herdr_routines.pipeline_prepare import write_state_json, write_terminal_report
 from herdr_routines.pipeline_stages import STAGES, StageSpec
 
@@ -86,7 +95,8 @@ PIPELINE_UNIT_PREFIX = "herdr-pipeline-"
 PIPELINE_UNIT_GLOB = PIPELINE_UNIT_PREFIX + "{run_id}*"
 SYSTEMCTL_TIMEOUT_SECONDS = 10
 
-WORKTREE_GLOB = "auto-pipeline-*"
+WORKTREE_PREFIX = "auto-pipeline-"
+WORKTREE_GLOB = WORKTREE_PREFIX + "*"
 STATE_JSON_NAME = "state.json"
 
 # A reboot is unambiguous proof the orchestrator is dead: nothing survives it. When the
@@ -259,11 +269,10 @@ def _candidate_report_paths(
     reports_dir: Path, run_id: str, raw_state: Mapping[str, object]
 ) -> list[Path]:
     """Every path this run's terminal report could plausibly live at. The orchestrator
-    records the exact path under `artifact_paths.report` (same field `ps.py`'s
-    `_resolve_report_path` trusts first); the repo's own docs disagree on the mirrored
-    convention between `<run_id>.md` (`orchestrator-prompt.md`, `design.md:185`) and
-    `pipeline-<run_id>.md` (`design.md:344`'s real example) — check both rather than pick
-    one and risk reporting on a run that already finished cleanly."""
+    records the exact path under `artifact_paths.report`; the repo's own docs disagree on
+    the mirrored convention between `<run_id>.md` (`orchestrator-prompt.md`,
+    `design.md:185`) and `pipeline-<run_id>.md` (`design.md:344`'s real example) — check
+    both rather than pick one and risk reporting on a run that already finished cleanly."""
     paths = []
     artifacts = raw_state.get("artifact_paths")
     if isinstance(artifacts, dict):
@@ -359,8 +368,8 @@ def find_inflight_runs(
 ) -> list[InflightRun]:
     """Every parseable `state.json` under `worktrees_root/auto-pipeline-*/` that has no
     terminal report yet. Unreadable/malformed files are skipped with a warning
-    (fail-open, matching `ps.py`'s `scan_pipeline_runs`). A run's deadline comes from
-    `recorded_deadlines` (tick's history) when present, else from its `state.json`."""
+    (fail-open). A run's deadline comes from `recorded_deadlines` (tick's history) when
+    present, else from its `state.json`."""
     if not worktrees_root.exists():
         return []
     runs = []
@@ -369,6 +378,27 @@ def find_inflight_runs(
         if run is not None:
             runs.append(run)
     return runs
+
+
+def pipeline_run_ids_with_state(worktrees_root: Path) -> set[str]:
+    """Lowercased run ids of every run whose worktree holds a `state.json`, finished or
+    not; the file is not parsed. `iterdir`/`stat` rather than `glob`/`exists`, which can
+    swallow permission errors: a caller that deletes files must not read "can't look" as
+    "no runs"."""
+    try:
+        worktrees = list(worktrees_root.iterdir())
+    except FileNotFoundError:
+        return set()
+    run_ids = set()
+    for worktree in worktrees:
+        if not worktree.name.startswith(WORKTREE_PREFIX):
+            continue
+        try:
+            (worktree / STATE_JSON_NAME).stat()
+        except FileNotFoundError, NotADirectoryError:
+            continue
+        run_ids.add(worktree.name.removeprefix(WORKTREE_PREFIX).lower())
+    return run_ids
 
 
 def _heartbeat_last_line(log_path: Path) -> str | None:
@@ -651,6 +681,14 @@ def _resume_plan(
     )
     if matching is None:
         return None, "no running history record for this run"
+    # Contention skips have no run_id, so None must not match them.
+    if matching.run_id is not None and any(
+        rec.job == matching.job
+        and rec.run_id == matching.run_id
+        and rec.state in TERMINAL_STATES
+        for rec in recorded_history
+    ):
+        return None, "history already has a terminal record for this run"
     recorded_deadline = (matching.extra or {}).get("deadline_epoch")
     if not isinstance(recorded_deadline, int) or isinstance(recorded_deadline, bool):
         recorded_deadline = run.deadline_epoch
@@ -673,8 +711,26 @@ def _resume_plan(
     )
 
 
+def _carried_extra(record: HistoryRecord) -> HistoryExtra:
+    """What the launch recorded about its job that a resume must keep, since the watchdog
+    never loads the job config (issue 068). A key that is absent (older records) or
+    mistyped is left out."""
+    extra = record.extra or {}
+    carried = HistoryExtra()
+    trigger = extra.get("trigger")
+    if isinstance(trigger, str):
+        carried["trigger"] = trigger
+    attempt = extra.get("attempt")
+    if isinstance(attempt, int) and not isinstance(attempt, bool):
+        carried["attempt"] = attempt
+    markers = extra.get("failure_markers")
+    if isinstance(markers, list) and all(isinstance(m, str) for m in markers):
+        carried["failure_markers"] = markers
+    return carried
+
+
 def _resume_argv(plan: _ResumePlan, run: InflightRun) -> list[str]:
-    return [
+    argv = [
         "systemd-run",
         "--user",
         "--collect",
@@ -699,6 +755,9 @@ def _resume_argv(plan: _ResumePlan, run: InflightRun) -> list[str]:
         "--wait-timeout-ms",
         str(plan.budget_ms),
     ]
+    for marker in _carried_extra(plan.matching).get("failure_markers", []):
+        argv += ["--failure-marker", marker]
+    return argv
 
 
 def _resume_run(
@@ -736,6 +795,7 @@ def _resume_run(
             state="running",
             run_id=plan.matching.run_id,
             extra=HistoryExtra(
+                **_carried_extra(plan.matching),
                 pipeline_run_id=run.run_id,
                 report=str(plan.report_path),
                 unit=plan.unit_name,

@@ -448,12 +448,13 @@ rolls even if the file was last touched just now.
 accumulate, so `prune` sweeps them:
 
 - `prune reports` collects top-level entries in the reports dir older than
-  `retention.reports_max_age_days` (default 90) — reports, failure tails, and finished runs'
-  `state.json` alike. Selection is mtime-based and top-level only, like the `/tmp` reap; a stray
-  subdirectory is left for a human. An **in-flight pipeline run is protected regardless of
-  age** — the same `ps` predicate, "its final report has not been written yet" — because
-  deleting its `state.json` makes `ps` drop the row and `pick_feature` re-pick the same issue.
-  A finished run's report is collectable; that is the point.
+  `retention.reports_max_age_days` (default 90) — reports and failure tails alike.
+  Selection is mtime-based and top-level only, like the `/tmp` reap; a stray subdirectory is
+  left for a human. **A pipeline run's files are protected regardless of age while its
+  worktree holds a `state.json`**, finished or not: with the report gone and the worktree
+  still there, the watchdog reads the run as unfinished and writes a false "failed" report.
+  They become collectable once the worktree is removed (the weekly gc does it for merged
+  runs).
 - `prune history` collects rolls older than 365 days. The live `history.jsonl` is never a
   candidate. Deliberately conservative: deleting the *earliest* roll can make `first_seen_at`
   return `None` for a long-lived job, which re-registers it and shifts the `job_registered_at`

@@ -10,7 +10,7 @@
 #
 # Rotation is a rename, never a delete, and runs at the end of every tick. Deleting is
 # always explicit: `herdr-routines prune reports --dry-run` lists what would go, `--yes`
-# does it. Reports of an in-flight pipeline run are protected regardless of age.
+# does it. A pipeline run's reports are protected while its worktree exists.
 
 # retention:
 #   history_max_bytes: 10485760   # roll history.jsonl aside past 10 MiB (null = never)

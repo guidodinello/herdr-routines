@@ -75,9 +75,9 @@ from herdr_routines.pipeline_flow import (
     _classify_pipeline_outcome,
     _launch_pipeline_run,
     _open_pipeline_run,
-    _pipeline_host_rebooted_mid_run,
     _pipeline_run_is_live,
     _pipeline_stage_independence_issue,
+    _waiting_for_watchdog_after_reboot,
     pipeline_report_path,
 )
 from herdr_routines.pipeline_watchdog import (
@@ -1526,37 +1526,16 @@ def _decide_pipeline_job(
         # window between systemd-run returning and the launcher script's `herdr agent
         # start` landing (workspace create + a settle sleep) looks identical from here —
         # a naive check would kill a perfectly healthy run's history record on the very
-        # next tick. Only a report (handled above), a host reboot (handled here), or a
-        # genuinely stale deadline (handled below) is allowed to close this run out.
-        if _pipeline_host_rebooted_mid_run(bare_run_id):
-            append(
-                history_path,
-                HistoryRecord.new(
-                    ts=now,
-                    job=job.name,
-                    state="failed",
-                    run_id=open_run.run_id,
-                    extra=HistoryExtra(
-                        reason="host_rebooted", pipeline_run_id=bare_run_id
-                    ),
-                ),
-            )
-            if _notify_gate(job, "failure"):
-                _notify(
-                    client,
-                    f"herdr-routines: {job.name} failed",
-                    body="host rebooted mid-run",
-                    sound="request",
-                )
-            return f"{job.name}: failed (host_rebooted)", True
-
+        # next tick. Only a report (handled above) or a genuinely stale deadline (handled
+        # below) is allowed to close this run out. After a reboot the watchdog decides
+        # (resume or report), so the deadline is held until it has had its chance.
         stale = find_stale_running(
             history_path,
             job.name,
             timeout_ms=(job.deadline_ms or 0) + PIPELINE_RECONCILE_GRACE_MS,
             now=now,
         )
-        if stale is None:
+        if stale is None or _waiting_for_watchdog_after_reboot(bare_run_id, now=now):
             return f"{job.name}: in flight ({open_run.run_id})", False
 
         append(
