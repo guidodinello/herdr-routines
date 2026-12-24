@@ -159,11 +159,16 @@ def _process_event_target(
     run_id: str,
     check: GateCheck,
     trusted_review_authors: tuple[str, ...] = DEFAULT_TRUSTED_REVIEW_AUTHORS,
+    on_demand: bool = False,
 ) -> tuple[str, bool]:
     """Event-triggered gate (issue 014): poll `gh` for matching events, diff the IDs
     against `last_seen_event_ids`, and dispatch one worker per new event (capped by
     `max_workers_per_tick`). No new event → clean pass, no agent, no worktree; a
     poll failure fails closed as a gate error (never a silent green).
+
+    The tick polls every few minutes, so its poll writes no row and sends nothing when it
+    has nothing to say. A run somebody asked for (`on_demand`: `run` or `/job`) always
+    does both: it has a `running` row to close and a person waiting for the answer.
 
     ``trusted_review_authors`` scopes an `issues:opened` poll without `match.author`
     to issues from trusted authors (`poll_github_event`)."""
@@ -306,24 +311,31 @@ def _process_event_target(
     def _watermark() -> list[str]:
         return [e.event_id for e in events if e.event_id in seen | handled]
 
+    def _must_be_recorded() -> bool:
+        """Whether a poll that starts no worker still needs a row: to close a run somebody
+        asked for, to let an event that cleared fire again, or to end a poll outage."""
+        changed = set(_watermark()) != set(last_seen or [])
+        return on_demand or previous_poll_failed or changed
+
     if not new_events:
-        append(
-            history_path,
-            HistoryRecord.new(
-                ts=now,
-                job=job.name,
-                state="done",
-                run_id=run_id,
-                extra=HistoryExtra(
-                    gate="passed",
-                    target=event_target,
-                    query=check.query,
-                    polled=len(events),
-                    last_seen_event_ids=_watermark(),
+        if _must_be_recorded():
+            append(
+                history_path,
+                HistoryRecord.new(
+                    ts=now,
+                    job=job.name,
+                    state="done",
+                    run_id=run_id,
+                    extra=HistoryExtra(
+                        gate="passed",
+                        target=event_target,
+                        query=check.query,
+                        polled=len(events),
+                        last_seen_event_ids=_watermark(),
+                    ),
                 ),
-            ),
-        )
-        if _notify_gate(job, "success"):
+            )
+        if on_demand and _notify_gate(job, "success"):
             _notify(client, f"herdr-routines: {job.name} done", sound="done")
         return f"{job.name}: done (no new events)", False
 
@@ -392,13 +404,14 @@ def _process_event_target(
     walls = last_quota_walls(history_path, job.name, field="event_id", now=now)
     candidates.sort(key=lambda event: walls[event.event_id])
 
-    wait_until = quota_wait_until(history_path, job.name, now=now)
+    # The wait keeps the tick from hammering a walled model. Somebody asking for a run is a
+    # reason to try it again.
+    wait_until = (
+        None if on_demand else quota_wait_until(history_path, job.name, now=now)
+    )
     if wait_until is not None and candidates:
-        # Start nothing and, normally, write nothing: there is no `running` row to close,
-        # and the events stay unhandled. A changed watermark is still recorded, so an
-        # event that clears and returns during the wait fires afterwards, and so is a
-        # poll that answered again, so a second outage is not silent.
-        if set(_watermark()) != set(last_seen or []) or previous_poll_failed:
+        # Start nothing, and leave the events unhandled so they fire after the wait.
+        if _must_be_recorded():
             append(
                 history_path,
                 HistoryRecord.new(
