@@ -19,7 +19,7 @@ from herdr_routines.history import (
     append,
     read_job,
 )
-from herdr_routines.scheduled import run_limit_ms
+from herdr_routines.schedule import run_limit_ms
 from herdr_routines.tick import run_tick
 from tests.dispatch_modules import patch_dispatch
 from tests.test_audit_dispatch import _job as _audit_job

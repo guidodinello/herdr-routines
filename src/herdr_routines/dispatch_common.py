@@ -607,7 +607,7 @@ def _reap_agents_of_rebooted_run(
 
 def _live_agent_exists(client: HerdrClient, job: Job) -> bool:
     """Cross-process safety net (docs/plan-v1.md §4): catches a live `rt-<name>` agent that
-    survived a lost/rotated history.jsonl, which `is_currently_running` can't see since it
+    survived a lost/rotated history.jsonl, which `schedule.open_run` can't see since it
     reads only history. "Live" means actually still mid-run (agent_status in
     LIVE_AGENT_STATUSES), not merely registered — a finished agent stays registered under
     `herdr agent list` until its tab is closed, so name presence alone would make a recurring

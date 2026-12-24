@@ -30,7 +30,6 @@ from herdr_routines.auto_fix import (
 )
 from herdr_routines.config import (
     DEFAULT_REPORTS_MAX_AGE_DAYS,
-    MULTI_TARGET_SELECTORS,
     TINY_HISTORY_MAX_BYTES,
     ConfigError,
     Job,
@@ -53,9 +52,6 @@ from herdr_routines.history import (
     TRIGGER_REQUEST,
     HistoryExtra,
     default_history_path,
-    first_seen_at,
-    is_currently_running,
-    last_scheduled_terminal_run,
     last_terminal_run,
     read_job,
 )
@@ -108,13 +104,14 @@ from herdr_routines.runner import (
     default_reports_dir,
     make_run_id,
 )
-from herdr_routines.schedule import Decision, decide
-from herdr_routines.scheduled import (
-    build_scheduled_rows,
-    effective_cron,
-    render_scheduled,
-    run_limit_ms,
+from herdr_routines.schedule import (
+    Decision,
+    decide,
+    is_stale,
+    open_run,
+    tick_budget_ms,
 )
+from herdr_routines.scheduled import build_scheduled_rows, render_scheduled
 from herdr_routines.self_update import default_state_path, run_self_update
 from herdr_routines.table import render_table
 from herdr_routines.telegram_spawn import (
@@ -798,29 +795,17 @@ def _cmd_status(args: argparse.Namespace) -> int:
         last = last_terminal_run(history_path, job.name)
         last_desc = f"{last.state} at {last.ts.isoformat()}" if last else "never run"
         enabled_desc = "" if job.enabled else " [disabled]"
-        if is_currently_running(
-            history_path, job.name, timeout_ms=run_limit_ms(job), now=now
-        ):
+        records = read_job(history_path, job.name)
+        run = open_run(records)
+        if run is not None and not is_stale(job, run, now=now):
             print(f"{job.name}{enabled_desc}: last={last_desc}; running")
             continue
-        cron = effective_cron(job)
-        if cron is None:
-            # Event / request only (issues 075, 077): nothing for the schedule to decide.
-            print(f"{job.name}{enabled_desc}: last={last_desc}; no schedule")
-            continue
-        result = decide(
-            cron=cron,
-            timezone=job.timezone,
-            catch_up_minutes=job.catch_up_minutes,
-            now=now,
-            last_terminal=last_scheduled_terminal_run(history_path, job.name),
-            job_registered_at=first_seen_at(history_path, job.name) or now,
-        )
         due_desc = {
+            Decision.NOT_SCHEDULED: "no schedule",
             Decision.NOT_DUE: "not due",
             Decision.RUN: "due now",
             Decision.MISSED: "missed",
-        }[result.decision]
+        }[decide(job, records, now=now).decision]
         print(f"{job.name}{enabled_desc}: last={last_desc}; {due_desc}")
     return 0
 
@@ -1152,63 +1137,8 @@ def _check_systemd_timeout(config: RoutinesConfig, unit_path: Path) -> list[str]
         ]
 
     # A tick runs every due job sequentially in one service invocation, so the worst case is
-    # every enabled job being due at once. A gated job with checks runs gate checks plus
-    # dispatches up to max_workers_per_tick fix workers sequentially, each bounded by
-    # timeout_ms on top of the job's start timeout. For base-target: start + gate_slop +
-    # sum(check.timeout_ms) + timeout_ms (worker re-runs checks inside timeout_ms). For
-    # pr-target: start + gate_slop + sum(check.timeout_ms) + max_workers * timeout_ms
-    # + max_workers * sum(check.timeout_ms) (each worker may re-run all checks).
-    GATE_SLOP_S = 60  # covers worktree add/remove + pr_health polling
-    total_job_seconds = 0.0
-    for job in enabled_jobs:
-        # kind: pipeline never runs in the tick process — it launches a detached
-        # systemd-run unit and returns immediately (issue 026) — so it contributes
-        # nothing to tick's own worst-case sequential runtime. A default `timeout_ms`
-        # would otherwise silently inflate the required TimeoutStartSec by ~30 min.
-        if job.kind == "pipeline":
-            continue
-        # kind: audit (issue 058) runs the audit, then at most one fix worker, in
-        # sequence: slop + audit.timeout_ms + timeout_ms. A skill audit is an agent, so it
-        # waits on start_timeout_ms too — one start per agent.
-        if job.kind == "audit":
-            audit = job.require_audit()
-            agent_starts = 1 if audit.command is not None else 2
-            total_job_seconds += (
-                agent_starts * job.start_timeout_ms / 1000
-                + GATE_SLOP_S
-                + audit.timeout_ms / 1000
-                + job.timeout_ms / 1000
-            )
-            continue
-        if job.kind == "gated":
-            gate_time_s = sum(c.timeout_ms for c in job.require_checks()) / 1000
-            if job.require_target() == "base":
-                total_job_seconds += (
-                    job.start_timeout_ms / 1000
-                    + GATE_SLOP_S
-                    + gate_time_s
-                    + job.timeout_ms / 1000
-                )
-            else:
-                total_job_seconds += (
-                    job.start_timeout_ms / 1000
-                    + GATE_SLOP_S
-                    + gate_time_s
-                    + job.max_workers_per_tick * job.timeout_ms / 1000
-                    + job.max_workers_per_tick * gate_time_s
-                )
-        else:
-            # Scale by max_targets_per_run: a multi-target run (issue 076) acts on one
-            # target at a time, each bounded by start + run, plus the worktree/gh slop
-            # once. Retries run on later ticks (issue 088), so one tick never runs more
-            # than one attempt per job. Jobs are still dispatched sequentially; only the
-            # lock held across them narrowed (issue 079).
-            total_job_seconds += (
-                GATE_SLOP_S if job.pick in MULTI_TARGET_SELECTORS else 0
-            ) + (
-                max(1, job.max_targets_per_run)
-                * (job.start_timeout_ms + job.timeout_ms)
-            ) / 1000
+    # every enabled job being due at once.
+    total_job_seconds = sum(tick_budget_ms(job) for job in enabled_jobs) / 1000
     required_s = total_job_seconds + SYSTEMD_TIMEOUT_MARGIN_SECONDS
     if unit_timeout_s < required_s:
         message = (

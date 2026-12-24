@@ -27,10 +27,10 @@ from herdr_routines.history import (
     HistoryRecord,
     HistoryState,
     append,
-    last_scheduled_terminal_run,
     read_job,
 )
 from herdr_routines.runner import RunOutcome
+from herdr_routines.schedule import Due, decide
 from tests.dispatch_modules import patch_dispatch
 from tests.test_github_event import (
     EVENT_LABEL,
@@ -117,6 +117,14 @@ def _run_cli(monkeypatch: pytest.MonkeyPatch, job: Job, *extra: str) -> int:
     config = RoutinesConfig(jobs=(job,))
     monkeypatch.setattr(cli, "_load_config_or_exit", lambda args: config)
     return cli.main(["run", job.name, *extra])
+
+
+def _counted_from(job: Job, history: Path) -> HistoryRecord | None:
+    """The record the schedule counts from, asked two days on, when a run is surely owed."""
+    records = read_job(history, job.name)
+    due = decide(job, records, now=records[-1].ts + timedelta(days=2))
+    assert isinstance(due, Due)
+    return due.counted_from
 
 
 def _register(history: Path, job: Job, *, at: datetime) -> None:
@@ -243,7 +251,7 @@ def test_manual_run_does_not_consume_scheduled_occurrence(
     assert scheduled_run.extra["scheduled_for"] == OCCURRENCE.isoformat()
 
 
-def test_last_scheduled_terminal_run_ignores_manual_runs(tmp_path: Path) -> None:
+def test_the_schedule_counts_from_no_manual_run(tmp_path: Path) -> None:
     path = tmp_path / "history.jsonl"
     base = datetime(2026, 10, 20, 9, tzinfo=UTC)
 
@@ -267,12 +275,12 @@ def test_last_scheduled_terminal_run_ignores_manual_runs(tmp_path: Path) -> None
     rec(11, "done", "a-man", gate="passed")
     rec(12, "interrupted_unknown", "a-man", reason="stale_running_record")
     rec(13, "failed", "a-tagged", trigger="manual")
-    last = last_scheduled_terminal_run(path, "a")
+    last = _counted_from(_job(tmp_path), path)
     assert last is not None and last.run_id == "a-sched"
 
     # Resuming a *scheduled* run id manually must not un-count its original terminal.
     rec(20, "running", "a-sched", trigger="manual")
-    last = last_scheduled_terminal_run(path, "a")
+    last = _counted_from(_job(tmp_path), path)
     assert last is not None and last.run_id == "a-sched"
     assert last.ts == base + timedelta(minutes=1)
 

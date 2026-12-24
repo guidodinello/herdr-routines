@@ -21,14 +21,14 @@ from herdr_routines.history import (
     HistoryRecord,
 )
 from herdr_routines.runner import make_run_id
-from herdr_routines.schedule import next_occurrence_after
+from herdr_routines.schedule import Due, ScheduleResult
 
 TICK_INTERVAL_SECONDS = 300
 RETRY_PENDING_REASON = "retry_pending"
 RETRY_DROPPED_REASON = "retry_dropped"
 # Contention says "the retry is still owed", so it must not consume a pending retry.
 # `agent_name_live` is not in NOT_A_RUN_REASONS: unlike the skips that are, it does consume
-# the cron occurrence (`history.last_scheduled_terminal_run` counts it).
+# the cron occurrence (`schedule.decide` counts from it).
 CONTENTION_REASONS = NOT_A_RUN_REASONS | {"agent_name_live"}
 
 RetryDecision = Literal["drop", "due", "wait"]
@@ -114,24 +114,19 @@ def dispatched_occurrence(records: list[HistoryRecord], run_id: str) -> Occurren
 
 
 def retry_decision(
-    pending: PendingRetry,
-    *,
-    cron: str | None,
-    timezone: str,
-    since: datetime,
-    now: datetime,
+    pending: PendingRetry, due: ScheduleResult, *, now: datetime
 ) -> RetryDecision:
     """Whether a pending retry is due now, superseded by a cron occurrence, or waiting.
 
-    It is superseded only while an occurrence after `since`, the job's last scheduled
-    terminal record, is still owed: the base `schedule.decide` counts from. The retry of an
-    event run is never superseded: it takes no cron occurrence's place, and the event is
-    not polled again."""
-    if (
-        cron is not None
-        and pending.trigger != TRIGGER_EVENT
-        and next_occurrence_after(cron, timezone, since) <= now
-    ):
+    `due` is `schedule.decide`'s answer for the job. The retry is superseded only while an
+    occurrence is owed. The retry of an event run is never superseded: it takes no cron
+    occurrence's place, and the event is not polled again.
+
+    The tick asks about a pending retry before it acts on `due`, so a due cron occurrence
+    waits while an event run's retry waits out its backoff, and with a short
+    `catch_up_minutes` it can end as `missed`. Running the cron first would lose the retry,
+    since any terminal record resolves it."""
+    if isinstance(due, Due) and pending.trigger != TRIGGER_EVENT:
         return "drop"
     if now >= pending.due_at:
         return "due"

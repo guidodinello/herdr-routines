@@ -341,7 +341,7 @@ def test_no_automatic_deletion_outside_prune(
 def test_prune_rolled_history_leaves_the_live_file(tmp_path: Path) -> None:
     """`prune history` collects rolls only, and only past the window. Off by default at the
     config level (no threshold, no schedule), so this is reachable only by typing the
-    command — the earliest roll is exactly the record `first_seen_at` depends on."""
+    command — the earliest roll holds exactly the job's first record."""
     history_path = tmp_path / "history.jsonl"
     append(history_path, HistoryRecord(ts=NOW, job="a", state="registered"))
     old_roll = rolled_path(history_path, NOW - timedelta(days=800))

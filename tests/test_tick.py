@@ -827,7 +827,7 @@ def test_failure_not_flagged_for_the_stale_running_recovery_path(
     run_tick(config, history_path, client=client, now=t0)  # type: ignore[arg-type] # registers
 
     # Simulate a crashed prior tick: a "running" record with no terminal record for its run_id,
-    # old enough (past timeout_ms + STALE_MARGIN) that find_stale_running flags it.
+    # old enough (past timeout_ms + STALE_MARGIN) that the tick finds it stale.
     stale_ts = t0 + timedelta(seconds=1)
     append(
         history_path,

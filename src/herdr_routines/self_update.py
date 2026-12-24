@@ -90,10 +90,11 @@ from herdr_routines.gates import (
     evaluate_commit_checks,
     remote_owner_and_repo,
 )
+from herdr_routines.history import read_job
 from herdr_routines.host_drift import DriftFinding, format_findings
-from herdr_routines.pipeline_flow import _open_pipeline_run
 from herdr_routines.runner_seam import SubprocessRunner as Runner
 from herdr_routines.runner_seam import _real_runner
+from herdr_routines.schedule import open_run
 from herdr_routines.tick import hold_job_locks, tick_lock
 
 log = get_logger(__name__)
@@ -377,9 +378,9 @@ def validate_subprocess(
 def pipeline_run_open(config: RoutinesConfig, history_path: Path) -> str | None:
     """Name of a `kind: pipeline` job with a run in flight, else None.
 
-    Deliberately `tick._open_pipeline_run` and not `is_currently_running`: the
-    question here is "is there a run in flight", with no staleness clock folded in,
-    and those are two separate predicates by design. This guard is not redundant
+    Deliberately `schedule.open_run` without `is_stale`: the question here is "is
+    there a run in flight", with no staleness clock folded in. This guard is not
+    redundant
     with the tick lock — a pipeline run's real work happens in a detached
     `systemd-run --user` unit that holds no lock for its (hours-long) life, so the
     lock protects the launch/reconcile boundary and this protects the run itself.
@@ -387,7 +388,7 @@ def pipeline_run_open(config: RoutinesConfig, history_path: Path) -> str | None:
     for job in config.jobs:
         if job.kind != "pipeline":
             continue
-        if _open_pipeline_run(history_path, job.name) is not None:
+        if open_run(read_job(history_path, job.name)) is not None:
             return job.name
     return None
 

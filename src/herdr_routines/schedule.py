@@ -1,23 +1,63 @@
-"""Due/missed/skip decision for one job at one tick.
+"""Whether a job is due, whether a run of it is open, and how long a run may take.
 
-Pure: takes `now` and history records as arguments rather than reading the clock or the
-history file itself, so every case in docs/plan-v1.md §4 is exercisable without mocking time
-or touching disk. See test_schedule.py for the cases that actually matter (never-run-before,
-grace window, latest-occurrence-only, DST fall-back).
+Pure: takes the job, its history records and `now` as arguments rather than reading the clock
+or the history file itself, so every case in docs/plan-v1.md §4 is exercisable without mocking
+time or touching disk. See test_schedule.py for the cases that actually matter
+(never-run-before, grace window, latest-occurrence-only, DST fall-back).
+
+What a caller must know:
+
+- `records` are this job's records, oldest first.
+- Order in the tick: `open_run` first. If that makes the caller append a record
+  (`interrupted_unknown`), read again before `decide`, because the new record moves the base.
+- Which records use up a cron occurrence: any terminal record of a cron run, or one with no
+  trigger, uses up every occurrence up to its time; `agent_name_live` and `missed` do. Skips
+  in `history.NOT_A_RUN_REASONS` do not, nor does any off-schedule run.
+- "Ends its run" is a separate rule: a `checkout_busy` skip with a `run_id` ends the run and
+  leaves the occurrence owed.
+- A pending retry (`retry.py`) goes before the cron answer. While an event run's retry waits
+  out its backoff, a due cron occurrence waits too, and with a short `catch_up_minutes` it can
+  end as `missed`. Kept on purpose: running the cron first would lose the retry, since any
+  terminal record resolves it.
+- Errors: `run_limit_ms` and what builds on it raise for a pipeline job with no `deadline_ms`
+  or an audit job with no `audit`. `load_config` never builds one.
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from enum import Enum
 from typing import Literal, TypedDict
 from zoneinfo import ZoneInfo
 
 from croniter import croniter
 
-from herdr_routines.history import HistoryRecord
+from herdr_routines.config import MULTI_TARGET_SELECTORS, GateCheck, Job
+from herdr_routines.history import (
+    NOT_A_RUN_REASONS,
+    STALE_MARGIN,
+    TERMINAL_STATES,
+    TRIGGER_CRON,
+    HistoryRecord,
+)
+
+# How far past `deadline_ms` tick waits for a terminal report before declaring a silently
+# dead orchestrator itself. Deliberately generous — pipeline_watchdog.py is the fast path
+# (deadline + 30min grace, checked every 15min) and normally writes the report long before
+# this trips; this is the slow backstop for "the watchdog timer itself isn't running"
+# (the documented "Known limitation": issue 026 doesn't promise a bound tighter than this).
+PIPELINE_RECONCILE_GRACE_MS = 60 * 60 * 1000  # 1h
+
+# Worktree add/remove and pr_health polling, on top of a run's own agents and checks.
+GATE_SLOP_MS = 60_000
+
+# Upper bound for next-fire search; a valid crontab fires at least once a year except
+# for leap-day-only expressions ("0 0 29 2 *"), which legitimately render as "never".
+NEXT_FIRE_HORIZON = timedelta(days=366)
 
 
 class Decision(Enum):
+    NOT_SCHEDULED = "not_scheduled"
     NOT_DUE = "not_due"
     RUN = "run"
     MISSED = "missed"  # too late to catch up; nothing to run
@@ -34,7 +74,17 @@ class _SkippedFields(TypedDict, total=False):
 
 
 @dataclass(frozen=True, slots=True)
+class NotScheduled:
+    """The tick runs this job on no cron: an event or request only job, or its event check
+    is its gate."""
+
+    decision: Literal[Decision.NOT_SCHEDULED] = Decision.NOT_SCHEDULED
+
+
+@dataclass(frozen=True, slots=True)
 class NotDue:
+    """No cron occurrence is owed."""
+
     decision: Literal[Decision.NOT_DUE] = Decision.NOT_DUE
 
 
@@ -49,9 +99,12 @@ class Due:
     skipped_occurrences: int = 0  # earlier occurrences in the interval, collapsed
     skipped_first: datetime | None = None
     skipped_last: datetime | None = None
+    # The last scheduled terminal record, the base the occurrences were counted from;
+    # None for a job that has none yet.
+    counted_from: HistoryRecord | None = None
 
 
-ScheduleResult = NotDue | Due
+ScheduleResult = NotScheduled | NotDue | Due
 
 
 def occurrences_since(
@@ -96,25 +149,100 @@ def next_occurrence_after(cron: str, tz_name: str, after: datetime) -> datetime:
     return croniter(cron, after.astimezone(ZoneInfo(tz_name))).get_next(datetime)
 
 
-def decide(
-    *,
-    cron: str,
-    timezone: str,
-    catch_up_minutes: int,
-    now: datetime,
-    last_terminal: HistoryRecord | None,
-    job_registered_at: datetime,
-) -> ScheduleResult:
-    """Decide what a tick should do for one job right now.
+def effective_cron(job: Job) -> str | None:
+    """The cron the tick decides on, or None when it decides on none: an event / request
+    only job, or a gated job whose `github_event` check is its trigger (issue 077).
 
-    `last_terminal` is the most recent terminal-state history record for this job (see
-    history.last_terminal_run), or None if the job has never finished. `job_registered_at` is
-    when the job was first seen by any tick — used as the clock's starting point for a job
-    that has never run, so a brand-new job does not immediately backfill (docs/plan-v1.md §4
-    step 1).
+    A routine with both a cron and an event trigger still uses its cron."""
+    _, event_is_gate = event_trigger_for(job)
+    return None if event_is_gate else job.cron
+
+
+def event_trigger_for(job: Job) -> tuple[GateCheck | None, bool]:
+    """The job's event trigger, and whether it is a gated `github_event` check moved onto
+    the trigger path (issue 077).
+
+    `load_config` sets `trigger_event` for such a job; a directly-built `Job` may still
+    carry only the check, so infer it here too. The second element is True only for the
+    migrated form: it keeps 014's per-event budget and skips the cron path, since the
+    check *is* the gate."""
+    if job.kind == "gated":
+        for check in job.checks or ():
+            if check.kind == "github_event":
+                return (job.trigger_event or check), True
+    return job.trigger_event, False
+
+
+def next_fire(job: Job, *, now: datetime) -> datetime | None:
+    """The next cron fire, strictly after `now` and in the job's timezone, or None with no
+    cron or none within `NEXT_FIRE_HORIZON`."""
+    cron = effective_cron(job)
+    if cron is None:
+        return None
+    fire = next_occurrence_after(cron, job.timezone, now)
+    return fire if fire <= now.astimezone(UTC) + NEXT_FIRE_HORIZON else None
+
+
+def _is_off_schedule(record: HistoryRecord) -> bool:
+    trigger = (record.extra or {}).get("trigger")
+    return trigger is not None and trigger != TRIGGER_CRON
+
+
+def _last_scheduled_run(records: Sequence[HistoryRecord]) -> HistoryRecord | None:
+    """The last terminal record of a scheduled run, skipping those of off-schedule runs
+    (issues 074, 075): `decide` counts from it, so a manual, request or event run never
+    consumes the next cron occurrence or shifts the missed-run window.
+
+    A terminal record is off-schedule when its own `trigger` is not `cron`, or when the latest
+    `running` record before it with the same run_id does. The second clause covers the
+    terminals the gated / review / audit cycles write without knowing the trigger, and the
+    `interrupted_unknown` / pipeline-reconcile records, which reuse the run's run_id. "Latest
+    before it" keeps `run --run-id <scheduled run_id>` from un-counting that run's original
+    scheduled terminal record.
+
+    Records whose reason is in `NOT_A_RUN_REASONS` are ignored (issue 079). A
+    `collapsed_earlier_occurrences` record reports occurrences skipped *before* the one now
+    being dispatched; a `dispatch_in_flight` or `checkout_busy` skip reports that a
+    dispatcher lost a lock, and a `quota_wait` skip that the model cannot be asked yet.
+    Counting any of them would let contention, or a refused manual run, consume a cron
+    occurrence that no run has served."""
+    off_schedule_run_ids: set[str] = set()
+    scheduled: HistoryRecord | None = None
+    for record in records:
+        if record.state == "running" and record.run_id:
+            if _is_off_schedule(record):
+                off_schedule_run_ids.add(record.run_id)
+            else:
+                off_schedule_run_ids.discard(record.run_id)
+        elif record.state in TERMINAL_STATES:
+            if (record.extra or {}).get("reason") in NOT_A_RUN_REASONS:
+                continue
+            off_schedule = _is_off_schedule(record) or (
+                record.run_id is not None and record.run_id in off_schedule_run_ids
+            )
+            if not off_schedule:
+                scheduled = record
+    return scheduled
+
+
+def decide(
+    job: Job, records: Sequence[HistoryRecord], *, now: datetime
+) -> ScheduleResult:
+    """What the job's cron asks for at `now`.
+
+    The occurrences owed are those after the last scheduled terminal record. A job that has
+    none counts from its first record (its registration), so a brand-new job does not
+    immediately backfill (docs/plan-v1.md §4 step 1); with no record at all nothing is owed.
     """
-    since = last_terminal.ts if last_terminal is not None else job_registered_at
-    occurrences = occurrences_since(cron, timezone, since, now)
+    cron = effective_cron(job)
+    if cron is None:
+        return NotScheduled()
+    last = _last_scheduled_run(records)
+    if last is not None:
+        since = last.ts
+    else:
+        since = records[0].ts if records else now
+    occurrences = occurrences_since(cron, job.timezone, since, now)
 
     if not occurrences:
         return NotDue()
@@ -122,7 +250,7 @@ def decide(
     latest = occurrences[-1]
     earlier = occurrences[:-1]
     late = now - latest
-    grace = timedelta(minutes=catch_up_minutes)
+    grace = timedelta(minutes=job.catch_up_minutes)
 
     skipped_kwargs: _SkippedFields = {}
     if earlier:
@@ -137,6 +265,7 @@ def decide(
             decision=Decision.RUN,
             occurrence=latest,
             late_seconds=late.total_seconds(),
+            counted_from=last,
             **skipped_kwargs,
         )
 
@@ -144,5 +273,90 @@ def decide(
         decision=Decision.MISSED,
         occurrence=latest,
         late_seconds=late.total_seconds(),
+        counted_from=last,
         **skipped_kwargs,
     )
+
+
+def _is_progress(record: HistoryRecord) -> bool:
+    """Whether a record reports on one PR, target or event, and so does not end its run.
+    An ending that carries an `event_id` (`no_target`, `selector_failed`) copies the
+    occurrence, so it has a `trigger` too."""
+    extra = record.extra or {}
+    return "pr_number" in extra or ("event_id" in extra and "trigger" not in extra)
+
+
+def open_run(records: Sequence[HistoryRecord]) -> HistoryRecord | None:
+    """The latest `running` record whose run has not written its own ending, however old.
+
+    A row about one PR, target or event reports progress and does not end the run: it has a
+    `pr_number`, or an `event_id` and no `trigger`. A polled event run of a gated job writes
+    no `running` record, so it is never open here; one started by `run` or `/job` is."""
+    latest = next((r for r in reversed(records) if r.state == "running"), None)
+    if latest is None:
+        return None
+    ended = latest.run_id is not None and any(
+        r.run_id == latest.run_id and r.state in TERMINAL_STATES and not _is_progress(r)
+        for r in records
+    )
+    return None if ended else latest
+
+
+def is_stale(job: Job, run: HistoryRecord, *, now: datetime) -> bool:
+    """Whether `run` is older than `run_limit_ms(job)` plus `STALE_MARGIN`. Stale by time
+    only: a held job lock proves a run alive, and only the tick can probe it."""
+    limit = timedelta(milliseconds=run_limit_ms(job))
+    return now > run.ts + limit + STALE_MARGIN
+
+
+def run_limit_ms(job: Job) -> int:
+    """How long one run of this job may take before its `running` record is stale."""
+    if job.kind == "pipeline":
+        return job.require_deadline_ms() + PIPELINE_RECONCILE_GRACE_MS
+    if job.kind == "audit":
+        # One run spans the audit and the fix worker.
+        return job.require_audit().timeout_ms + job.timeout_ms
+    if job.kind == "gated":
+        # A PR gate runs its workers one after the other inside one run (issue 112).
+        return job.timeout_ms * (job.max_workers_per_tick if job.target == "pr" else 1)
+    # A multi-target run (issue 076) acts on one target after the other.
+    return job.timeout_ms * max(1, job.max_targets_per_run)
+
+
+def tick_budget_ms(job: Job) -> int:
+    """The longest one run can hold the tick's process, for systemd's TimeoutStartSec: the
+    run limit plus agent starts, checks and worktree work, and 0 for a detached pipeline."""
+    # kind: pipeline never runs in the tick process — it launches a detached
+    # systemd-run unit and returns immediately (issue 026) — so it contributes
+    # nothing to tick's own worst-case sequential runtime.
+    if job.kind == "pipeline":
+        return 0
+    # kind: audit (issue 058) runs the audit, then at most one fix worker, in
+    # sequence. A skill audit is an agent, so it waits on start_timeout_ms too — one
+    # start per agent.
+    if job.kind == "audit":
+        agent_starts = 1 if job.require_audit().command is not None else 2
+        return agent_starts * job.start_timeout_ms + GATE_SLOP_MS + run_limit_ms(job)
+    if job.kind == "gated":
+        # A gated job with checks runs gate checks plus dispatches up to
+        # max_workers_per_tick fix workers sequentially, each bounded by timeout_ms on top
+        # of the job's start timeout. For base-target: start + gate_slop +
+        # sum(check.timeout_ms) + timeout_ms (worker re-runs checks inside timeout_ms).
+        # For pr-target each worker may also re-run all checks.
+        gate_time_ms = sum(c.timeout_ms for c in job.require_checks())
+        check_runs = (
+            1 if job.require_target() == "base" else 1 + job.max_workers_per_tick
+        )
+        return (
+            job.start_timeout_ms
+            + GATE_SLOP_MS
+            + gate_time_ms * check_runs
+            + run_limit_ms(job)
+        )
+    # A multi-target run (issue 076) acts on one target at a time, each bounded by start +
+    # run, plus the worktree/gh slop once. Retries run on later ticks (issue 088), so one
+    # tick never runs more than one attempt per job. Jobs are still dispatched
+    # sequentially; only the lock held across them narrowed (issue 079).
+    slop_ms = GATE_SLOP_MS if job.pick in MULTI_TARGET_SELECTORS else 0
+    starts_ms = max(1, job.max_targets_per_run) * job.start_timeout_ms
+    return slop_ms + starts_ms + run_limit_ms(job)

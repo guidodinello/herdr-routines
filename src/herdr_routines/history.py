@@ -388,8 +388,8 @@ def rolled_path(path: Path, now: datetime) -> Path:
     `runner.make_run_id` uses, so roll names sort strictly chronologically and match repo
     convention. Deliberately NOT `<YYYYMM>`: two size-triggered rolls in one month would
     need a disambiguator, and the obvious one breaks lexicographic ordering (`-` < `.`),
-    which would feed a wrong `first_seen_at` — and therefore a wrong `job_registered_at` —
-    into `schedule.decide` (issue 021)."""
+    which would feed `schedule.decide` a wrong first record — the base it counts from for a
+    job with no scheduled run yet (issue 021)."""
     stamp = now.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
     return path.parent / f"{path.stem}-{stamp}{path.suffix}"
 
@@ -507,109 +507,3 @@ def last_terminal_run(path: Path, job_name: str) -> HistoryRecord | None:
         if record.state in TERMINAL_STATES:
             return record
     return None
-
-
-def _is_off_schedule(record: HistoryRecord) -> bool:
-    trigger = (record.extra or {}).get("trigger")
-    return trigger is not None and trigger != TRIGGER_CRON
-
-
-def last_scheduled_terminal_run(path: Path, job_name: str) -> HistoryRecord | None:
-    """Like `last_terminal_run`, but skipping terminal records of off-schedule runs (issues
-    074, 075): `schedule.decide` feeds on this, so a manual, request or event run never
-    consumes the next cron occurrence or shifts the missed-run window.
-
-    A terminal record is off-schedule when its own `trigger` is not `cron`, or when the latest
-    `running` record before it with the same run_id does. The second clause covers the
-    terminals the gated / review / audit cycles write without knowing the trigger, and the
-    `interrupted_unknown` / pipeline-reconcile records, which reuse the run's run_id. "Latest
-    before it" keeps `run --run-id <scheduled run_id>` from un-counting that run's original
-    scheduled terminal record.
-
-    Records whose reason is in `NOT_A_RUN_REASONS` are ignored (issue 079). A
-    `collapsed_earlier_occurrences` record reports occurrences skipped *before* the one now
-    being dispatched; a `dispatch_in_flight` or `checkout_busy` skip reports that a
-    dispatcher lost a lock, and a `quota_wait` skip that the model cannot be asked yet. Counting any of them would let contention, or a refused manual
-    run, consume a cron occurrence that no run has served."""
-    off_schedule_run_ids: set[str] = set()
-    scheduled: HistoryRecord | None = None
-    for record in read_job(path, job_name):
-        if record.state == "running" and record.run_id:
-            if _is_off_schedule(record):
-                off_schedule_run_ids.add(record.run_id)
-            else:
-                off_schedule_run_ids.discard(record.run_id)
-        elif record.state in TERMINAL_STATES:
-            if (record.extra or {}).get("reason") in NOT_A_RUN_REASONS:
-                continue
-            off_schedule = _is_off_schedule(record) or (
-                record.run_id is not None and record.run_id in off_schedule_run_ids
-            )
-            if not off_schedule:
-                scheduled = record
-    return scheduled
-
-
-def has_ever_been_seen(path: Path, job_name: str) -> bool:
-    """Whether any record at all exists for this job (terminal or not)."""
-    return any(read_job(path, job_name, limit=1))
-
-
-def first_seen_at(path: Path, job_name: str) -> datetime | None:
-    """Timestamp of the earliest record for this job (normally its 'registered' record), or
-    None if the job has never been seen. This — not the current tick's `now` — is the correct
-    `job_registered_at` to feed schedule.decide() for a job that has been seen but never had a
-    terminal run yet; using `now` there would make the search window always empty."""
-    records = read_job(
-        path, job_name
-    )  # oldest-first; take the earliest, not read_job's `limit`
-    # (which keeps the most recent N) — we want the first record this job ever got.
-    return records[0].ts if records else None
-
-
-def find_stale_running(
-    path: Path, job_name: str, *, timeout_ms: int, now: datetime
-) -> HistoryRecord | None:
-    """The most recent 'running' record for this job, if it has no later terminal record for the
-    same run_id and has been running longer than timeout_ms + STALE_MARGIN. This is the recovery
-    path for a tick that was killed mid-run — see docs/plan-v1.md §4."""
-    records = read_job(path, job_name)
-    terminal_run_ids = {
-        r.run_id for r in records if r.state in TERMINAL_STATES and r.run_id
-    }
-
-    latest_running: HistoryRecord | None = None
-    for record in records:
-        if record.state == "running":
-            latest_running = record
-
-    if latest_running is None:
-        return None
-    if latest_running.run_id in terminal_run_ids:
-        return None
-
-    deadline = latest_running.ts + timedelta(milliseconds=timeout_ms) + STALE_MARGIN
-    if now <= deadline:
-        return None
-    return latest_running
-
-
-def is_currently_running(
-    path: Path, job_name: str, *, timeout_ms: int, now: datetime
-) -> bool:
-    """True if the job has an active (non-stale) 'running' record with no terminal record yet."""
-    records = read_job(path, job_name)
-    terminal_run_ids = {
-        r.run_id for r in records if r.state in TERMINAL_STATES and r.run_id
-    }
-
-    latest_running: HistoryRecord | None = None
-    for record in records:
-        if record.state == "running":
-            latest_running = record
-
-    if latest_running is None or latest_running.run_id in terminal_run_ids:
-        return False
-
-    deadline = latest_running.ts + timedelta(milliseconds=timeout_ms) + STALE_MARGIN
-    return now <= deadline

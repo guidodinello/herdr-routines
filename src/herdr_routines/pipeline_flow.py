@@ -27,12 +27,10 @@ from herdr_routines.herdr import (
     HerdrCliError,
 )
 from herdr_routines.history import (
-    TERMINAL_STATES,
     HistoryExtra,
     HistoryRecord,
     HistoryState,
     append,
-    read_job,
 )
 from herdr_routines.pipeline_watchdog import (
     PIPELINE_UNIT_PREFIX,
@@ -73,13 +71,6 @@ log = get_logger(__name__)
 # and design.md's TimeoutStartSec precedent): the systemd unit outlives the orchestrator's
 # own `deadline_ms` so it can write a partial report + notify before any kill.
 PIPELINE_UNIT_MARGIN_MS = 600_000
-
-# How far past `deadline_ms` tick waits for a terminal report before declaring a silently
-# dead orchestrator itself. Deliberately generous — pipeline_watchdog.py is the fast path
-# (deadline + 30min grace, checked every 15min) and normally writes the report long before
-# this trips; this is the slow backstop for "the watchdog timer itself isn't running"
-# (the documented "Known limitation": issue 026 doesn't promise a bound tighter than this).
-PIPELINE_RECONCILE_GRACE_MS = 60 * 60 * 1000  # 1h
 
 # How long after a boot tick leaves a run the reboot killed to the watchdog, even past its
 # stale deadline: four watchdog sweeps, time for it to resume or report the run.
@@ -179,26 +170,6 @@ def _classify_pipeline_outcome(report_text: str) -> tuple[HistoryState, str | No
             return "failed", reason_match.group(1)
         return "failed", "orchestrator_failed"
     return "interrupted_unknown", "outcome_marker_unrecognized"
-
-
-def _open_pipeline_run(history_path: Path, job_name: str) -> HistoryRecord | None:
-    """Latest 'running' record for this job with no terminal record for the same run_id
-    yet — regardless of staleness. Deliberately distinct from `is_currently_running`,
-    which folds a clock-based staleness check into the same predicate: the pipeline
-    reconcile below needs "is there an open run" and "has it gone stale" as two separate
-    questions, since staleness alone must never flip a healthy run to failed (see the
-    dispatch-window comment in `_process_pipeline_job`)."""
-    records = read_job(history_path, job_name)
-    terminal_run_ids = {
-        r.run_id for r in records if r.state in TERMINAL_STATES and r.run_id
-    }
-    latest_running: HistoryRecord | None = None
-    for record in records:
-        if record.state == "running":
-            latest_running = record
-    if latest_running is None or latest_running.run_id in terminal_run_ids:
-        return None
-    return latest_running
 
 
 def launch_pipeline(

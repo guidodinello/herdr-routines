@@ -110,21 +110,6 @@ def _event_target(check: GateCheck) -> str:
     return "issue" if check.query == "issues:opened" else "pr"
 
 
-def _event_trigger_for(job: Job) -> tuple[GateCheck | None, bool]:
-    """The job's event trigger, and whether it is a gated `github_event` check moved onto
-    the trigger path (issue 077).
-
-    `load_config` sets `trigger_event` for such a job; a directly-built `Job` may still
-    carry only the check, so infer it here too. The second element is True only for the
-    migrated form: it keeps 014's per-event budget and skips the cron path, since the
-    check *is* the gate."""
-    if job.kind == "gated":
-        for check in job.checks or ():
-            if check.kind == "github_event":
-                return (job.trigger_event or check), True
-    return job.trigger_event, False
-
-
 def _resolve_event_owner_repo(job: Job, check: GateCheck) -> tuple[str, str]:
     """owner/repo for the event poll: the check's explicit `repo:` when set, else the
     job's managed-clone `repository:` URL, else the job repo's `origin` remote. Raises

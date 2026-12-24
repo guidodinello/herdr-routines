@@ -334,7 +334,7 @@ def _review_target_record(
 ) -> HistoryRecord:
     """One per-target history record, shaped per issue 055's "History and report". It carries
     no `trigger`: the occurrence's `running` record and this target's own do, and
-    `last_scheduled_terminal_run` links terminals to them by run_id."""
+    `schedule.decide` links terminals to them by run_id."""
     extra = HistoryExtra(
         target_key=cand.target_key,
         repo=cand.repo,

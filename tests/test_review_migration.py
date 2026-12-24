@@ -29,6 +29,7 @@ from herdr_routines.auto_fix import (
     review_marker,
 )
 from herdr_routines.config import (
+    Job,
     ReviewSelectMode,
     RoutinesConfig,
     TmpHygieneConfig,
@@ -38,10 +39,10 @@ from herdr_routines.history import (
     STALE_MARGIN,
     HistoryRecord,
     append,
-    last_scheduled_terminal_run,
     read_job,
 )
 from herdr_routines.runner import default_reports_dir, substitute_prompt
+from herdr_routines.schedule import Due, decide
 from tests.dispatch_modules import patch_dispatch
 from tests.test_review_scan import ReviewGh, ReviewHerdrClient, _setup_repo
 
@@ -466,6 +467,14 @@ def _load_world_job(world: _World) -> Any:
     return job
 
 
+def _counted_from(job: Job, history: Path) -> HistoryRecord | None:
+    """The record the schedule counts from, asked two days on, when a run is surely owed."""
+    records = read_job(history, job.name)
+    due = decide(job, records, now=records[-1].ts + timedelta(days=2))
+    assert isinstance(due, Due)
+    return due.counted_from
+
+
 def _tick_world(world: _World, job: Any) -> tick.TickOutcome:
     return tick.run_tick(
         RoutinesConfig(jobs=(job,), tmp_hygiene=TmpHygieneConfig(enabled=False)),
@@ -669,7 +678,7 @@ def test_per_target_running_records_carry_the_occurrences_trigger(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Each target's `running` record says what started the run, like the occurrence's own:
-    otherwise `last_scheduled_terminal_run` would take a manual run's terminal for a
+    otherwise `schedule.decide` would take a manual run's terminal for a
     scheduled one and swallow the next cron occurrence."""
     world = _world(tmp_path, monkeypatch, prs=_widgets_prs(1))
     job = dataclasses.replace(_load_world_job(world), request=True)
@@ -699,7 +708,7 @@ def test_per_target_running_records_carry_the_occurrences_trigger(
         ("acme/widgets#6", "request"),
     ]
     # Neither off-schedule run counts as the job's last scheduled one.
-    last = last_scheduled_terminal_run(world.history, "pr-sweeper")
+    last = _counted_from(job, world.history)
     assert last is not None and last.run_id == targets[0][0]
 
 

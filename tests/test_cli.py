@@ -874,7 +874,7 @@ def test_prune_history_uses_its_own_window_and_spares_the_live_file(
 ) -> None:
     """`prune history` collects old *rolls* and never the live file, at any window. The
     built-in 365-day window is deliberately generous — this is a by-name command, and the
-    earliest roll is what `first_seen_at` still needs for a long-lived job (see
+    earliest roll holds a long-lived job's first record (see
     `reports_prune.prune_rolled_history`)."""
     monkeypatch.chdir(tmp_path)
     history_path = Path("history.jsonl")

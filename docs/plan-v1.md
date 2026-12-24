@@ -456,9 +456,8 @@ accumulate, so `prune` sweeps them:
   They become collectable once the worktree is removed (the weekly gc does it for merged
   runs).
 - `prune history` collects rolls older than 365 days. The live `history.jsonl` is never a
-  candidate. Deliberately conservative: deleting the *earliest* roll can make `first_seen_at`
-  return `None` for a long-lived job, which re-registers it and shifts the `job_registered_at`
-  fed into `schedule.decide`. If this is ever wired to a timer, always exclude the most recent
+  candidate. Deliberately conservative: deleting the *earliest* roll can remove a long-lived
+  job's first record, which re-registers it and moves the base `schedule.decide` counts from. If this is ever wired to a timer, always exclude the most recent
   roll first.
 
 Both print the same summary line (`would remove N, kept N fresh, protected N, errors N`) and exit
@@ -686,8 +685,8 @@ kept for anyone picking this up later.
 7. `runner.py` + `tick.py` + `cli.py` — done, 14 + 8 tests. `run --dry-run` prints the exact
    `herdr` argv without executing anything. One real bug caught here too: an early draft passed
    the current tick's `now` as `job_registered_at` for a seen-but-never-run job, which would have
-   made that job's due window permanently empty (`since = now` on every tick, forever). Fixed with
-   `history.first_seen_at`, which tracks the job's actual first-seen timestamp.
+   made that job's due window permanently empty (`since = now` on every tick, forever). Fixed by
+   counting from the job's first record, its actual first-seen timestamp.
 8. `deploy/systemd/` units + `deploy/README.md` — done. `TimeoutStartSec` is finite (not
    `infinity`, per the §3 rationale) and `validate --systemd-unit` checks it against the largest
    configured job timeout — including a regression test for a real bug hit while writing this:
