@@ -6,8 +6,9 @@ message leaves this module.
 
 A failure that lasts is told once while it lasts: the quota wall of a gated job, and its
 repository or GitHub out of reach, are told by the first run that meets one, then once a
-day, until another run of the job finishes. So is what keeps raising in one, and an event
-poll's outage, until a poll answers. A run a person asked for always tells.
+day, until another run of the job finishes. So is what keeps raising in one. So is an
+event poll's outage, until a poll that answered is recorded: one that finds an event and
+whose dispatch is skipped records nothing. A run a person asked for always tells.
 
 `Run.end` closes a run. `Run.progress` reports on one PR, target or event of a run and
 `Run.fall_back` hands a run to another model, so neither closes it. What never became a
@@ -122,9 +123,9 @@ def already_told_of_edits(history_path: Path, job_name: str, tree: str) -> bool:
     return False
 
 
-# What lasts is told again a day later. "A day" is one tick short of 24 hours: the tick's
-# timer is accurate to 30 seconds, so a nightly job's runs can be slightly less apart,
-# and it would be told every other night.
+# What lasts is told again a day later. "A day" is one tick short of 24 hours, so that a
+# timer that fires a few seconds early does not skip a day. A nightly job that starts more
+# than five minutes earlier than the night before is told the night after.
 _REMIND_AFTER: Final = QUOTA_WALL_MEMORY - timedelta(seconds=TICK_INTERVAL_SECONDS)
 
 

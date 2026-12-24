@@ -13,13 +13,13 @@ What a caller must know:
 - Which records use up a cron occurrence: any terminal record of a cron run, or one with no
   trigger, uses up every occurrence up to its time; `agent_name_live` and `missed` do. Skips
   whose reason leaves the occurrence owed (`reasons.rule`) do not, nor does any off-schedule
-  run.
+  run, nor a row about one PR, target or event.
 - "Ends its run" is a separate rule: a `checkout_busy` skip with a `run_id` ends the run and
   leaves the occurrence owed.
 - A pending retry (`retry.py`) goes before the cron answer. While an event run's retry waits
   out its backoff, a due cron occurrence waits too, and with a short `catch_up_minutes` it can
-  end as `missed`. Kept on purpose: running the cron first would lose the retry, since any
-  terminal record resolves it.
+  end as `missed`. Kept on purpose: running the cron first would lose the retry, since the
+  ending of that run resolves it, though a row about one PR, target or event does not.
 - Errors: `run_limit_ms` and what builds on it raise for a pipeline job with no `deadline_ms`
   or an audit job with no `audit`. `load_config` never builds one.
 """

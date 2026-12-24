@@ -138,7 +138,8 @@ def retry_decision(
     The tick asks about a pending retry before it acts on `due`, so a due cron occurrence
     waits while an event run's retry waits out its backoff, and with a short
     `catch_up_minutes` it can end as `missed`. Running the cron first would lose the retry,
-    since any terminal record resolves it."""
+    since the ending of that run resolves it, though a row about one PR, target or event
+    does not."""
     if isinstance(due, Due) and pending.trigger != TRIGGER_EVENT:
         return "drop"
     if now >= pending.due_at:
