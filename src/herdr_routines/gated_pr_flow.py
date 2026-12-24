@@ -14,7 +14,6 @@ from logger import get_logger
 from herdr_routines import gc, verify
 from herdr_routines.auto_fix import (
     EligiblePR,
-    PRInfo,
     attempt_count_for_pr,
     build_fix_prompt,
     build_worker_agent_name,
@@ -46,8 +45,9 @@ from herdr_routines.dispatch_common import (
 )
 from herdr_routines.github import (
     GhClient,
+    PullRequest,
     RealGhClient,
-    effective_trusted_authors,
+    TrustedAuthors,
     repo_owner_and_name,
 )
 from herdr_routines.herdr import (
@@ -83,7 +83,7 @@ def _process_pr_target(
     """PR-target gate: enumerate eligible PRs, dispatch fix workers per flagged PR.
 
     Only PRs and review threads from trusted authors (``trusted_review_authors`` plus
-    the authenticated gh user, `effective_trusted_authors`) are considered, so no other
+    the authenticated gh user, `TrustedAuthors.of`) are considered, so no other
     account's text can make a PR eligible or reach a fix worker's prompt."""
     gh = RealGhClient()
 
@@ -170,13 +170,12 @@ def _process_pr_target(
             )
         return f"{job.name}: failed (gh_auth_missing)", True
 
-    trusted = effective_trusted_authors(trusted_review_authors, viewer_login=author)
+    trusted = TrustedAuthors.of(trusted_review_authors, viewer_login=author)
     open_prs = list_open_prs(
         gh,
         owner=owner,
         repo=repo_name,
         branch_prefix="auto/",
-        author=author,
         trusted_authors=trusted,
     )
 
@@ -548,7 +547,7 @@ def _process_pr_target(
 def _dispatch_fix_worker(
     *,
     job: Job,
-    pr: PRInfo,
+    pr: PullRequest,
     reason: str,
     run_id: str,
     attempt: int,
@@ -721,10 +720,10 @@ def _verify_fix_worker(
     now: datetime,
     owner: str,
     repo: str,
-    pr: PRInfo,
+    pr: PullRequest,
     worker: _WorkerSettled,
     given_thread_ids: tuple[str, ...] | None,
-    trusted: frozenset[str],
+    trusted: TrustedAuthors,
 ) -> tuple[verify.VerifyResult, ...]:
     """Run `_FIX_WORKER_GATES` for a fix worker whose agent settled. The agent's `done`
     is its word; these read the worktree and the PR."""

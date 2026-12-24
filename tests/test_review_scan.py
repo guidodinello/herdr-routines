@@ -12,7 +12,7 @@ import json
 import re
 import subprocess
 import warnings
-from collections.abc import Mapping, Sequence
+from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -37,10 +37,15 @@ from herdr_routines.config import (
 )
 from herdr_routines.github import (
     REVIEW_SEARCH_QUALIFIERS,
-    PostedBody,
+    AuthoredText,
+    Comment,
+    GitHubError,
+    PullRequestDetail,
+    RepositoryInfo,
     ReviewPR,
     ReviewSearch,
     ReviewSelectMode,
+    TrustedAuthors,
 )
 from herdr_routines.history import HistoryExtra, HistoryRecord, append, read_job
 from herdr_routines.review_prompt import build_review_prompt, review_marker
@@ -53,6 +58,7 @@ from herdr_routines.review_scan import (
     scan_review_targets,
 )
 from tests.dispatch_modules import patch_dispatch
+from tests.fake_github import FakeGitHub, comment, pr
 
 NOW = datetime(2026, 10, 10, 8, 30, 0, tzinfo=UTC)
 REVIEW_HEAD_SHA = "1e5b0da06400c749e4e1771515a747c54bd6b4e1"
@@ -153,131 +159,63 @@ def _pr(
 ) -> ReviewPR:
     return ReviewPR(
         number=number,
-        title=f"PR {number}",
+        title=AuthoredText(author, f"PR {number}"),
         url=f"https://example.invalid/{repo}/{number}",
         created_at=created_at,
         updated_at=updated_at,
         head_ref=head_ref,
         author=author,
         repo=repo,
-        head_repo=head_repo if head_repo is not None else repo,
+        in_this_repo=head_repo is None or head_repo == repo,
         mode=mode,
     )
 
 
-class ReviewGh:
-    """In-memory GhClient for the review search trio. Fully implements the GhClient
-    protocol (including the pre-existing methods the review path never touches) so it
-    can be handed to ``GhClient``-annotated parameters without a type ignore."""
+def ReviewGh(
+    *,
+    user: str = "me",
+    prs: tuple[ReviewPR, ...] = (),
+    repo_infos: dict[tuple[str, str], dict[str, str] | None] | None = None,
+    raw_bodies: dict[str, list[Comment]] | None = None,
+    search_fail: bool = False,
+    bodies_fail: bool = False,
+    truncated_modes: tuple[ReviewSelectMode, ...] = (),
+) -> FakeGitHub:
+    """GitHub as the review selector sees it: `prs` are what the search finds,
+    `raw_bodies` the reviews already on a PR, keyed ``owner/repo#N``."""
+    infos = repo_infos or {}
 
-    def __init__(
-        self,
-        *,
-        user: str = "me",
-        prs: tuple[ReviewPR, ...] = (),
-        repo_infos: dict[tuple[str, str], dict[str, object] | None] | None = None,
-        raw_bodies: dict[str, list[PostedBody]] | None = None,
-        search_fail: bool = False,
-        bodies_fail: bool = False,
-        truncated_modes: tuple[ReviewSelectMode, ...] = (),
-    ) -> None:
-        self.user = user
-        self.prs = prs
-        self.repo_infos = repo_infos or {}
-        self.raw_bodies = raw_bodies or {}
-        self.truncated_modes = truncated_modes
-        self.search_fail = search_fail
-        self.bodies_fail = bodies_fail
-        # `posted` models a review that was already on the PR before this run (the
-        # marker-guard tests use it directly).  `posted_bodies` models the review code
-        # publishes from the agent's file during this run.
-        self.posted: set[str] = set()
-        self.posted_bodies: dict[str, list[PostedBody]] = {}
-        self.labels_added: list[tuple[int, str]] = []
-        self.search_calls: list[tuple[tuple[str, ...], int]] = []
-        self.repo_info_calls: list[tuple[str, str]] = []
-        self.bodies_calls: list[tuple[str, str, int]] = []
+    def repo_info(*, owner: str, repo: str) -> RepositoryInfo:
+        info = infos.get((owner, repo))
+        if info is None:
+            raise GitHubError(f"could not read {owner}/{repo}")
+        return RepositoryInfo(info.get("clone_url"), info.get("default_branch"))
 
-    def api_user(self) -> str:
-        return self.user
+    def pull_request(*, number: int) -> PullRequestDetail:
+        return pr(number, head_sha=REVIEW_HEAD_SHA)
 
-    def pr_list(
-        self, *, owner: str, repo: str, state: str, limit: int
-    ) -> list[dict[str, object]]:
-        return []
+    posted: defaultdict[str, tuple[Comment, ...]] = defaultdict(tuple)
+    posted.update({key: tuple(said) for key, said in (raw_bodies or {}).items()})
+    return FakeGitHub(
+        login=user,
+        search=ReviewSearch(prs=prs, truncated_modes=truncated_modes),
+        posted=posted,
+        created_pr=1,
+        fail=({"search_prs"} if search_fail else set())
+        | ({"comments"} if bodies_fail else set()),
+        on={"repo_info": repo_info, "pull_request": pull_request},
+    )
 
-    def pr_remove_label(
-        self, *, owner: str, repo: str, number: int, label: str
-    ) -> None:
-        raise NotImplementedError
 
-    def pr_add_label(self, *, owner: str, repo: str, number: int, label: str) -> None:
-        self.labels_added.append((number, label))
+def _posted(gh: FakeGitHub) -> defaultdict[str, tuple[Comment, ...]]:
+    assert isinstance(gh.posted, defaultdict)
+    return gh.posted
 
-    def pr_review_create(
-        self,
-        *,
-        owner: str,
-        repo: str,
-        number: int,
-        commit_id: str,
-        body: str,
-        comments: Sequence[Mapping[str, object]],
-    ) -> None:
-        key = f"{owner}/{repo}#{number}"
-        self.posted.add(key)
-        self.posted_bodies.setdefault(key, []).append(
-            PostedBody(author=self.user, body=body, created_at=datetime.now(UTC))
-        )
 
-    def pr_create(
-        self, *, owner: str, repo: str, branch: str, title: str, body: str
-    ) -> int:
-        return 1
-
-    def pr_view(self, *, owner: str, repo: str, number: int) -> dict[str, object]:
-        return {"headRefOid": REVIEW_HEAD_SHA}
-
-    def graphql(self, query: str, **variables: str) -> dict[str, object]:
-        return {"data": {}}
-
-    def commit_check_runs(
-        self, *, owner: str, repo: str, sha: str
-    ) -> list[dict[str, object]]:
-        return []
-
-    def pr_review_comments(
-        self, *, owner: str, repo: str, number: int
-    ) -> list[dict[str, object]]:
-        return []
-
-    def search_prs(self, modes: Any, limit: int = 100) -> ReviewSearch | None:
-        self.search_calls.append((tuple(modes), limit))
-        if self.search_fail:
-            return None
-        return ReviewSearch(prs=self.prs, truncated_modes=self.truncated_modes)
-
-    def pr_review_bodies(
-        self, *, owner: str, repo: str, number: int
-    ) -> list[PostedBody] | None:
-        self.bodies_calls.append((owner, repo, number))
-        if self.bodies_fail:
-            return None
-        key = f"{owner}/{repo}#{number}"
-        bodies = list(self.raw_bodies.get(key, []))
-        bodies.extend(self.posted_bodies.get(key, []))
-        if key in self.posted and key not in self.posted_bodies:
-            # A review that was already on the PR before this run.  The review worker posts
-            # with the owner's gh account, i.e. `user`.
-            marker = review_marker("review-my-prs", key)
-            bodies.append(
-                PostedBody(author=self.user, body=marker, created_at=datetime.now(UTC))
-            )
-        return bodies
-
-    def repo_info(self, *, owner: str, repo: str) -> dict[str, object] | None:
-        self.repo_info_calls.append((owner, repo))
-        return self.repo_infos.get((owner, repo))
+def _already_posted(gh: FakeGitHub, key: str) -> None:
+    """A review that was on the PR before this run, posted with the owner's gh account."""
+    marker = review_marker("review-my-prs", key)
+    _posted(gh)[key] = (comment(gh.login, marker, at=datetime.now(UTC)),)
 
 
 class ReviewHerdrClient:
@@ -383,7 +321,7 @@ def _write_review(text: str) -> None:
     path.write_text(json.dumps({"body": body, "comments": []}))
 
 
-def _mark_posted(_gh: ReviewGh) -> Any:
+def _mark_posted(_gh: FakeGitHub) -> Any:
     """A fake agent that writes the review file and its report; code publishes the file."""
 
     def _cb(text: str) -> None:
@@ -432,7 +370,7 @@ def _setup_repo(
 def _run_cycle(
     job: Job,
     history_path: Path,
-    gh: ReviewGh,
+    gh: FakeGitHub,
     client: ReviewHerdrClient,
     *,
     run_id: str,
@@ -619,7 +557,7 @@ def test_review_scan_marker_guard_and_search_fail_closed(
         owner="acme",
         repo_name="widgets",
         number=1,
-        title="PR 1",
+        title=AuthoredText("me", "PR 1"),
         url="https://example.invalid/1",
         created_at="2026-10-01T00:00:00Z",
         updated_at="2026-10-01T00:00:00Z",
@@ -629,8 +567,8 @@ def test_review_scan_marker_guard_and_search_fail_closed(
     )
 
     posted = ReviewGh()
-    posted.posted.add("acme/widgets#1")
-    trusted = frozenset({"me"})
+    _already_posted(posted, "acme/widgets#1")
+    trusted = TrustedAuthors.of((), viewer_login="me")
     dispatchable, skipped = apply_marker_guard(
         posted, "review-my-prs", [cand], trusted_authors=trusted
     )
@@ -641,9 +579,7 @@ def test_review_scan_marker_guard_and_search_fail_closed(
     other = ReviewGh(
         raw_bodies={
             "acme/widgets#1": [
-                PostedBody(
-                    author="me", body=review_marker("some-other-job", "acme/widgets#1")
-                ),
+                comment("me", review_marker("some-other-job", "acme/widgets#1")),
             ]
         }
     )
@@ -761,7 +697,7 @@ def test_review_attempts_are_counted_per_target_key(tmp_path: Path) -> None:
             owner=owner,
             repo_name=repo_name,
             number=int(num),
-            title="",
+            title=AuthoredText(None, ""),
             url="",
             created_at="",
             updated_at="",
@@ -796,7 +732,7 @@ def test_review_report_lists_candidates_and_skips() -> None:
             owner=owner,
             repo_name=repo_name,
             number=int(num),
-            title="",
+            title=AuthoredText(None, ""),
             url="",
             created_at="",
             updated_at="",
@@ -927,7 +863,7 @@ def test_marker_guard_ignores_a_marker_from_an_untrusted_author() -> None:
         owner="acme",
         repo_name="widgets",
         number=1,
-        title="PR 1",
+        title=AuthoredText("me", "PR 1"),
         url="https://example.invalid/1",
         created_at="2026-10-01T00:00:00Z",
         updated_at="2026-10-01T00:00:00Z",
@@ -939,13 +875,16 @@ def test_marker_guard_ignores_a_marker_from_an_untrusted_author() -> None:
     gh = ReviewGh(
         raw_bodies={
             cand.target_key: [
-                PostedBody(author="drive-by", body=marker),
-                PostedBody(author=None, body=marker),
+                comment("drive-by", marker),
+                comment(None, marker),
             ]
         }
     )
     dispatchable, skipped = apply_marker_guard(
-        gh, "review-my-prs", [cand], trusted_authors=frozenset({"me"})
+        gh,
+        "review-my-prs",
+        [cand],
+        trusted_authors=TrustedAuthors.of((), viewer_login="me"),
     )
     assert dispatchable == [cand]
     assert skipped == []
@@ -969,11 +908,7 @@ def test_review_post_condition_ignores_an_untrusted_marker(
         repo_infos={
             ("acme", "widgets"): {"clone_url": str(origin), "default_branch": "main"}
         },
-        raw_bodies={
-            key: [
-                PostedBody(author="drive-by", body=review_marker("review-my-prs", key))
-            ]
-        },
+        raw_bodies={key: [comment("drive-by", review_marker("review-my-prs", key))]},
     )
     client = ReviewHerdrClient(on_prompt=_mark_posted(gh))
     patch_dispatch(monkeypatch, "RealGhClient", lambda: gh)
@@ -1013,7 +948,7 @@ def test_review_dispatch_does_not_contend_for_head_branch(
     branches_before = _git("branch", "--list", cwd=checkout)
 
     job = _review_job(tmp_path)
-    info: dict[str, object] = {"clone_url": str(origin), "default_branch": "main"}
+    info: dict[str, str] | None = {"clone_url": str(origin), "default_branch": "main"}
     gh = ReviewGh(prs=(_pr(1),), repo_infos={("acme", "widgets"): info})
     client = ReviewHerdrClient(on_prompt=_mark_posted(gh))
     patch_dispatch(monkeypatch, "RealGhClient", lambda: gh)
@@ -1202,7 +1137,7 @@ def test_review_verification_is_fail_closed(
     base = tmp_path / "state" / "repos"
     origin, _checkout = _setup_repo(tmp_path, "acme", "widgets", "feature-x", base)
     job = _review_job(tmp_path)
-    info: dict[str, object] = {"clone_url": str(origin), "default_branch": "main"}
+    info: dict[str, str] | None = {"clone_url": str(origin), "default_branch": "main"}
 
     # (a) marker present → done + verified True + gate passed.
     gh = ReviewGh(prs=(_pr(1),), repo_infos={("acme", "widgets"): info})
@@ -1255,7 +1190,7 @@ def test_kind_review_uses_review_posted_gate(
     base = tmp_path / "state" / "repos"
     origin, _checkout = _setup_repo(tmp_path, "acme", "widgets", "feature-x", base)
     job = _review_job(tmp_path)
-    info: dict[str, object] = {"clone_url": str(origin), "default_branch": "main"}
+    info: dict[str, str] | None = {"clone_url": str(origin), "default_branch": "main"}
     gh = ReviewGh(prs=(_pr(1),), repo_infos={("acme", "widgets"): info})
     client = ReviewHerdrClient(on_prompt=_mark_posted(gh))
     patch_dispatch(monkeypatch, "RealGhClient", lambda: gh)
@@ -1395,7 +1330,7 @@ def test_review_is_not_repeated_across_ticks(
     base = tmp_path / "state" / "repos"
     origin, _checkout = _setup_repo(tmp_path, "acme", "widgets", "feature-x", base)
     job = _review_job(tmp_path)
-    info: dict[str, object] = {"clone_url": str(origin), "default_branch": "main"}
+    info: dict[str, str] | None = {"clone_url": str(origin), "default_branch": "main"}
     history = tmp_path / "state" / "history.jsonl"
 
     gh = ReviewGh(prs=(_pr(1),), repo_infos={("acme", "widgets"): info})
@@ -1415,7 +1350,7 @@ def test_review_is_not_repeated_across_ticks(
 
     # Tick 3 (same process restart): even if the marker is unverifiable, the attempt
     # budget stops re-dispatch.
-    gh.posted.clear()
+    _posted(gh).clear()
     client3 = ReviewHerdrClient(on_prompt=_mark_posted(gh))
     _, failed3 = _run_cycle(job, history, gh, client3, run_id="t3")
     assert failed3 is False
@@ -1493,32 +1428,6 @@ def test_ensure_checkout_refactor_preserves_babysit(
     assert ff_calls == [(repo2, "main")]
 
 
-def test_real_pr_review_bodies_carry_their_authors(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """`gh pr view --json comments,reviews` names the author `author.login`; a deleted
-    account comes back as `author: null` and is kept with no author, so it can never be
-    trusted. Empty bodies are dropped as before."""
-    import json
-
-    from herdr_routines.github import RealGhClient
-
-    payload = {
-        "reviews": [{"author": {"login": "me"}, "body": "review"}],
-        "comments": [
-            {"author": None, "body": "ghost"},
-            {"author": {"login": "you"}, "body": ""},
-        ],
-    }
-    monkeypatch.setattr(
-        RealGhClient, "_run", lambda self, argv: (0, json.dumps(payload), "")
-    )
-    assert RealGhClient().pr_review_bodies(owner="o", repo="r", number=1) == [
-        PostedBody(author="me", body="review"),
-        PostedBody(author=None, body="ghost"),
-    ]
-
-
 # ---------------------------------------------------------------------------
 # Issue 066 — shared classification helper (spec 20261021T050000Z)
 # ---------------------------------------------------------------------------
@@ -1533,7 +1442,7 @@ def _mk_candidate(key: str, *, reason: str | None = None) -> Candidate:
         owner=owner,
         repo_name=repo_name,
         number=int(num),
-        title="",
+        title=AuthoredText(None, ""),
         url="",
         created_at="",
         updated_at="",
@@ -1570,7 +1479,7 @@ def test_classify_review_candidates_pipeline_order_and_none_fail_closed(
     job = _review_job(tmp_path, max_workers_per_tick=2)
     history_path = tmp_path / "state" / "history.jsonl"
     history_path.parent.mkdir(parents=True, exist_ok=True)
-    trusted = frozenset({"me"})
+    trusted = TrustedAuthors.of((), viewer_login="me")
     # Three fresh candidates, budget nowhere near: #3 is starved by the 2-worker cap.
     gh = ReviewGh(
         prs=(
@@ -1612,7 +1521,7 @@ def test_classify_review_candidates_pipeline_order_and_none_fail_closed(
     ]
     # The marker guard costs one `gh pr view` per budget survivor (2), not per
     # enumerated candidate (3).
-    assert len(gh.bodies_calls) == 2
+    assert len(gh.comment_calls) == 2
     assert result.truncated_modes == ()
     assert result.enumerated == 3
     assert result.candidate_count == 3
@@ -1668,7 +1577,7 @@ def test_classify_review_candidates_rows_reproduce_tick_order_and_fallbacks(
             _pr(7, head_repo="someone/widgets"),
         )
     )
-    gh.posted.add("acme/widgets#2")
+    _already_posted(gh, "acme/widgets#2")
     append(
         history_path,
         HistoryRecord(
@@ -1685,7 +1594,7 @@ def test_classify_review_candidates_rows_reproduce_tick_order_and_fallbacks(
         job,
         login="me",
         history_path=history_path,
-        trusted_authors=frozenset({"me"}),
+        trusted_authors=TrustedAuthors.of((), viewer_login="me"),
     )
     assert result is not None
     assert [(c.target_key, d) for c, d in result.rows] == [
@@ -1743,7 +1652,7 @@ def test_classify_review_candidates_rows_reproduce_tick_order_and_fallbacks(
         job,
         login="me",
         history_path=history_path,
-        trusted_authors=frozenset({"me"}),
+        trusted_authors=TrustedAuthors.of((), viewer_login="me"),
     )
     assert fallback is not None
     assert fallback.dispatchable == ()
@@ -1767,7 +1676,6 @@ def test_review_scan_drift_tick_report_matches_classification(
     run with the same fake `GhClient` (`default_reports_dir` → `tmp_path`), produce the
     same pre-dispatch target lines in the same order — the tick's report rows are the
     shared helper's rows, then the post-dispatch appends."""
-    from herdr_routines.github import effective_trusted_authors
     from herdr_routines.review_scan import classify_review_candidates
 
     monkeypatch.setenv("HERDR_PLUGIN_STATE_DIR", str(tmp_path / "state"))
@@ -1798,14 +1706,14 @@ def test_review_scan_drift_tick_report_matches_classification(
             ("acme", "widgets"): {"clone_url": str(origin), "default_branch": "main"}
         },
     )
-    gh.posted.add("acme/widgets#2")
+    _already_posted(gh, "acme/widgets#2")
 
     classification = classify_review_candidates(
         gh,
         job,
-        login=gh.user,
+        login=gh.login,
         history_path=history,
-        trusted_authors=effective_trusted_authors((), viewer_login=gh.user),
+        trusted_authors=TrustedAuthors.of((), viewer_login=gh.login),
     )
     assert classification is not None
 

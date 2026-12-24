@@ -335,6 +335,9 @@ considered met). One-liner index; full detail in the issue file.
 - **One way to prepare a fix worker's worktree** — PR and event workers each have a copy of the
   steps. →
   [`119`](docs/process/issues/119-one-way-to-prepare-a-fix-workers-worktree.md)
+- **What an event watermark was read with** — a job whose repository, `match` or trusted authors
+  change takes no new baseline. →
+  [`122`](docs/process/issues/122-event-watermark-does-not-record-how-it-was-read.md)
 
 ## Later
 

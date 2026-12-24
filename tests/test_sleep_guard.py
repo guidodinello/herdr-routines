@@ -8,6 +8,7 @@ import pytest
 
 from herdr_routines.gates import run_ci_gate
 from herdr_routines.github import GhClient
+from tests.fake_github import check, pr
 
 
 def test_a_long_sleep_fails_the_test() -> None:
@@ -18,9 +19,7 @@ def test_a_long_sleep_fails_the_test() -> None:
 def test_a_sleep_bound_as_a_default_argument_is_guarded() -> None:
     """`run_ci_gate` declares `sleep=time.sleep`, which is bound at import."""
     gh = create_autospec(GhClient, instance=True)
-    gh.pr_view.return_value = {
-        "statusCheckRollup": [{"name": "Tests", "status": "IN_PROGRESS"}]
-    }
+    gh.pull_request.return_value = pr(1, checks=(check("Tests", None),))
 
     with pytest.raises(pytest.fail.Exception, match="for real"):
         run_ci_gate(

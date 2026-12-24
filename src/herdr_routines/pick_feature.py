@@ -64,7 +64,7 @@ _OWN_OPEN_PRS_ARGV = ("gh", "pr", "list", "--state", "open", "--author", "@me")
 
 
 def _is_same_repo_pr(item: Mapping[str, object]) -> bool:
-    """Same rule as `github.is_same_repo_pr`, mirrored here: only an explicit
+    """Same rule as `github.PullRequest.in_this_repo`, mirrored here: only an explicit
     ``isCrossRepository: false`` counts, so a fork PR — or a payload that does not
     say — never vouches for a claim."""
     return item.get("isCrossRepository") is False

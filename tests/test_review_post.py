@@ -8,14 +8,14 @@ routine-runner integration is pinned in `test_runner.py`.
 """
 
 import json
-from collections.abc import Sequence
-from datetime import UTC, datetime
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
 
-from herdr_routines.github import GhClient, PostedBody, ReviewRejectedError
+from herdr_routines.github import GhClient, GitHubError, ReviewRejectedError
+from tests.fake_github import FakeGitHub, pr
 
 # The publisher is imported lazily inside `_publish` (issue 102 is tests-first): until the
 # module exists each test fails on its own with the missing-module error, instead of a
@@ -30,83 +30,34 @@ def _as_error(error: str | Exception) -> Exception:
     """A message becomes what `RealGhClient` raises for it: 422 has its own type."""
     if isinstance(error, Exception):
         return error
-    return (ReviewRejectedError if "422" in error else RuntimeError)(error)
+    return (ReviewRejectedError if "422" in error else GitHubError)(error)
 
 
-class FakeGh:
-    """GhClient-shaped fake for the publisher: PR view, review post and label add.
+def FakeGh(
+    *,
+    head_sha: str | None = HEAD_SHA,
+    view_error: str | Exception | None = None,
+    post_errors: Sequence[str | Exception] = (),
+    labels: Sequence[str] = (),
+) -> FakeGitHub:
+    """PR #7 as the publisher reads it, with the view and the posts able to fail."""
+    errors = list(post_errors)
 
-    `attempts` records every `pr_review_create` call (successful or rejected); `reviews`
-    only the ones that would have landed, in the shape `pr_review_bodies` reads back.
-    `events` records the successful mutations in order, which is how "the label is added
-    only after the post" is asserted.
-    """
+    def view_fails(**_: object) -> None:
+        assert view_error is not None
+        raise _as_error(view_error)
 
-    def __init__(
-        self,
-        *,
-        head_sha: object = HEAD_SHA,
-        view_error: str | Exception | None = None,
-        post_errors: Sequence[str | Exception] = (),
-        labels: Sequence[str] = (),
-    ) -> None:
-        self.labels = list(labels)
-        self.labels_removed: list[tuple[int, str]] = []
-        self.head_sha = head_sha
-        self.view_error = view_error
-        self.post_errors = list(post_errors)
-        self.viewed: list[int] = []
-        self.attempts: list[dict[str, Any]] = []
-        self.reviews: list[PostedBody] = []
-        self.labels_added: list[tuple[int, str]] = []
-        self.events: list[str] = []
+    def post(**_: object) -> None:
+        if errors:
+            raise _as_error(errors.pop(0))
 
-    def pr_view(self, *, owner: str, repo: str, number: int) -> dict[str, object]:
-        self.viewed.append(number)
-        if self.view_error is not None:
-            raise _as_error(self.view_error)
-        return {
-            "headRefOid": self.head_sha,
-            "labels": [{"name": name} for name in self.labels],
-        }
-
-    def pr_review_create(
-        self,
-        *,
-        owner: str,
-        repo: str,
-        number: int,
-        commit_id: str,
-        body: str,
-        comments: Sequence[dict[str, object]],
-    ) -> None:
-        self.attempts.append(
-            {
-                "number": number,
-                "commit_id": commit_id,
-                "body": body,
-                "comments": [dict(comment) for comment in comments],
-            }
-        )
-        if self.post_errors:
-            raise _as_error(self.post_errors.pop(0))
-        self.events.append("post")
-        self.reviews.append(
-            PostedBody(author="tester", body=body, created_at=datetime.now(UTC))
-        )
-
-    def pr_remove_label(
-        self, *, owner: str, repo: str, number: int, label: str
-    ) -> None:
-        self.labels_removed.append((number, label))
-        self.events.append(f"unlabel:{label}")
-
-    def pr_add_label(self, *, owner: str, repo: str, number: int, label: str) -> None:
-        self.labels_added.append((number, label))
-        self.events.append(f"label:{label}")
+    scripted: dict[str, Callable[..., object]] = {"pr_review_create": post}
+    if view_error is not None:
+        scripted["pull_request"] = view_fails
+    return FakeGitHub(prs=[pr(7, head_sha=head_sha, labels=tuple(labels))], on=scripted)
 
 
-def _publish(gh: FakeGh, review_file: Path, **kwargs: Any) -> Any:
+def _publish(gh: FakeGitHub, review_file: Path, **kwargs: Any) -> Any:
     # Imported here, not at module scope: issue 102 lands tests first, so a missing
     # `review_post` must fail each test on its own rather than break collection for the
     # whole suite. The cast keeps the pre-implementation typecheck green; the publisher's
@@ -124,7 +75,7 @@ def _publish(gh: FakeGh, review_file: Path, **kwargs: Any) -> Any:
     )
 
 
-def _publish_error(gh: FakeGh, review_file: Path) -> BaseException:
+def _publish_error(gh: FakeGitHub, review_file: Path) -> BaseException:
     with pytest.raises(Exception) as excinfo:
         _publish(gh, review_file)
     return excinfo.value
@@ -344,7 +295,7 @@ def test_a_post_github_did_not_reject_is_never_sent_twice(
     ],
 )
 def test_a_failure_before_the_post_says_nothing_was_attempted(
-    tmp_path: Path, gh: FakeGh
+    tmp_path: Path, gh: FakeGitHub
 ) -> None:
     raised = _publish_error(gh, _write_review_with_finding(tmp_path))
 

@@ -31,12 +31,15 @@ from herdr_routines.findings import ledger_path, load_ledger
 from herdr_routines.herdr import HerdrCliError, PromptWatchdogKilled
 from herdr_routines.history import STALE_MARGIN, HistoryRecord, append, read_job
 from tests.dispatch_modules import patch_dispatch
+from tests.fake_github import FakeGitHub
 from tests.test_audit_dispatch import _FakeHerdr, _finding, _git
 from tests.test_audit_dispatch import _job as _audit_job
 from tests.test_review_scan import (
     ReviewGh,
     ReviewHerdrClient,
+    _already_posted,
     _mark_posted,
+    _posted,
     _pr,
     _review_job,
     _setup_repo,
@@ -420,7 +423,8 @@ def test_process_job_treats_a_review_job_like_any_routine(
 @dataclass(slots=True)
 class ReviewEnv:
     job: Job
-    gh: ReviewGh
+    gh: FakeGitHub
+    repo_infos: dict[tuple[str, str], dict[str, str] | None]
     client: ReviewHerdrClient
     history: Path
     checkout: Path
@@ -457,7 +461,7 @@ def _review_env(
     monkeypatch: pytest.MonkeyPatch,
     *,
     prs: tuple[Any, ...],
-    client: Callable[[ReviewGh], ReviewHerdrClient] | None = None,
+    client: Callable[[FakeGitHub], ReviewHerdrClient] | None = None,
     head_branch: str = "feature-x",
     **job_over: Any,
 ) -> ReviewEnv:
@@ -467,18 +471,17 @@ def _review_env(
     base = tmp_path / "state" / "repos"
     origin, checkout = _setup_repo(tmp_path, "acme", "widgets", head_branch, base)
     job = _review_job(tmp_path, **job_over)
-    gh = ReviewGh(
-        prs=prs,
-        repo_infos={
-            ("acme", "widgets"): {"clone_url": str(origin), "default_branch": "main"}
-        },
-    )
+    repo_infos: dict[tuple[str, str], dict[str, str] | None] = {
+        ("acme", "widgets"): {"clone_url": str(origin), "default_branch": "main"}
+    }
+    gh = ReviewGh(prs=prs, repo_infos=repo_infos)
     patch_dispatch(monkeypatch, "RealGhClient", lambda: gh)
     history = tmp_path / "history.jsonl"
     append(history, HistoryRecord(ts=REGISTERED, job=job.name, state="registered"))
     return ReviewEnv(
         job=job,
         gh=gh,
+        repo_infos=repo_infos,
         client=client(gh) if client else ReviewHerdrClient(on_prompt=_mark_posted(gh)),
         history=history,
         checkout=checkout,
@@ -503,7 +506,7 @@ def test_review_flow_dispatches_the_oldest_target_and_reports_every_skip_reason(
         prs=tuple(_pr(n, created_at=f"2026-10-0{n}T00:00:00Z") for n in (1, 2, 3, 4)),
         max_workers_per_tick=1,
     )
-    env.gh.posted.add("acme/widgets#2")
+    _already_posted(env.gh, "acme/widgets#2")
     append(
         env.history,
         HistoryRecord(
@@ -568,7 +571,7 @@ def test_review_flow_fails_closed_when_gh_has_no_login(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     env = _review_env(tmp_path, monkeypatch, prs=(_pr(1),))
-    monkeypatch.setattr(env.gh, "api_user", _raises(RuntimeError("gh: not logged in")))
+    env.gh.on["api_user"] = _raises(RuntimeError("gh: not logged in"))
 
     summary, failed = env.run()
 
@@ -651,7 +654,7 @@ def test_review_flow_starts_no_other_target_after_a_quota_wall(
     origin, _ = _setup_repo(
         tmp_path, "acme", "gadgets", "feature-x", tmp_path / "state" / "repos"
     )
-    env.gh.repo_infos[("acme", "gadgets")] = {
+    env.repo_infos[("acme", "gadgets")] = {
         "clone_url": str(origin),
         "default_branch": "main",
     }
@@ -720,7 +723,7 @@ def test_review_flow_lets_the_others_go_before_a_walled_target(
         origin, _ = _setup_repo(
             tmp_path, "acme", "gadgets", "feature-x", tmp_path / "state" / "repos"
         )
-        env.gh.repo_infos[("acme", "gadgets")] = {
+        env.repo_infos[("acme", "gadgets")] = {
             "clone_url": str(origin),
             "default_branch": "main",
         }
@@ -768,8 +771,7 @@ def test_review_flow_forgets_a_wall_only_after_another_target_has_had_a_turn(
 
     def run_after(hours: int) -> None:
         # As after new commits: the healthy PR is up for review again.
-        env.gh.posted.clear()
-        env.gh.posted_bodies.clear()
+        _posted(env.gh).clear()
         tick._process_job(
             env.job,
             env.history,

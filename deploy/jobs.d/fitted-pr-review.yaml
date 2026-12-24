@@ -2,8 +2,8 @@
 # "done" is proven, not claimed.
 #
 # `pick:` names a target selector that runs before any agent starts. `oldest_unreviewed_pr`
-# chooses the lowest-numbered open PR in `repo` that is not a draft, not a bot's and does
-# not already carry a trusted code review. With none, the run is recorded `skipped`
+# chooses the lowest-numbered open PR in `repo` that is not a draft, not a bot's, not from a
+# fork and does not already carry a trusted code review. With none, the run is recorded `skipped`
 # (`no_target`): no worktree, no agent, no notification (except `notify_policy: always`).
 # A selector that errors fails the run as `selector_failed`, it never reads as "nothing
 # to do". The pick reaches the prompt as $ROUTINE_TARGET (<owner>/<repo>#<n>).

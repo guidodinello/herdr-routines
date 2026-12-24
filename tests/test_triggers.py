@@ -5,8 +5,10 @@ Every test drives a real entry point (`run_tick` / `cli.main`); only the agent r
 """
 
 import subprocess
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from itertools import count
 from pathlib import Path
 from typing import Any
 
@@ -17,11 +19,13 @@ from herdr_routines.auto_fix import GithubEvent
 from herdr_routines.config import (
     AuditSpec,
     GateCheck,
+    GithubEventMatch,
     Job,
     RoutinesConfig,
     TelegramSpawn,
     load_config,
 )
+from herdr_routines.github import AuthoredText
 from herdr_routines.herdr import HerdrCliError
 from herdr_routines.history import (
     HistoryRecord,
@@ -30,6 +34,7 @@ from herdr_routines.history import (
 )
 from herdr_routines.runner import RunOutcome
 from tests.dispatch_modules import patch_dispatch
+from tests.gh_wire import GhWire, newest_issues, wire_issue
 from tests.test_schedule import counted_from
 
 # 10:20 on a day when the hourly cron last fired at 10:00.
@@ -155,10 +160,9 @@ def _event(event_id: str, number: int = 1) -> GithubEvent:
     return GithubEvent(
         event_id=event_id,
         number=number,
-        title="t",
+        title=AuthoredText(None, "t"),
         head_ref=None,
         label="go",
-        payload={},
     )
 
 
@@ -276,6 +280,106 @@ def test_event_trigger_fires_once_per_event(
     _poll_returns(monkeypatch, [_event("evt-pr-2", number=2)])
     _tick(job, history, client, FROZEN_NOW + timedelta(minutes=25))
     assert len(runs) == 3
+
+
+def _issue_trigger(
+    tmp_path: Path,
+    history: Path,
+    client: _Client,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    issues: list[dict[str, object]],
+    match: GithubEventMatch | None = None,
+) -> tuple[GhWire, Callable[[list[dict[str, object]]], None]]:
+    """A job the tick itself polls for `issues:opened`, its baseline taken on `issues`.
+    The returned call polls again with other open issues."""
+    check = GateCheck(
+        kind="github_event",
+        query="issues:opened",
+        repo="test/repo",
+        match=match or {},
+    )
+    job = _job(tmp_path, cron=None, trigger_event=check)
+    _register(history, job, at=datetime(2026, 10, 19, tzinfo=UTC))
+    wire = GhWire(issues=issues).install(monkeypatch)
+    minutes = count(start=0, step=5)
+
+    def poll(open_issues: list[dict[str, object]]) -> None:
+        wire.issues = open_issues
+        _tick(job, history, client, FROZEN_NOW + timedelta(minutes=next(minutes)))
+
+    poll(issues)
+    return wire, poll
+
+
+def _fired(history: Path) -> list[object]:
+    return [
+        (r.extra or {}).get("event_id")
+        for r in read_job(history, "a")
+        if r.state == "running"
+    ]
+
+
+def test_the_tick_takes_every_open_issue_into_its_baseline(
+    tmp_path: Path,
+    history: Path,
+    client: _Client,
+    runs: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, poll = _issue_trigger(
+        tmp_path, history, client, monkeypatch, issues=newest_issues(*range(1, 151))
+    )
+
+    poll(newest_issues(*range(1, 91)))
+
+    assert _fired(history) == []
+
+    poll(newest_issues(151, *range(1, 91)))
+
+    assert _fired(history) == ["evt-issue-151"]
+
+
+def test_the_tick_fires_an_old_issue_again_when_its_label_comes_back(
+    tmp_path: Path,
+    history: Path,
+    client: _Client,
+    runs: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    both = [wire_issue(20, "go"), wire_issue(5, "go")]
+    _, poll = _issue_trigger(
+        tmp_path, history, client, monkeypatch, issues=both, match={"label": "go"}
+    )
+
+    poll([wire_issue(20, "go"), wire_issue(5)])
+    poll(both)
+
+    assert _fired(history) == ["evt-issue-5"]
+
+
+def test_the_tick_keeps_a_waiting_issue_when_an_older_seen_one_closes(
+    tmp_path: Path,
+    history: Path,
+    client: _Client,
+    runs: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One run per tick, so #10 waits while #15 runs."""
+    go = {n: wire_issue(n, "go") for n in (20, 15, 10, 5)}
+    _, poll = _issue_trigger(
+        tmp_path,
+        history,
+        client,
+        monkeypatch,
+        issues=[go[20], go[5]],
+        match={"label": "go"},
+    )
+
+    poll([go[20], go[15], go[10], go[5]])
+    poll([go[20], go[15], go[10]])
+
+    assert _fired(history) == ["evt-issue-15", "evt-issue-10"]
 
 
 def test_event_runs_do_not_consume_the_cron_occurrence(

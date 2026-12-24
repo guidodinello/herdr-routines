@@ -17,17 +17,16 @@ runs ``scripts/ci-check.sh`` (CI's own commands) in code before the PR, with a f
 import re
 import subprocess
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import datetime
 from pathlib import Path
 
 from herdr_routines.github import (
+    AuthoredText,
+    Check,
     GhClient,
-    check_name,
-    check_outcome,
-    failed_checks,
-    is_trusted_author,
+    ReviewThread,
+    TrustedAuthors,
     repo_owner_and_name,
 )
 from herdr_routines.runner_seam import BoundedRunner as Runner
@@ -62,9 +61,6 @@ BLOCKING_TAG = "[blocking]"
 # them inline anyway, so `BLOCKING_TAG` covers that case; this is the clean-review proof.
 BLOCKING_SUMMARY_RE = re.compile(r"Found \d+ blocking issue\(s\)")
 
-# Every unresolved thread must carry at least the original comment plus one reply.
-MIN_REPLIED_COMMENT_COUNT = 2
-
 
 @dataclass(frozen=True, slots=True)
 class GateVerdict:
@@ -96,10 +92,10 @@ def remote_owner_and_repo(repo_path: Path) -> tuple[str, str]:
 # ---------------------------------------------------------------------------
 
 
-def evaluate_ci_checks(checks: Sequence[dict[str, object]]) -> GateVerdict:
-    """Evaluate an already-settled statusCheckRollup: fail on any failed outcome,
-    tolerate SKIPPED, NEUTRAL, CANCELLED and everything else."""
-    failing = failed_checks(list(checks))
+def evaluate_ci_checks(checks: Sequence[Check]) -> GateVerdict:
+    """Evaluate a PR's settled checks: fail on any failed outcome, tolerate SKIPPED,
+    NEUTRAL, CANCELLED and everything else."""
+    failing = [c for c in checks if c.failed]
     if not failing:
         return GateVerdict(passed=True)
     names = ", ".join(c.name for c in failing)
@@ -111,9 +107,8 @@ def evaluate_ci_checks(checks: Sequence[dict[str, object]]) -> GateVerdict:
 # ---------------------------------------------------------------------------
 
 
-def evaluate_commit_checks(checks: Sequence[dict[str, object]]) -> GateVerdict:
-    """Is this *commit* green enough to install? Case-normalised; safe for both the
-    REST check-runs shape and the GraphQL rollup shape.
+def evaluate_commit_checks(checks: Sequence[Check]) -> GateVerdict:
+    """Is this *commit* green enough to install?
 
     Deliberately stricter than `evaluate_ci_checks`, which fails only on a failed
     outcome and is right for a PR the pipeline is about to fix up. A commit is
@@ -134,17 +129,16 @@ def evaluate_commit_checks(checks: Sequence[dict[str, object]]) -> GateVerdict:
     if not checks:
         return GateVerdict(passed=False, reason="no check runs reported for the commit")
 
-    outcomes = [(check_name(c), check_outcome(c)) for c in checks]
-    pending = [name for name, outcome in outcomes if outcome is None]
+    pending = [c.name for c in checks if c.outcome is None]
     if pending:
         return GateVerdict(
             passed=False, reason=f"check(s) still pending: {', '.join(pending)}"
         )
 
     unaccepted = [
-        f"{name} ({outcome})"
-        for name, outcome in outcomes
-        if outcome not in ACCEPTED_COMMIT_CONCLUSIONS
+        f"{c.name} ({c.outcome})"
+        for c in checks
+        if c.outcome not in ACCEPTED_COMMIT_CONCLUSIONS
     ]
     if unaccepted:
         return GateVerdict(
@@ -167,7 +161,7 @@ def run_ci_gate(
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> GateVerdict:
-    """Poll ``gh pr view --json statusCheckRollup`` until every check has an outcome,
+    """Poll the PR until every check has an outcome,
     then evaluate. With `head_sha`, only the checks of that commit count: right after a
     push GitHub can still answer with the previous head's. This function only reports
     the result, the caller decides what to do with it. Bounded to `timeout_s` so a stuck
@@ -179,27 +173,22 @@ def run_ci_gate(
     # head that lags behind the push does not use it up.
     grace_from = start if head_sha is None else None
     while True:
-        view = gh.pr_view(owner=owner, repo=repo, number=pr)
-        raw_checks = view.get("statusCheckRollup")
-        checks = (
-            [c for c in raw_checks if isinstance(c, dict)]
-            if isinstance(raw_checks, list)
-            else []
-        )
-        stale = head_sha is not None and view.get("headRefOid") != head_sha
+        detail = gh.pull_request(owner=owner, repo=repo, number=pr)
+        checks = detail.checks
+        stale = head_sha is not None and detail.head_sha != head_sha
 
         if not stale:
             if grace_from is None:
                 grace_from = clock()
             if checks:
-                if all(check_outcome(c) is not None for c in checks):
+                if all(c.outcome is not None for c in checks):
                     return evaluate_ci_checks(checks)
             elif clock() >= grace_from + empty_rollup_grace_s:
                 return evaluate_ci_checks(checks)
 
         now = clock()
         if now >= deadline:
-            if not stale and failed_checks(checks):
+            if not stale and any(c.failed for c in checks):
                 return evaluate_ci_checks(checks)
             waiting = (
                 f" (the PR head is not {head_sha} yet)" if stale and head_sha else ""
@@ -216,138 +205,17 @@ def run_ci_gate(
 # Gate 7 — reply coverage
 # ---------------------------------------------------------------------------
 
-GATE7_REVIEW_THREADS_QUERY = """
-query($owner: String!, $repo: String!, $pr: Int!) {
-  repository(owner: $owner, name: $repo) {
-    pullRequest(number: $pr) {
-      reviewThreads(first: 100) {
-        nodes {
-          id
-          isResolved
-          comments(first: 100) {
-            totalCount
-            nodes { author { login } body createdAt }
-          }
-        }
-      }
-    }
-  }
-}
-"""
 
-
-@dataclass(frozen=True, slots=True)
-class ThreadComment:
-    author: str | None
-    created_at: datetime | None
-
-
-@dataclass(frozen=True, slots=True)
-class ReviewThread:
-    is_resolved: bool
-    comment_count: int
-    first_comment_body: str
-    # The root comment's author login; None when absent (a deleted account, or a
-    # payload that did not ask for it).
-    first_comment_author: str | None = None
-    # Issue 070: the thread's GraphQL id and its comments after the root, so a caller can
-    # ask "did the worker reply to *this* thread, and when". Empty/None when the payload
-    # did not carry them.
-    thread_id: str | None = None
-    replies: tuple[ThreadComment, ...] = ()
-
-
-def _parse_comment_time(value: object) -> datetime | None:
-    if not isinstance(value, str):
-        return None
-    try:
-        return datetime.fromisoformat(value)
-    except ValueError:
-        return None
-
-
-def has_reply(
-    thread: ReviewThread,
-    *,
-    trusted_authors: frozenset[str] | None = None,
-    since: datetime | None = None,
-) -> bool:
-    """The one definition of "this thread has been replied to" (issue 070). With no
-    filters it is gate 7's rule: the root comment plus at least one more. With
-    ``trusted_authors`` and ``since`` it asks for a reply from a trusted author created
-    at or after ``since``, so an older reply cannot satisfy a worker that wrote none."""
-    if trusted_authors is None and since is None:
-        return thread.comment_count >= MIN_REPLIED_COMMENT_COUNT
-    return any(
-        (trusted_authors is None or is_trusted_author(c.author, trusted_authors))
-        and (since is None or (c.created_at is not None and c.created_at >= since))
-        for c in thread.replies
-    )
-
-
-def _parse_review_threads(data: dict[str, object]) -> list[ReviewThread]:
-    repo_data = data.get("data", {})
-    pr_data = repo_data.get("repository", {}) if isinstance(repo_data, dict) else {}
-    pull_request = pr_data.get("pullRequest", {}) if isinstance(pr_data, dict) else {}
-    threads = (
-        pull_request.get("reviewThreads", {}) if isinstance(pull_request, dict) else {}
-    )
-    nodes = threads.get("nodes", []) if isinstance(threads, dict) else []
-    if not isinstance(nodes, list):
-        return []
-
-    result: list[ReviewThread] = []
-    for node in nodes:
-        if not isinstance(node, dict):
-            continue
-        comments = node.get("comments", {})
-        comment_nodes = comments.get("nodes", []) if isinstance(comments, dict) else []
-        total_count = (
-            comments.get("totalCount", len(comment_nodes))
-            if isinstance(comments, dict)
-            else 0
-        )
-        first_body = ""
-        first_author: str | None = None
-        replies: list[ThreadComment] = []
-        if isinstance(comment_nodes, list) and comment_nodes:
-            first = comment_nodes[0]
-            if isinstance(first, dict):
-                first_body = str(first.get("body", ""))
-                author = first.get("author")
-                login = author.get("login") if isinstance(author, dict) else None
-                first_author = login if isinstance(login, str) and login else None
-            for reply in comment_nodes[1:]:
-                if not isinstance(reply, dict):
-                    continue
-                r_author = reply.get("author")
-                r_login = r_author.get("login") if isinstance(r_author, dict) else None
-                replies.append(
-                    ThreadComment(
-                        author=r_login
-                        if isinstance(r_login, str) and r_login
-                        else None,
-                        created_at=_parse_comment_time(reply.get("createdAt")),
-                    )
-                )
-        thread_id = node.get("id")
-        result.append(
-            ReviewThread(
-                is_resolved=bool(node.get("isResolved")),
-                comment_count=int(total_count) if isinstance(total_count, int) else 0,
-                first_comment_body=first_body,
-                first_comment_author=first_author,
-                thread_id=thread_id if isinstance(thread_id, str) else None,
-                replies=tuple(replies),
-            )
-        )
-    return result
+def _body(text: AuthoredText, trusted: TrustedAuthors | None) -> str | None:
+    """The text a gate may look at: a trusted author's, or anyone's when no trusted set
+    was given (the standalone `gate 6`/`gate 7` CLI, which counts every author)."""
+    return text.text_from_anyone() if trusted is None else text.text_from(trusted)
 
 
 def evaluate_gate7(
     threads: Sequence[ReviewThread],
     *,
-    trusted_authors: frozenset[str] | None = None,
+    trusted_authors: TrustedAuthors | None = None,
     given_thread_ids: frozenset[str] | None = None,
 ) -> GateVerdict:
     """Reply coverage and the blocking-tag check. Kept separate from each other: neither
@@ -361,24 +229,19 @@ def evaluate_gate7(
     ones it fixed, and resolving is not answering), and one that is gone counts as
     unanswered. None requires a reply on every unresolved thread in scope. The
     blocking-tag check covers every unresolved thread in scope either way."""
-    unresolved = [
-        t
-        for t in threads
-        if not t.is_resolved
-        and (
-            trusted_authors is None
-            or is_trusted_author(t.first_comment_author, trusted_authors)
-        )
+    roots = [
+        (t, _body(t.root.text, trusted_authors)) for t in threads if not t.is_resolved
     ]
-    blocking = [t for t in unresolved if BLOCKING_TAG in t.first_comment_body]
+    unresolved = [t for t, body in roots if body is not None]
+    blocking = [body for _, body in roots if body is not None and BLOCKING_TAG in body]
 
     reasons: list[str] = []
     if given_thread_ids is None:
-        unreplied = sum(not has_reply(t) for t in unresolved)
+        unreplied = sum(not t.has_reply() for t in unresolved)
         if unreplied:
             reasons.append(f"{unreplied} unresolved thread(s) with no reply")
     else:
-        replied = {t.thread_id for t in threads if has_reply(t)}
+        replied = {t.id for t in threads if t.has_reply()}
         unanswered = len(given_thread_ids - replied)
         if unanswered:
             reasons.append(f"{unanswered} thread(s) stage 7 was given have no reply")
@@ -391,27 +254,17 @@ def evaluate_gate7(
     return GateVerdict(passed=False, reason="; ".join(reasons))
 
 
-def fetch_review_threads(
-    gh: GhClient, *, owner: str, repo: str, pr: int
-) -> list[ReviewThread]:
-    """Fetch and parse a PR's review threads via GraphQL. `gh api repos/.../threads`
-    404s (verified against a live PR) — GraphQL is the only route to per-thread
-    resolution state."""
-    data = gh.graphql(GATE7_REVIEW_THREADS_QUERY, owner=owner, repo=repo, pr=str(pr))
-    return _parse_review_threads(data)
-
-
 def run_gate7(
     gh: GhClient,
     *,
     owner: str,
     repo: str,
     pr: int,
-    trusted_authors: frozenset[str] | None = None,
+    trusted_authors: TrustedAuthors | None = None,
     given_thread_ids: frozenset[str] | None = None,
 ) -> GateVerdict:
     """Fetch review threads and evaluate reply coverage."""
-    threads = fetch_review_threads(gh, owner=owner, repo=repo, pr=pr)
+    threads = gh.review_feedback(owner=owner, repo=repo, number=pr).threads
     return evaluate_gate7(
         threads, trusted_authors=trusted_authors, given_thread_ids=given_thread_ids
     )
@@ -556,17 +409,16 @@ def run_gate5(
             reason=f"no PR number recorded for branch {branch!r}",
         )
     try:
-        view = gh.pr_view(owner=owner, repo=repo, number=pr)
+        detail = gh.pull_request(owner=owner, repo=repo, number=pr)
     except RuntimeError as e:
         return GateVerdict(passed=False, reason=f"gh pr view {pr} failed: {e}")
 
-    state = view.get("state")
-    if state != "OPEN":
+    if detail.state != "OPEN":
         return GateVerdict(
             passed=False,
-            reason=f"PR #{pr} is {state or 'in an unknown state'}, not OPEN",
+            reason=f"PR #{pr} is {detail.state or 'in an unknown state'}, not OPEN",
         )
-    head = view.get("headRefName")
+    head = detail.head_ref
     if head != branch:
         return GateVerdict(
             passed=False,
@@ -575,44 +427,13 @@ def run_gate5(
     return GateVerdict(passed=True, reason=f"PR #{pr} on {branch}")
 
 
-def _login_at(entry: Mapping[str, object], key: str) -> object:
-    """``entry[key]["login"]``, or None when either hop is missing. `gh pr view` names
-    the author ``author``; the REST inline-comment endpoint names it ``user``."""
-    holder = entry.get(key)
-    return holder.get("login") if isinstance(holder, dict) else None
-
-
-def _pr_bodies(
-    view: Mapping[str, object], *, trusted_authors: frozenset[str] | None = None
-) -> list[str]:
-    """Every comment and review body `gh pr view --json comments,reviews` returns,
-    limited to trusted authors when ``trusted_authors`` is given.
-
-    Conversation comments and review summaries only — NOT inline review comments, which
-    `gh pr view` omits entirely (its `reviews` rows for them have empty bodies). Those
-    are fetched separately in `run_gate6`."""
-    bodies: list[str] = []
-    for key in ("comments", "reviews"):
-        entries = view.get(key)
-        if not isinstance(entries, list):
-            continue
-        for entry in entries:
-            if not (isinstance(entry, dict) and isinstance(entry.get("body"), str)):
-                continue
-            if trusted_authors is None or is_trusted_author(
-                _login_at(entry, "author"), trusted_authors
-            ):
-                bodies.append(entry["body"])
-    return bodies
-
-
 def run_gate6(
     gh: GhClient,
     *,
     owner: str,
     repo: str,
     pr: int,
-    trusted_authors: frozenset[str] | None = None,
+    trusted_authors: TrustedAuthors | None = None,
 ) -> GateVerdict:
     """The review skill's `blocking`/`non-blocking` tier structure is present.
 
@@ -638,18 +459,18 @@ def run_gate6(
     criteria conflict. Correction (issue 069): that strictness overshot — a clean
     review's `[non-blocking]`-only output is genuine evidence the skill ran, so the
     summary phrase above is accepted alongside the tag."""
-    view = gh.pr_view(owner=owner, repo=repo, number=pr)
-    bodies = _pr_bodies(view, trusted_authors=trusted_authors)
     # The `code-review` skill posts every finding as an inline comment prefixed
-    # `**[blocking]**`; its review-summary body carries no tier tag at all. Without this
-    # fetch the gate fails on every PR that skill reviewed (verified on PR #137).
-    for comment in gh.pr_review_comments(owner=owner, repo=repo, number=pr):
-        body = comment.get("body")
-        if isinstance(body, str) and (
-            trusted_authors is None
-            or is_trusted_author(_login_at(comment, "user"), trusted_authors)
-        ):
-            bodies.append(body)
+    # `**[blocking]**`; its review-summary body carries no tier tag at all. Without the
+    # inline comments the gate fails on every PR that skill reviewed (verified on PR #137).
+    posted = (
+        *gh.comments(owner=owner, repo=repo, number=pr),
+        *gh.inline_comments(owner=owner, repo=repo, number=pr),
+    )
+    bodies = [
+        body
+        for comment in posted
+        if (body := _body(comment.text, trusted_authors)) is not None
+    ]
     if not bodies:
         return GateVerdict(
             passed=False,
@@ -698,7 +519,7 @@ def run_stage_gate(
     pr: int | None = None,
     branch: str | None = None,
     runner: Runner | None = None,
-    trusted_authors: frozenset[str] | None = None,
+    trusted_authors: TrustedAuthors | None = None,
     given_thread_ids: frozenset[str] | None = None,
     head_sha: str | None = None,
     ci_timeout_s: float = CI_POLL_TIMEOUT_S,

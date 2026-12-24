@@ -28,7 +28,7 @@ from herdr_routines.dispatch_common import (
     _with_trigger,
     _worktree_reuse_check,
 )
-from herdr_routines.github import RealGhClient
+from herdr_routines.github import GitHubError, RealGhClient, TrustedAuthors
 from herdr_routines.herdr import (
     LIVE_AGENT_STATUSES,
     HerdrClient,
@@ -95,15 +95,15 @@ def _target_checkout(
             # The job's own checkout: kept current the way a plain routine's is.
             return ensure_repo(job)
         # Any other repo's targets run in its managed checkout, made on first use.
-        info = gh.repo_info(owner=owner, repo=repo_name)
-        if info is None:
+        try:
+            info = gh.repo_info(owner=owner, repo=repo_name)
+        except GitHubError as e:
+            log.warning("%s: could not read %s: %s", job.name, repo, e)
             return "repo_info_failed"
-        clone_url = info.get("clone_url")
-        default_branch = info.get("default_branch")
         return _ensure_checkout(
-            clone_url if isinstance(clone_url, str) else None,
+            info.clone_url,
             default_repos_dir() / owner / repo_name,
-            base=default_branch if isinstance(default_branch, str) else "main",
+            base=info.default_branch or "main",
         )
     except (RuntimeError, OSError) as e:
         # Isolate: only this repo's targets fail; other repos still dispatch.
@@ -404,7 +404,7 @@ def _run_one_target(
     history_path: Path,
     now: datetime,
     occ: Occurrence,
-    trusted_authors: frozenset[str],
+    trusted_authors: TrustedAuthors,
     trusted_review_authors: tuple[str, ...],
 ) -> str:
     """Run one agent on one target: a read-only worktree in `checkout`, `execute_run` (which

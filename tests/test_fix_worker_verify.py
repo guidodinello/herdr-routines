@@ -18,6 +18,7 @@ from herdr_routines import tick
 from herdr_routines.auto_fix import attempt_count_for_pr
 from herdr_routines.config import GateCheck, Job, RoutinesConfig
 from herdr_routines.dispatch_common import Occurrence
+from herdr_routines.github import PullRequestDetail, ReviewFeedback
 from herdr_routines.herdr import PromptWatchdogKilled
 from herdr_routines.history import (
     HistoryExtra,
@@ -28,6 +29,8 @@ from herdr_routines.runner import make_run_id
 from herdr_routines.schedule import is_stale, open_run
 from herdr_routines.tick import run_tick
 from tests.dispatch_modules import patch_dispatch
+from tests.fake_github import FakeGitHub, check, pr
+from tests.gh_wire import GhWire, read_wire
 
 BRANCH = "auto/pipeline-20261021T050000Z"
 SHA_BEFORE = "sha-before"
@@ -72,9 +75,9 @@ def _init_repo(tmp_path: Path) -> tuple[Path, Path]:
 
 
 class FakeGh:
-    """gh for the PRs in `numbers` (by default one): failing CI (so each is eligible), a
+    """GitHub's PRs in `numbers` (by default one): failing CI (so each is eligible), a
     movable head, and review threads kept as plain dicts so a worker can reply to them
-    mid-run."""
+    mid-run. `client` is the `GhClient` over them."""
 
     def __init__(
         self,
@@ -90,58 +93,56 @@ class FakeGh:
             tid: [_comment("testuser", "please fix", "2026-10-21T04:00:00Z")]
             for tid in thread_ids
         }
+        self.client = FakeGitHub(
+            on={
+                "open_prs": self._open_prs,
+                "pull_request": self._pull_request,
+                "review_feedback": lambda *, number: self.feedback(),
+            }
+        )
 
     def reply(self, thread_id: str, *, at: datetime, author: str = "testuser") -> None:
         self.threads[thread_id].append(
             _comment(author, "done: won't fix, because ...", at.isoformat())
         )
 
-    def api_user(self) -> str:
-        return "testuser"
-
-    def pr_list(self, *, owner, repo, state, limit):
-        return [
-            {
-                "number": n,
-                "headRefName": _branch_of(n),
-                "headRefOid": None if n in self.unknown_head else self._head_of(n),
-                "author": {"login": "testuser", "is_bot": False},
-                "isCrossRepository": False,
-                "url": f"https://github.com/acme/widgets/pull/{n}",
-            }
-            for n in self.numbers
-        ]
-
-    def pr_view(self, *, owner, repo, number):
-        return {
-            "statusCheckRollup": [
-                {
-                    "__typename": "CheckRun",
-                    "name": "ci",
-                    "status": "COMPLETED",
-                    "conclusion": "FAILURE",
-                }
-            ],
-            "headRefOid": self._head_of(number),
-        }
-
-    def _head_of(self, number: int) -> str:
-        return SHA_AFTER if number in self.pushed else self.head
-
-    def graphql(self, query, **variables):
+    def feedback(self, *, resolved: bool | None = None) -> ReviewFeedback:
+        """The threads as the real adapter reads them. Replying resolves a thread (the
+        fix prompt says to), so the gate must find it by id rather than among the
+        unresolved ones; `resolved` overrides that."""
         nodes = [
             {
                 "id": tid,
-                # Replying resolves the thread (the fix prompt says to), so the gate must
-                # find it by id rather than among the unresolved ones.
-                "isResolved": len(comments) > 1,
+                "isResolved": len(comments) > 1 if resolved is None else resolved,
                 "comments": {"totalCount": len(comments), "nodes": comments},
             }
             for tid, comments in self.threads.items()
         ]
-        return {
-            "data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": nodes}}}}
-        }
+        return read_wire(
+            GhWire(threads=nodes),
+            lambda gh: gh.review_feedback(owner="acme", repo="widgets", number=1),
+        )
+
+    def _pr(self, number: int, head_sha: str | None) -> PullRequestDetail:
+        return pr(
+            number,
+            head_ref=_branch_of(number),
+            head_sha=head_sha,
+            url=f"https://github.com/acme/widgets/pull/{number}",
+            checks=(check("ci", "FAILURE"),),
+        )
+
+    def _head_of(self, number: int) -> str:
+        return SHA_AFTER if number in self.pushed else self.head
+
+    def _open_prs(self) -> tuple[PullRequestDetail, ...]:
+        return tuple(
+            self._pr(n, None if n in self.unknown_head else self._head_of(n))
+            for n in self.numbers
+        )
+
+    def _pull_request(self, *, number: int) -> PullRequestDetail:
+        return self._pr(number, self._head_of(number))
 
 
 def _comment(login: str, body: str, created_at: str) -> dict[str, Any]:
@@ -240,7 +241,7 @@ class World:
         self.client = client
         monkeypatch.setenv("HERDR_PLUGIN_STATE_DIR", str(tmp_path / "state"))
         self.history_path = tmp_path / "state" / "history.jsonl"
-        patch_dispatch(monkeypatch, "RealGhClient", lambda: gh)
+        patch_dispatch(monkeypatch, "RealGhClient", lambda: gh.client)
         patch_dispatch(monkeypatch, "ensure_repo", lambda job: job.repo)
         self.job = replace(_job(self.repo), **job_overrides)
         self.config = RoutinesConfig(jobs=(self.job,))
@@ -455,26 +456,7 @@ def test_fix_worker_stale_reply_does_not_count(
     gh.reply("t1", at=datetime.now(UTC) - timedelta(hours=1))
     # The thread is unresolved at dispatch (the fake resolves on a reply, so reopen it).
     world = World(tmp_path, monkeypatch, gh=gh, client=FakeWorkerClient())
-    gh.graphql = lambda query, **variables: {  # type: ignore[method-assign]
-        "data": {
-            "repository": {
-                "pullRequest": {
-                    "reviewThreads": {
-                        "nodes": [
-                            {
-                                "id": "t1",
-                                "isResolved": False,
-                                "comments": {
-                                    "totalCount": 2,
-                                    "nodes": gh.threads["t1"],
-                                },
-                            }
-                        ]
-                    }
-                }
-            }
-        }
-    }
+    gh.client.on["review_feedback"] = lambda *, number: gh.feedback(resolved=False)
 
     world.tick()
 
@@ -584,10 +566,7 @@ def test_pr_without_head_commit_is_skipped_not_dispatched(
     gh = FakeGh()
     client = FakeWorkerClient()
     world = World(tmp_path, monkeypatch, gh=gh, client=client)
-    original = gh.pr_list
-    gh.pr_list = lambda **kw: [  # type: ignore[method-assign]
-        {k: v for k, v in p.items() if k != "headRefOid"} for p in original(**kw)
-    ]
+    gh.unknown_head = {PR_NUMBER}
 
     world.tick()
 

@@ -1,4 +1,9 @@
-"""Facts read from GitHub: the `gh` client and the readers of its payloads.
+"""Facts read from GitHub.
+
+`GhClient` answers in typed facts. The `gh` commands, GraphQL text, field names, the two
+check shapes and the login shapes stay inside this module. A read that has no answer raises
+`GitHubError`: "could not read" never looks like "nothing there". Text somebody wrote on
+GitHub is an `AuthoredText`, so reaching it means saying whose text is accepted.
 
 A leaf module (it imports no sibling), so any module can depend on it.
 """
@@ -7,10 +12,10 @@ import json
 import logging
 import re
 import subprocess
-from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
-from datetime import datetime
-from typing import Literal, Protocol
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import Literal, Protocol, Self
 
 log = logging.getLogger(__name__)
 
@@ -40,49 +45,259 @@ REVIEW_SEARCH_QUALIFIERS: dict[str, str] = {
     "review_requested": "is:pr is:open archived:false draft:false review-requested:@me",
 }
 
+# The most entries one read asks for. A list that comes back full is warned about.
+OPEN_PRS_LIMIT = 100
+_REVIEW_SUMMARIES_LIMIT = 100
+_CHECK_RUNS_LIMIT = 100
+
+# A thread is replied to when it holds the root comment and at least one more.
+MIN_REPLIED_COMMENT_COUNT = 2
+
+
+class GitHubError(RuntimeError):
+    """GitHub could not be read or written: `gh` failed, timed out or is missing, or the
+    reply does not have the expected shape. Never means "nothing there"."""
+
+
+class ReviewRejectedError(GitHubError):
+    """GitHub refused the review payload (HTTP 422): nothing was posted."""
+
+
+@dataclass(frozen=True, slots=True)
+class TrustedAuthors:
+    """The logins whose PRs and text an unattended agent may act on. Build it with `of`."""
+
+    _logins: frozenset[str]
+
+    @classmethod
+    def of(cls, configured: Iterable[str], *, viewer_login: str) -> Self:
+        """The configured ``trusted_review_authors`` (``config.DEFAULT_TRUSTED_REVIEW_AUTHORS``
+        when unset) plus the authenticated `gh` user, who is resolved at runtime rather than
+        written into config."""
+        logins = (*configured, viewer_login)
+        return cls(frozenset(n.strip().casefold() for n in logins if n.strip()))
+
+    def trusts(self, login: str | None) -> bool:
+        """Case-insensitive, as GitHub logins are. A deleted ("ghost") account has no login
+        and is never trusted."""
+        return login is not None and login.casefold() in self._logins
+
+
+@dataclass(frozen=True, slots=True)
+class AuthoredText:
+    """Text somebody wrote on GitHub. It is left out of `repr`, so a log line cannot carry
+    it by accident."""
+
+    author: str | None  # None for a deleted account
+    _text: str = field(repr=False)
+
+    def text_from(self, trusted: TrustedAuthors) -> str | None:
+        """The text, or None when its author is not trusted. "" is a trusted, empty text."""
+        return self._text if trusted.trusts(self.author) else None
+
+    def text_from_anyone(self) -> str:
+        """The text whoever wrote it. Never for a prompt or an eligibility decision,
+        with two exceptions where the poll has already settled the author: the job's
+        `match.author` names them (the owner's own decision to act on them), or it is an
+        issue event, which the poll limits to trusted authors otherwise."""
+        return self._text
+
+
+@dataclass(frozen=True, slots=True)
+class Check:
+    """One check of a commit, from either of GitHub's two shapes."""
+
+    name: str  # one short printable line
+    outcome: str | None  # None while it runs; "UNKNOWN" when it finished without one
+    url: str  # the Actions run or job, "" for any other check
+
+    @property
+    def failed(self) -> bool:
+        """The one definition of a failed check."""
+        return self.outcome in FAILING_CI_STATES
+
+
+@dataclass(frozen=True, slots=True)
+class PullRequest:
+    """What every PR read carries."""
+
+    number: int
+    url: str
+    title: AuthoredText
+    head_ref: str
+    head_sha: str | None  # None when GitHub gave no head commit
+    author: str | None
+    author_is_bot: bool
+    is_draft: bool
+    # Whether the head branch lives in this repository. A fork chooses its own branch names,
+    # so only an explicit answer counts.
+    in_this_repo: bool
+    labels: tuple[str, ...] | None  # None when unreadable, which is not "no labels"
+
+
+@dataclass(frozen=True, slots=True)
+class PullRequestDetail(PullRequest):
+    """One PR read on its own, with its checks."""
+
+    state: str  # "OPEN", "CLOSED", "MERGED", or "" when GitHub gave none
+    checks: tuple[Check, ...]  # () means the PR has none, never "not read"
+
+
+@dataclass(frozen=True, slots=True)
+class Comment:
+    text: AuthoredText
+    created_at: datetime | None  # None for a pending review
+    url: str
+    database_id: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewThread:
+    """An inline review thread."""
+
+    id: str
+    is_resolved: bool
+    is_outdated: bool
+    path: str | None
+    line: int | None
+    root: Comment
+    replies: tuple[Comment, ...]  # the first 99
+    comment_count: int  # GitHub's own total, root included
+
+    def has_reply(
+        self, *, by: TrustedAuthors | None = None, since: datetime | None = None
+    ) -> bool:
+        """The one definition of "replied to". With no filter: there is a second comment.
+        With `by` and `since`: a reply by a trusted author created at or after `since`."""
+        if by is None and since is None:
+            return self.comment_count >= MIN_REPLIED_COMMENT_COUNT
+        return any(
+            (by is None or by.trusts(reply.text.author))
+            and (
+                since is None
+                or (reply.created_at is not None and reply.created_at >= since)
+            )
+            for reply in self.replies
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewSummary:
+    comment: Comment
+    state: str | None  # "APPROVED", "COMMENTED", "PENDING", ...
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewFeedback:
+    threads: tuple[ReviewThread, ...]
+    summaries: tuple[ReviewSummary, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class Issue:
+    number: int
+    title: AuthoredText
+    author: str | None
+    labels: tuple[str, ...] | None
+
+
+@dataclass(frozen=True, slots=True)
+class IssueActivity:
+    comments: tuple[Comment, ...]
+    # When a PR was cross-referenced or connected to the issue.
+    pr_linked_at: tuple[datetime, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class RepositoryInfo:
+    clone_url: str | None
+    default_branch: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewPR:
+    """One open PR returned by a review search, before skip/guard filtering."""
+
+    number: int
+    title: AuthoredText
+    url: str
+    created_at: str
+    updated_at: str
+    head_ref: str
+    author: str | None  # None for a deleted ("ghost") author
+    repo: str  # base repo "owner/name" (repository.nameWithOwner)
+    in_this_repo: bool
+    mode: ReviewSelectMode  # the selected mode alias that returned it
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewSearch:
+    """The batched search result: nodes plus the modes that hit the search ``limit``
+    (recorded as ``truncated_modes`` — phase A does not paginate)."""
+
+    prs: tuple[ReviewPR, ...]
+    truncated_modes: tuple[ReviewSelectMode, ...] = ()
+
 
 class GhClient(Protocol):
-    """Abstracts gh CLI calls for testability."""
+    """GitHub as this tool sees it. Every method raises `GitHubError` when GitHub gives no
+    answer: no read returns None or an empty result for a failure."""
 
     def api_user(self) -> str:
-        """Return the authenticated user's login."""
+        """The authenticated user's login."""
         ...
 
-    def pr_list(
-        self, *, owner: str, repo: str, state: str, limit: int
-    ) -> list[dict[str, object]]:
-        """Return open PRs with number, headRefName, author, url, labels (labels are
-        what a `github_event` `prs:labels` poll matches on), isCrossRepository (a
-        fork PR is never auto-fixed, see `list_open_prs`) and isDraft / author.is_bot
-        (what the `oldest_unreviewed_pr` selector filters on; absent reads as false).
-        Raises ``RuntimeError`` when gh fails or answers with something that is not a
-        PR list — "could not list" must never read as "no open PRs"."""
+    def open_prs(self, *, owner: str, repo: str) -> tuple[PullRequest, ...]:
+        """At most `OPEN_PRS_LIMIT` open PRs."""
         ...
 
-    def pr_view(self, *, owner: str, repo: str, number: int) -> dict[str, object]:
-        """Return PR details including statusCheckRollup."""
+    def prs_with_failed_ci(self, *, owner: str, repo: str) -> tuple[PullRequest, ...]:
+        """The open PRs with a failed check (`Check.failed`), from one read. Where GitHub
+        cut a PR's list of checks short and none listed failed, its own verdict on all of
+        them decides."""
         ...
 
-    def graphql(self, query: str, **variables: str) -> dict[str, object]:
-        """Execute a GraphQL query via gh api graphql."""
+    def open_issues(self, *, owner: str, repo: str) -> tuple[Issue, ...]:
+        """Every open issue, newest first. Raises when a page cannot be read: an issue
+        left out would later look new."""
         ...
 
-    def commit_check_runs(
-        self, *, owner: str, repo: str, sha: str
-    ) -> list[dict[str, object]]:
-        """Return the check runs reported for one commit (REST shape: lowercase
-        ``status``/``conclusion``). Raises ``RuntimeError`` when the query fails —
-        callers must treat that as "unverifiable", not as "green"."""
-        ...
-
-    def pr_review_comments(
+    def pull_request(
         self, *, owner: str, repo: str, number: int
-    ) -> list[dict[str, object]]:
-        """Every inline review comment on the PR (REST ``pulls/{n}/comments``). Raises
-        ``RuntimeError`` when the query fails. Gate 6 needs this because the
-        ``code-review`` skill puts its ``[blocking]`` tags on inline comments, which
-        ``gh pr view --json comments,reviews`` never returns."""
+    ) -> PullRequestDetail: ...
+
+    def commit_checks(self, *, owner: str, repo: str, sha: str) -> tuple[Check, ...]:
+        """Every check run of one commit (commit statuses are not check runs)."""
         ...
+
+    def review_feedback(self, *, owner: str, repo: str, number: int) -> ReviewFeedback:
+        """The PR's review threads, every page of them, and its review summaries. Raises
+        when a page cannot be read: a thread nobody read must not look like a thread that
+        is not there."""
+        ...
+
+    def comments(self, *, owner: str, repo: str, number: int) -> tuple[Comment, ...]:
+        """The PR's review summaries and conversation comments that have a body."""
+        ...
+
+    def inline_comments(
+        self, *, owner: str, repo: str, number: int
+    ) -> tuple[Comment, ...]:
+        """Every inline review comment on the PR, which `comments` does not include."""
+        ...
+
+    def issue_activity(self, *, owner: str, repo: str, number: int) -> IssueActivity:
+        """The issue's latest comments and the latest PRs linked to it."""
+        ...
+
+    def search_prs(
+        self, modes: Sequence[ReviewSelectMode], limit: int = REVIEW_SEARCH_MAX_RESULTS
+    ) -> ReviewSearch:
+        """One batched search, one alias per selected mode. Raises ``ValueError`` for a
+        ``limit`` below 1 or above ``REVIEW_SEARCH_MAX_RESULTS``."""
+        ...
+
+    def repo_info(self, *, owner: str, repo: str) -> RepositoryInfo: ...
 
     def pr_review_create(
         self,
@@ -97,102 +312,138 @@ class GhClient(Protocol):
         """Post one ``COMMENT`` review (REST ``pulls/{n}/reviews``) with ``body`` and
         the given inline ``comments``. Raises ``ReviewRejectedError`` when GitHub answered
         422 (for example an inline comment on a line outside the diff), so nothing was
-        posted, and plain ``RuntimeError`` on any other failure, where the review may have
+        posted, and plain ``GitHubError`` on any other failure, where the review may have
         landed (a timeout)."""
         ...
 
     def pr_add_label(self, *, owner: str, repo: str, number: int, label: str) -> None:
-        """Add one existing label to the PR. Raises ``RuntimeError`` on any failure,
-        including a label the repo does not have."""
+        """Add one existing label to the PR. A label the repo does not have is a failure."""
         ...
 
     def pr_remove_label(
         self, *, owner: str, repo: str, number: int, label: str
     ) -> None:
-        """Remove one label from the PR. Raises ``RuntimeError`` on any failure."""
+        """Remove one label from the PR."""
         ...
 
     def pr_create(
         self, *, owner: str, repo: str, branch: str, title: str, body: str
     ) -> int:
-        """Open a PR from ``branch`` and return its number. Raises ``RuntimeError`` on
-        any failure — stage 5 of the pipeline (issue 056 phase C) turns that into a
-        gate-5 failure hours later, so it must never be a silent no-op."""
+        """Open a PR from ``branch`` and return its number. Stage 5 of the pipeline (issue
+        056 phase C) turns a failure into a gate-5 failure hours later, so it must never be
+        a silent no-op."""
         ...
-
-    def search_prs(
-        self, modes: Sequence[ReviewSelectMode], limit: int = REVIEW_SEARCH_MAX_RESULTS
-    ) -> ReviewSearch | None:
-        """One batched ``gh api graphql`` search, one alias per selected mode. Returns
-        ``None`` on any failure (fail closed — an unknown answer must never mean
-        "nothing to review"). Raises ``ValueError`` for a ``limit`` below 1 or above
-        ``REVIEW_SEARCH_MAX_RESULTS``."""
-        ...
-
-    def pr_review_bodies(
-        self, *, owner: str, repo: str, number: int
-    ) -> list[PostedBody] | None:
-        """The PR's posted review bodies **and** issue comments, concatenated (one
-        ``gh pr view --json comments,reviews`` call), each with its author so callers
-        can count only what a trusted author posted, and when it was posted. Returns ``None`` on any failure;
-        every caller treats ``None`` as *unverified*, never as "empty"."""
-        ...
-
-    def repo_info(self, *, owner: str, repo: str) -> dict[str, object] | None:
-        """``gh api repos/{owner}/{repo}`` → a mapping carrying at least ``clone_url``
-        and ``default_branch``. ``None`` on any failure."""
-        ...
-
-
-@dataclass(frozen=True, slots=True)
-class ReviewPR:
-    """One open PR returned by a review search, before skip/guard filtering."""
-
-    number: int
-    title: str
-    url: str
-    created_at: str
-    updated_at: str
-    head_ref: str
-    author: str | None  # None for a deleted ("ghost") author
-    repo: str  # base repo "owner/name" (repository.nameWithOwner)
-    head_repo: str | None  # head repo "owner/name", or None when unknown
-    mode: ReviewSelectMode  # the selected mode alias that returned it
-
-
-@dataclass(frozen=True, slots=True)
-class ReviewSearch:
-    """The batched search result: nodes plus the modes that hit the search ``limit``
-    (recorded as ``truncated_modes`` — phase A does not paginate)."""
-
-    prs: tuple[ReviewPR, ...]
-    truncated_modes: tuple[ReviewSelectMode, ...] = ()
-
-
-@dataclass(frozen=True, slots=True)
-class PostedBody:
-    """One review or comment body posted on a PR, with its author's login (None for a
-    deleted account). The author is what decides whether the body counts: anyone can
-    write any text on a public PR."""
-
-    author: str | None
-    body: str
-    # When the body was posted: a review's `submittedAt` or a comment's `createdAt`. None
-    # when GitHub gave none (a pending review) or it did not parse, which the post-run
-    # `review_posted` gate treats as "not fresh" (issue 071).
-    created_at: datetime | None = None
-
-
-class ReviewRejectedError(RuntimeError):
-    """GitHub refused the review payload (HTTP 422): nothing was posted."""
 
 
 # `gh api` prints an HTTP failure to stderr as `gh: <message> (HTTP <status>)`.
 _GH_HTTP_422 = "(HTTP 422)"
 
+_PR_FIELDS = (
+    "number,url,title,headRefName,headRefOid,author,isDraft,isCrossRepository,labels"
+)
+
+_CHECK_CONTEXT_FIELDS = (
+    "__typename "
+    "... on CheckRun { name status conclusion detailsUrl } "
+    "... on StatusContext { context state targetUrl }"
+)
+
+_FAILED_CI_QUERY = f"""
+query($owner: String!, $repo: String!) {{
+  repository(owner: $owner, name: $repo) {{
+    pullRequests(first: {OPEN_PRS_LIMIT}, states: OPEN) {{
+      nodes {{
+        number url title headRefName headRefOid isDraft isCrossRepository
+        author {{ __typename login }}
+        labels(first: 20) {{ nodes {{ name }} }}
+        statusCheckRollup {{
+          state
+          contexts(first: 100) {{
+            pageInfo {{ hasNextPage }}
+            nodes {{ {_CHECK_CONTEXT_FIELDS} }}
+          }}
+        }}
+      }}
+    }}
+  }}
+}}
+"""
+
+_OPEN_ISSUES_QUERY = """
+query($owner: String!, $repo: String!, $after: String) {
+  repository(owner: $owner, name: $repo) {
+    issues(states: OPEN, first: 100, after: $after,
+           orderBy: {field: CREATED_AT, direction: DESC}) {
+      pageInfo { hasNextPage endCursor }
+      nodes { number title author { login } labels(first: 10) { nodes { name } } }
+    }
+  }
+}
+"""
+
+# `gh api repos/.../threads` 404s (verified against a live PR): GraphQL is the only route to
+# per-thread resolution state. 100 is GitHub's page ceiling.
+_REVIEW_FEEDBACK_QUERY = f"""
+query($owner: String!, $repo: String!, $number: Int!, $after: String) {{
+  repository(owner: $owner, name: $repo) {{
+    pullRequest(number: $number) {{
+      reviewThreads(first: 100, after: $after) {{
+        pageInfo {{ hasNextPage endCursor }}
+        nodes {{
+          id
+          isResolved
+          isOutdated
+          path
+          line
+          comments(first: 100) {{
+            totalCount
+            nodes {{ databaseId author {{ login }} body url createdAt }}
+          }}
+        }}
+      }}
+      reviews(first: {_REVIEW_SUMMARIES_LIMIT}) {{
+        nodes {{ databaseId state author {{ login }} body url submittedAt }}
+      }}
+    }}
+  }}
+}}
+"""
+
+# `last:` (not `first:`) because GitHub returns connections oldest-first, and only recent
+# activity is asked about.
+_ISSUE_ACTIVITY_QUERY = """
+query($owner: String!, $repo: String!, $number: Int!) {
+  repository(owner: $owner, name: $repo) {
+    issue(number: $number) {
+      comments(last: 100) {
+        nodes { databaseId author { login } body url createdAt }
+      }
+      timelineItems(last: 100, itemTypes: [CROSS_REFERENCED_EVENT, CONNECTED_EVENT]) {
+        nodes {
+          __typename
+          ... on CrossReferencedEvent {
+            createdAt
+            source { __typename ... on PullRequest { number } }
+          }
+          ... on ConnectedEvent {
+            createdAt
+            subject { __typename ... on PullRequest { number } }
+          }
+        }
+      }
+    }
+  }
+}
+"""
+
+_REVIEW_NODE_FIELDS = (
+    "number title url createdAt updatedAt headRefName isCrossRepository "
+    "author { login } repository { nameWithOwner }"
+)
+
 
 class RealGhClient:
-    """Subprocess-based gh CLI implementation."""
+    """`GhClient` over the `gh` CLI."""
 
     def __init__(self, *, timeout_s: float = 30) -> None:
         self._timeout_s = timeout_s
@@ -211,139 +462,311 @@ class RealGhClient:
             )
         except subprocess.TimeoutExpired:
             return 124, "", "gh timed out"
+        except OSError as e:
+            return 127, "", f"could not run gh: {e}"
         return proc.returncode, proc.stdout, proc.stderr
 
-    def api_user(self) -> str:
-        exit_code, stdout, stderr = self._run(["gh", "api", "user", "--jq", ".login"])
+    def _gh(self, argv: list[str], *, what: str) -> str:
+        exit_code, stdout, stderr = self._run(argv)
         if exit_code != 0:
-            raise RuntimeError(f"gh auth failed: {stderr.strip()}")
-        login = stdout.strip()
+            raise GitHubError(f"{what} failed: {stderr.strip()}")
+        return stdout
+
+    def _json(self, argv: list[str], *, what: str) -> object:
+        try:
+            return json.loads(self._gh(argv, what=what))
+        except json.JSONDecodeError as e:
+            raise GitHubError(f"{what} returned undecodable JSON: {e}") from e
+
+    def _graphql(
+        self, query: str, *, after: str | None = None, **variables: str | int
+    ) -> Mapping[str, object]:
+        """The `data` object of one `gh api graphql` call."""
+        argv = ["gh", "api", "graphql"]
+        for name, value in variables.items():
+            # `-F` types a value by its looks, so a repository named `123` would be
+            # sent as a number. Only a number goes that way.
+            argv += ["-F" if isinstance(value, int) else "-f", f"{name}={value}"]
+        if after is not None:
+            # `-f`: a cursor is a string, whatever it looks like. Left out, it is null.
+            argv += ["-f", f"after={after}"]
+        argv += ["-f", f"query={query}"]
+        payload = _object(self._json(argv, what="gh api graphql"), "GraphQL reply")
+        if payload.get("errors"):
+            raise GitHubError(f"gh api graphql returned errors: {payload['errors']}")
+        return _object(payload.get("data"), "GraphQL reply data")
+
+    def _pages(
+        self, query: str, *, path: tuple[str, ...], **variables: str | int
+    ) -> Iterator[tuple[Mapping[str, object], list[object]]]:
+        """Each page of the connection at `path` under `data`, as the object holding it
+        and its nodes. It ends or raises, so reading to the end is reading every page."""
+        *parents, name = path
+        after: str | None = None
+        used: set[str] = set()
+        while True:
+            holder = self._graphql(query, after=after, **variables)
+            for key in parents:
+                holder = _object(holder.get(key), key)
+            connection = _object(holder.get(name), name)
+            yield holder, _list(connection.get("nodes"), name)
+            page = _object(connection.get("pageInfo"), f"{name} page")
+            if page.get("hasNextPage") is False:
+                return
+            after = _str(page.get("endCursor"))
+            # A cursor seen before would read the same pages for ever.
+            if page.get("hasNextPage") is not True or not after or after in used:
+                raise GitHubError(f"cannot follow to the next page of {name}")
+            used.add(after)
+
+    def api_user(self) -> str:
+        login = self._gh(
+            ["gh", "api", "user", "--jq", ".login"], what="gh auth"
+        ).strip()
         if not login:
-            raise RuntimeError("gh auth returned empty login")
+            raise GitHubError("gh auth returned empty login")
         return login
 
-    def pr_list(
-        self, *, owner: str, repo: str, state: str, limit: int
-    ) -> list[dict[str, object]]:
-        exit_code, stdout, stderr = self._run(
-            [
-                "gh",
-                "pr",
-                "list",
-                "--repo",
-                f"{owner}/{repo}",
-                "--state",
-                state,
-                "--limit",
-                str(limit),
-                "--json",
-                "number,headRefName,headRefOid,author,url,labels,isCrossRepository,isDraft",
-            ]
+    def open_prs(self, *, owner: str, repo: str) -> tuple[PullRequest, ...]:
+        nodes = _list(
+            self._json(
+                [
+                    "gh",
+                    "pr",
+                    "list",
+                    "--repo",
+                    f"{owner}/{repo}",
+                    "--state",
+                    "open",
+                    "--limit",
+                    str(OPEN_PRS_LIMIT),
+                    "--json",
+                    _PR_FIELDS,
+                ],
+                what="gh pr list",
+            ),
+            "gh pr list",
         )
-        if exit_code != 0:
-            raise RuntimeError(f"gh pr list failed: {stderr.strip()}")
-        try:
-            payload = json.loads(stdout)
-        except json.JSONDecodeError as e:
-            raise RuntimeError(f"gh pr list returned undecodable JSON: {e}") from e
-        if not isinstance(payload, list):
-            # RuntimeError like every other "gh could not answer" (callers catch that).
-            raise RuntimeError("gh pr list returned a non-list payload")  # noqa: TRY004
-        return [p for p in payload if isinstance(p, dict)]
+        _warn_if_full(len(nodes), OPEN_PRS_LIMIT, "open PRs", f"{owner}/{repo}")
+        prs = (_pull_request(node) for node in nodes)
+        return tuple(pr for pr in prs if pr is not None)
 
-    def pr_view(self, *, owner: str, repo: str, number: int) -> dict[str, object]:
-        exit_code, stdout, stderr = self._run(
-            [
-                "gh",
-                "pr",
-                "view",
-                str(number),
-                "--repo",
-                f"{owner}/{repo}",
-                # `state`/`url` for stage 5's gate 5 (issue 056 phase C), which has to
-                # confirm the PR it just opened is the live one on the right head;
-                # `comments`/`reviews` for gate 6's tier-label check, `headRefOid` for
-                # issue 070's "did the fix worker move the head", `labels` for the review
-                # publisher's `pending-review` removal (issue 102). All are additive:
-                # `statusCheckRollup` is still there for the CI gate.
-                "--json",
-                "statusCheckRollup,headRefName,headRefOid,state,url,comments,reviews,labels",
-            ]
-        )
-        if exit_code != 0:
-            raise RuntimeError(f"gh pr view {number} failed: {stderr.strip()}")
-        try:
-            payload = json.loads(stdout)
-        except json.JSONDecodeError:
-            return {}
-        return payload if isinstance(payload, dict) else {}
+    def prs_with_failed_ci(self, *, owner: str, repo: str) -> tuple[PullRequest, ...]:
+        data = self._graphql(_FAILED_CI_QUERY, owner=owner, repo=repo)
+        repository = _object(data.get("repository"), "repository")
+        nodes = _nodes(repository.get("pullRequests"), "pullRequests")
+        _warn_if_full(len(nodes), OPEN_PRS_LIMIT, "failed-CI PRs", f"{owner}/{repo}")
+        failed: list[PullRequest] = []
+        for node in nodes:
+            if not isinstance(node, dict) or not _rollup_failed(
+                node.get("statusCheckRollup")
+            ):
+                continue
+            pr = _pull_request(node)
+            if pr is not None:
+                failed.append(pr)
+        return tuple(failed)
 
-    def pr_review_comments(
-        self, *, owner: str, repo: str, number: int
-    ) -> list[dict[str, object]]:
-        """`--paginate --slurp` so a PR with more than one page of inline comments comes
-        back as one JSON array of per-page arrays, which is flattened here."""
-        exit_code, stdout, stderr = self._run(
-            [
-                "gh",
-                "api",
-                "--paginate",
-                "--slurp",
-                f"repos/{owner}/{repo}/pulls/{number}/comments",
-            ]
+    def open_issues(self, *, owner: str, repo: str) -> tuple[Issue, ...]:
+        pages = self._pages(
+            _OPEN_ISSUES_QUERY,
+            path=("repository", "issues"),
+            owner=owner,
+            repo=repo,
         )
-        if exit_code != 0:
-            raise RuntimeError(
-                f"gh api pulls/{number}/comments failed: {stderr.strip()}"
+        return tuple(_issue(node) for _, nodes in pages for node in nodes)
+
+    def pull_request(self, *, owner: str, repo: str, number: int) -> PullRequestDetail:
+        what = f"gh pr view {number}"
+        view = _object(
+            self._json(
+                [
+                    "gh",
+                    "pr",
+                    "view",
+                    str(number),
+                    "--repo",
+                    f"{owner}/{repo}",
+                    "--json",
+                    f"{_PR_FIELDS},state,statusCheckRollup",
+                ],
+                what=what,
+            ),
+            what,
+        )
+        pr = _pull_request(view)
+        if pr is None:
+            raise GitHubError(f"{what} returned no PR")
+        checks = _list(view.get("statusCheckRollup"), f"{what}: statusCheckRollup")
+        return PullRequestDetail(
+            number=pr.number,
+            url=pr.url,
+            title=pr.title,
+            head_ref=pr.head_ref,
+            head_sha=pr.head_sha,
+            author=pr.author,
+            author_is_bot=pr.author_is_bot,
+            is_draft=pr.is_draft,
+            in_this_repo=pr.in_this_repo,
+            labels=pr.labels,
+            state=_str(view.get("state")) or "",
+            checks=tuple(_check(c) for c in checks),
+        )
+
+    def commit_checks(self, *, owner: str, repo: str, sha: str) -> tuple[Check, ...]:
+        """The REST check-runs endpoint answers ``{"total_count": N, "check_runs": [...]}``
+        in lowercase (``status: "completed"``, ``conclusion: "success"``), which is why
+        outcomes are case-normalised (spec 20260929T050000Z finding F5). One page only, and
+        a commit with more runs than it holds is not answered."""
+        what = "gh api check-runs"
+        payload = _object(
+            self._json(
+                [
+                    "gh",
+                    "api",
+                    f"repos/{owner}/{repo}/commits/{sha}/check-runs?per_page="
+                    + str(_CHECK_RUNS_LIMIT),
+                ],
+                what=what,
+            ),
+            what,
+        )
+        runs = _list(payload.get("check_runs"), what)
+        total = _int(payload.get("total_count"))
+        if total is None or total > len(runs):
+            raise GitHubError(f"{what} listed {len(runs)} of {total} check runs")
+        return tuple(_check(run) for run in runs)
+
+    def review_feedback(self, *, owner: str, repo: str, number: int) -> ReviewFeedback:
+        threads: list[ReviewThread] = []
+        summaries: list[object] | None = None
+        for pull_request, nodes in self._pages(
+            _REVIEW_FEEDBACK_QUERY,
+            path=("repository", "pullRequest", "reviewThreads"),
+            owner=owner,
+            repo=repo,
+            number=number,
+        ):
+            threads.extend(_thread(node) for node in nodes)
+            if summaries is None:
+                summaries = _nodes(pull_request.get("reviews"), "reviews")
+                _warn_if_full(
+                    len(summaries),
+                    _REVIEW_SUMMARIES_LIMIT,
+                    "review summaries",
+                    f"{owner}/{repo}#{number}",
+                )
+        return ReviewFeedback(
+            threads=tuple(threads),
+            summaries=tuple(
+                ReviewSummary(
+                    comment=_comment(node, stamp="submittedAt"),
+                    state=_str(node.get("state")),
+                )
+                for node in (_object(s, "review") for s in summaries or [])
+            ),
+        )
+
+    def comments(self, *, owner: str, repo: str, number: int) -> tuple[Comment, ...]:
+        what = f"gh pr view {number}"
+        view = _object(
+            self._json(
+                [
+                    "gh",
+                    "pr",
+                    "view",
+                    str(number),
+                    "--repo",
+                    f"{owner}/{repo}",
+                    "--json",
+                    "comments,reviews",
+                ],
+                what=what,
+            ),
+            what,
+        )
+        entries = (
+            (_object(node, what), stamp)
+            for surface, stamp in (
+                ("reviews", "submittedAt"),
+                ("comments", "createdAt"),
             )
-        try:
-            pages = json.loads(stdout)
-        except json.JSONDecodeError:
-            return []
-        if not isinstance(pages, list):
-            return []
-        return [
-            c
-            for page in pages
-            for c in (page if isinstance(page, list) else [])
-            if isinstance(c, dict)
-        ]
-
-    def pr_create(
-        self, *, owner: str, repo: str, branch: str, title: str, body: str
-    ) -> int:
-        """`gh pr create` and parse the PR number back out of the URL gh prints.
-
-        `gh pr create` has no machine-readable output mode; it prints the new PR's
-        URL on stdout, so the number is read from that rather than predicted (the same
-        "never invent an id" rule `herdr.py` follows for every id it hands back)."""
-        exit_code, stdout, stderr = self._run(
-            [
-                "gh",
-                "pr",
-                "create",
-                "--repo",
-                f"{owner}/{repo}",
-                "--base",
-                DEFAULT_PR_BASE,
-                "--head",
-                branch,
-                "--title",
-                title,
-                "--body",
-                body,
-            ]
+            for node in _list(view.get(surface), f"{what}: {surface}")
         )
-        if exit_code != 0:
-            raise RuntimeError(f"gh pr create failed: {stderr.strip()}")
-        match = re.search(r"/pull/(\d+)", stdout)
-        if match is None:
-            raise RuntimeError(f"gh pr create printed no PR url: {stdout.strip()!r}")
-        return int(match.group(1))
+        return tuple(
+            _comment(node, stamp=stamp)
+            for node, stamp in entries
+            if _str(node.get("body"))
+        )
+
+    def inline_comments(
+        self, *, owner: str, repo: str, number: int
+    ) -> tuple[Comment, ...]:
+        """`--paginate --slurp` so a PR with more than one page of inline comments comes
+        back as one JSON array of per-page arrays."""
+        what = f"gh api pulls/{number}/comments"
+        pages = _list(
+            self._json(
+                [
+                    "gh",
+                    "api",
+                    "--paginate",
+                    "--slurp",
+                    f"repos/{owner}/{repo}/pulls/{number}/comments",
+                ],
+                what=what,
+            ),
+            what,
+        )
+        found: list[Comment] = []
+        for page in pages:
+            for node in _list(page, what):
+                entry = _object(node, what)
+                user = entry.get("user")
+                login = user.get("login") if isinstance(user, dict) else None
+                body = _str(entry.get("body"))
+                if body is None:
+                    continue
+                found.append(
+                    Comment(
+                        text=AuthoredText(_str(login), body),
+                        created_at=_timestamp(entry.get("created_at")),
+                        url=_str(entry.get("html_url")) or "",
+                        database_id=_int(entry.get("id")),
+                    )
+                )
+        return tuple(found)
+
+    def issue_activity(self, *, owner: str, repo: str, number: int) -> IssueActivity:
+        data = self._graphql(
+            _ISSUE_ACTIVITY_QUERY, owner=owner, repo=repo, number=number
+        )
+        repository = _object(data.get("repository"), "repository")
+        issue = _object(repository.get("issue"), f"issue #{number}")
+        comments = tuple(
+            _comment(_object(node, "issue comment"), stamp="createdAt")
+            for node in _nodes(issue.get("comments"), "issue comments")
+        )
+        linked: list[datetime] = []
+        for node in _nodes(issue.get("timelineItems"), "issue timeline"):
+            event = _object(node, "timeline event")
+            kind = event.get("__typename")
+            source = event.get(
+                "source" if kind == "CrossReferencedEvent" else "subject"
+            )
+            when = _timestamp(event.get("createdAt"))
+            if (
+                kind in ("CrossReferencedEvent", "ConnectedEvent")
+                and isinstance(source, dict)
+                and source.get("__typename") == "PullRequest"
+                and when is not None
+            ):
+                linked.append(when)
+        return IssueActivity(comments=comments, pr_linked_at=tuple(linked))
 
     def search_prs(
         self, modes: Sequence[ReviewSelectMode], limit: int = REVIEW_SEARCH_MAX_RESULTS
-    ) -> ReviewSearch | None:
+    ) -> ReviewSearch:
         if not 1 <= limit <= REVIEW_SEARCH_MAX_RESULTS:
             raise ValueError(
                 f"search_prs limit must be between 1 and {REVIEW_SEARCH_MAX_RESULTS} "
@@ -358,79 +781,60 @@ class RealGhClient:
             "{ nodes { ... on PullRequest { " + _REVIEW_NODE_FIELDS + " } } }"
             for m in aliases
         )
-        query = f"query({var_decls}) {{ {selections} }}"
-        try:
-            data = self.graphql(
-                query, **{m: REVIEW_SEARCH_QUALIFIERS[m] for m in aliases}
-            )
-        except Exception as e:  # noqa: BLE001 — fail closed, never "nothing to do"
-            log.warning("review search failed: %s", e)
-            return None
-        payload = data.get("data")
-        if not isinstance(payload, dict):
-            return None
+        data = self._graphql(
+            f"query({var_decls}) {{ {selections} }}",
+            **{m: REVIEW_SEARCH_QUALIFIERS[m] for m in aliases},
+        )
         prs: list[ReviewPR] = []
         truncated: list[ReviewSelectMode] = []
         for mode in aliases:
-            bucket = payload.get(mode)
-            if not isinstance(bucket, dict):
-                return None
-            nodes = bucket.get("nodes")
-            if not isinstance(nodes, list):
-                return None
+            nodes = _nodes(data.get(mode), f"search {mode}")
             if len(nodes) >= limit:
                 truncated.append(mode)
-            for node in nodes:
-                pr = _parse_review_node(node, mode)
-                if pr is not None:
-                    prs.append(pr)
+            found = (_review_pr(node, mode) for node in nodes)
+            prs.extend(pr for pr in found if pr is not None)
         return ReviewSearch(prs=tuple(prs), truncated_modes=tuple(truncated))
 
-    def pr_review_bodies(
-        self, *, owner: str, repo: str, number: int
-    ) -> list[PostedBody] | None:
-        exit_code, stdout, _stderr = self._run(
+    def repo_info(self, *, owner: str, repo: str) -> RepositoryInfo:
+        what = f"gh api repos/{owner}/{repo}"
+        payload = _object(
+            self._json(["gh", "api", f"repos/{owner}/{repo}"], what=what), what
+        )
+        return RepositoryInfo(
+            clone_url=_str(payload.get("clone_url")),
+            default_branch=_str(payload.get("default_branch")),
+        )
+
+    def pr_create(
+        self, *, owner: str, repo: str, branch: str, title: str, body: str
+    ) -> int:
+        """`gh pr create` and parse the PR number back out of the URL gh prints.
+
+        `gh pr create` has no machine-readable output mode; it prints the new PR's
+        URL on stdout, so the number is read from that rather than predicted (the same
+        "never invent an id" rule `herdr.py` follows for every id it hands back)."""
+        stdout = self._gh(
             [
                 "gh",
                 "pr",
-                "view",
-                str(number),
+                "create",
                 "--repo",
                 f"{owner}/{repo}",
-                "--json",
-                "comments,reviews",
-            ]
+                "--base",
+                DEFAULT_PR_BASE,
+                "--head",
+                branch,
+                "--title",
+                title,
+                "--body",
+                body,
+            ],
+            what="gh pr create",
         )
-        if exit_code != 0:
-            return None
-        try:
-            payload = json.loads(stdout)
-        except json.JSONDecodeError:
-            return None
-        if not isinstance(payload, dict):
-            return None
-        bodies: list[PostedBody] = []
-        for surface, stamp_key in (
-            ("reviews", "submittedAt"),
-            ("comments", "createdAt"),
-        ):
-            items = payload.get(surface, [])
-            if not isinstance(items, list):
-                continue
-            for item in items:
-                if not isinstance(item, dict):
-                    continue
-                body = item.get("body", "")
-                if isinstance(body, str) and body:
-                    login = _author_login(item)
-                    bodies.append(
-                        PostedBody(
-                            author=login if isinstance(login, str) else None,
-                            body=body,
-                            created_at=_parse_timestamp(item.get(stamp_key)),
-                        )
-                    )
-        return bodies
+        match = re.search(r"/pull/(\d+)", stdout)
+        if match is None:
+            raise GitHubError(f"gh pr create printed no PR url: {stdout.strip()!r}")
+        return int(match.group(1))
 
     def pr_review_create(
         self,
@@ -463,7 +867,7 @@ class RealGhClient:
             stdin=json.dumps(payload),
         )
         if exit_code != 0:
-            error = ReviewRejectedError if _GH_HTTP_422 in stderr else RuntimeError
+            error = ReviewRejectedError if _GH_HTTP_422 in stderr else GitHubError
             raise error(f"gh api pulls/{number}/reviews failed: {stderr.strip()}")
 
     def pr_add_label(self, *, owner: str, repo: str, number: int, label: str) -> None:
@@ -481,68 +885,10 @@ class RealGhClient:
     def _edit_label(
         self, flag: str, *, owner: str, repo: str, number: int, label: str
     ) -> None:
-        exit_code, _stdout, stderr = self._run(
-            [
-                "gh",
-                "pr",
-                "edit",
-                str(number),
-                "--repo",
-                f"{owner}/{repo}",
-                flag,
-                label,
-            ]
+        self._gh(
+            ["gh", "pr", "edit", str(number), "--repo", f"{owner}/{repo}", flag, label],
+            what=f"gh pr edit {number}",
         )
-        if exit_code != 0:
-            raise RuntimeError(f"gh pr edit {number} failed: {stderr.strip()}")
-
-    def repo_info(self, *, owner: str, repo: str) -> dict[str, object] | None:
-        exit_code, stdout, _stderr = self._run(["gh", "api", f"repos/{owner}/{repo}"])
-        if exit_code != 0:
-            return None
-        try:
-            payload = json.loads(stdout)
-        except json.JSONDecodeError:
-            return None
-        return payload if isinstance(payload, dict) else None
-
-    def graphql(self, query: str, **variables: str) -> dict[str, object]:
-        argv = ["gh", "api", "graphql"]
-        for k, v in variables.items():
-            argv += ["-F", f"{k}={v}"]
-        argv += ["-f", f"query={query}"]
-        exit_code, stdout, stderr = self._run(argv)
-        if exit_code != 0:
-            raise RuntimeError(f"gh api graphql failed: {stderr.strip()}")
-        try:
-            payload = json.loads(stdout)
-        except json.JSONDecodeError:
-            return {}
-        return payload if isinstance(payload, dict) else {}
-
-    def commit_check_runs(
-        self, *, owner: str, repo: str, sha: str
-    ) -> list[dict[str, object]]:
-        """The REST check-runs endpoint, whose response is
-        ``{"total_count": N, "check_runs": [...]}`` — a dict, not a list, so the
-        ``check_runs`` key has to be unwrapped. The entries use the *lowercase* REST
-        vocabulary (``status: "completed"``, ``conclusion: "success"``), which is
-        why ``check_outcome`` normalises case (spec 20260929T050000Z finding F5)."""
-        exit_code, stdout, stderr = self._run(
-            ["gh", "api", f"repos/{owner}/{repo}/commits/{sha}/check-runs"]
-        )
-        if exit_code != 0:
-            raise RuntimeError(f"gh api check-runs failed: {stderr.strip()}")
-        try:
-            payload = json.loads(stdout)
-        except json.JSONDecodeError:
-            return []
-        if not isinstance(payload, dict):
-            return []
-        raw = payload.get("check_runs", [])
-        if not isinstance(raw, list):
-            return []
-        return [c for c in raw if isinstance(c, dict)]
 
 
 def repo_owner_and_name(remote_url: str) -> tuple[str, str]:
@@ -565,53 +911,201 @@ def repo_owner_and_name(remote_url: str) -> tuple[str, str]:
     raise ValueError(f"cannot parse owner/repo from: {remote_url}")
 
 
-def effective_trusted_authors(
-    configured: Iterable[str], *, viewer_login: str
-) -> frozenset[str]:
-    """The set of GitHub logins whose PRs and review feedback unattended agents act on:
-    the configured ``trusted_review_authors`` (``config.DEFAULT_TRUSTED_REVIEW_AUTHORS``
-    when unset) plus the authenticated ``gh`` user, who is resolved at runtime rather
-    than written into config. Logins are case-insensitive on GitHub, so the set is
-    casefolded; compare with `is_trusted_author`, never with ``in`` on a raw login.
-
-    The one place this set is built, so the pr_health auto-fix and the pipeline's
-    stage 7 can never disagree about who is trusted."""
-    logins = {login.strip().casefold() for login in configured if login.strip()}
-    if viewer_login.strip():
-        logins.add(viewer_login.strip().casefold())
-    return frozenset(logins)
+# ---------------------------------------------------------------------------
+# Reading `gh` replies. A wrong shape raises `GitHubError`.
+# ---------------------------------------------------------------------------
 
 
-def is_trusted_author(login: object, trusted: frozenset[str]) -> bool:
-    """Whether ``login`` (as read from a gh payload) is in the effective trusted set.
-    A missing or empty login — a deleted ("ghost") account comes back as ``author:
-    null`` — is never trusted."""
-    return isinstance(login, str) and bool(login) and login.casefold() in trusted
+def _object(value: object, what: str) -> Mapping[str, object]:
+    if not isinstance(value, dict):
+        raise GitHubError(f"{what}: expected an object")
+    return value
 
 
-def _parse_timestamp(value: object) -> datetime | None:
+def _list(value: object, what: str) -> list[object]:
+    if not isinstance(value, list):
+        raise GitHubError(f"{what}: expected a list")
+    return value
+
+
+def _nodes(connection: object, what: str) -> list[object]:
+    """The ``nodes`` list of a GraphQL connection."""
+    return _list(_object(connection, what).get("nodes"), what)
+
+
+def _str(value: object) -> str | None:
+    """A non-empty string, else None."""
+    return value if isinstance(value, str) and value else None
+
+
+def _int(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _warn_if_full(count: int, limit: int, what: str, where: str) -> None:
+    if count >= limit:
+        log.warning(
+            "%s: the list of %s stops at %d, there may be more", where, what, limit
+        )
+
+
+def _timestamp(value: object) -> datetime | None:
     """A GitHub ISO-8601 timestamp (``2026-10-24T01:04:56Z``), or None when absent or
-    unparseable."""
+    unparseable. GitHub always sends a zone; one without is read as UTC."""
     if not isinstance(value, str):
         return None
     try:
-        return datetime.fromisoformat(value)
+        stamp = datetime.fromisoformat(value)
     except ValueError:
         return None
+    return stamp if stamp.tzinfo is not None else stamp.replace(tzinfo=UTC)
 
 
-def _author_login(node: Mapping[str, object]) -> object:
-    """``node["author"]["login"]``, or None when either hop is missing."""
+def _login(node: Mapping[str, object]) -> str | None:
+    """``node["author"]["login"]``. None for a deleted account, which GitHub sends as
+    ``author: null``."""
     author = node.get("author")
-    return author.get("login") if isinstance(author, dict) else None
+    return _str(author.get("login")) if isinstance(author, dict) else None
 
 
-def is_same_repo_pr(pr: Mapping[str, object]) -> bool:
-    """Whether a PR payload says its head branch lives in this repository. Only an
-    explicit ``isCrossRepository: false`` counts: a fork PR's branch name is chosen by
-    the fork, so it must never be checked out or acted on as if it were one of ours,
-    and a payload that does not say is treated as a fork rather than guessed at."""
-    return pr.get("isCrossRepository") is False
+_BOT_LOGIN_MARKERS = ("dependabot", "github-actions", "copilot")
+_BOT_LOGIN_SUFFIX = "[bot]"
+# `gh` shows a GitHub App's login as `app/<name>` (e.g. `app/dependabot`).
+_APP_LOGIN_PREFIX = "app/"
+
+
+def _is_bot(node: Mapping[str, object]) -> bool:
+    """A bot author by gh's flag, by the GraphQL type, or by login. A deleted account has
+    no login and is not a bot."""
+    author = node.get("author")
+    if not isinstance(author, dict):
+        return False
+    if author.get("is_bot") is True or author.get("__typename") == "Bot":
+        return True
+    login = (_str(author.get("login")) or "").casefold()
+    return (
+        login.startswith(_APP_LOGIN_PREFIX)
+        or login.endswith(_BOT_LOGIN_SUFFIX)
+        or any(marker in login for marker in _BOT_LOGIN_MARKERS)
+    )
+
+
+def _labels(value: object) -> tuple[str, ...] | None:
+    """Label names from ``[{"name": ...}]`` or the GraphQL ``{"nodes": [...]}``. None
+    when any of it cannot be read."""
+    if isinstance(value, dict):
+        value = value.get("nodes")
+    if not isinstance(value, list):
+        return None
+    names: list[str] = []
+    for entry in value:
+        name = entry.get("name") if isinstance(entry, dict) else None
+        if not isinstance(name, str):
+            return None
+        names.append(name)
+    return tuple(names)
+
+
+def _pull_request(node: object) -> PullRequest | None:
+    """One PR of a `gh pr list`/`view` or GraphQL reply, or None for a node without a
+    number."""
+    if not isinstance(node, dict):
+        return None
+    number = _int(node.get("number"))
+    if number is None:
+        return None
+    login = _login(node)
+    return PullRequest(
+        number=number,
+        url=_str(node.get("url")) or "",
+        title=AuthoredText(login, _str(node.get("title")) or ""),
+        head_ref=_str(node.get("headRefName")) or "",
+        head_sha=_str(node.get("headRefOid")),
+        author=login,
+        author_is_bot=_is_bot(node),
+        is_draft=node.get("isDraft") is True,
+        in_this_repo=node.get("isCrossRepository") is False,
+        labels=_labels(node.get("labels")),
+    )
+
+
+def _issue(value: object) -> Issue:
+    node = _object(value, "issue")
+    number = _int(node.get("number"))
+    if number is None:
+        raise GitHubError("an open issue has no number")
+    login = _login(node)
+    return Issue(
+        number=number,
+        title=AuthoredText(login, _str(node.get("title")) or ""),
+        author=login,
+        labels=_labels(node.get("labels")),
+    )
+
+
+def _review_pr(node: object, mode: ReviewSelectMode) -> ReviewPR | None:
+    """Best-effort parse of one search node; a malformed node is skipped, not fatal."""
+    if not isinstance(node, dict):
+        return None
+    number = _int(node.get("number"))
+    repository = node.get("repository")
+    repo = (
+        _str(repository.get("nameWithOwner")) if isinstance(repository, dict) else None
+    )
+    head_ref = _str(node.get("headRefName"))
+    # GraphQL marks these non-null; a node missing one is malformed and unreviewable.
+    if number is None or repo is None or head_ref is None:
+        return None
+    login = _login(node)
+    return ReviewPR(
+        number=number,
+        title=AuthoredText(login, _str(node.get("title")) or ""),
+        url=_str(node.get("url")) or "",
+        created_at=_str(node.get("createdAt")) or "",
+        updated_at=_str(node.get("updatedAt")) or "",
+        head_ref=head_ref,
+        author=login,
+        repo=repo,
+        in_this_repo=node.get("isCrossRepository") is False,
+        mode=mode,
+    )
+
+
+def _comment(node: Mapping[str, object], *, stamp: str) -> Comment:
+    body = node.get("body")
+    return Comment(
+        text=AuthoredText(_login(node), body if isinstance(body, str) else ""),
+        created_at=_timestamp(node.get(stamp)),
+        url=_str(node.get("url")) or "",
+        database_id=_int(node.get("databaseId")),
+    )
+
+
+def _thread(value: object) -> ReviewThread:
+    node = _object(value, "review thread")
+    resolved = node.get("isResolved")
+    if not isinstance(resolved, bool):
+        raise GitHubError("a review thread does not say whether it is resolved")
+    connection = _object(node.get("comments"), "thread comments")
+    comments = tuple(
+        _comment(_object(c, "thread comment"), stamp="createdAt")
+        for c in _list(connection.get("nodes"), "thread comments")
+    )
+    total = _int(connection.get("totalCount"))
+    if total is None:
+        raise GitHubError("a review thread does not say how many comments it has")
+    # A thread without a root has no author, so nobody trusts it.
+    root = comments[0] if comments else Comment(AuthoredText(None, ""), None, "", None)
+    return ReviewThread(
+        id=_str(node.get("id")) or "",
+        is_resolved=resolved,
+        is_outdated=node.get("isOutdated") is True,
+        path=_str(node.get("path")),
+        line=_int(node.get("line")),
+        root=root,
+        replies=comments[1:],
+        comment_count=total,
+    )
 
 
 def _token(value: object) -> str:
@@ -620,7 +1114,7 @@ def _token(value: object) -> str:
     return "" if value is None else str(value).strip().upper()
 
 
-def check_outcome(check: Mapping[str, object]) -> str | None:
+def _check_outcome(check: Mapping[str, object]) -> str | None:
     """The outcome of one check, or None while it is still running.
 
     GitHub reports two shapes: an Actions check has a `status` and, once that is
@@ -644,102 +1138,29 @@ _ACTIONS_RUN_URL_RE = re.compile(
 )
 
 
-def check_name(check: Mapping[str, object]) -> str:
-    raw = str(check.get("name") or check.get("context") or "")
+def _check(value: object) -> Check:
+    node = _object(value, "check")
+    raw = str(node.get("name") or node.get("context") or "")
     printable = "".join(c if c.isprintable() else " " for c in raw)
-    return " ".join(printable.split())[:_CHECK_NAME_MAX_CHARS] or "unknown"
-
-
-@dataclass(frozen=True, slots=True)
-class FailedCheck:
-    name: str
-    outcome: str
-    url: str  # the Actions run or job, "" for any other check
-
-
-def failed_checks(checks: object) -> list[FailedCheck]:
-    """The failed entries of a `statusCheckRollup`; none when it is not a list."""
-    if not isinstance(checks, list):
-        return []
-    failed: list[FailedCheck] = []
-    for check in checks:
-        if not isinstance(check, dict):
-            continue
-        outcome = check_outcome(check)
-        if outcome in FAILING_CI_STATES:
-            url = str(check.get("detailsUrl") or "")
-            if not _ACTIONS_RUN_URL_RE.fullmatch(url):
-                url = ""
-            failed.append(FailedCheck(check_name(check), outcome, url))
-    return failed
-
-
-_REVIEW_NODE_FIELDS = (
-    "number title url createdAt updatedAt headRefName "
-    "author { login } repository { nameWithOwner } headRepository { nameWithOwner }"
-)
-
-
-def _parse_review_node(node: object, mode: ReviewSelectMode) -> ReviewPR | None:
-    """Best-effort parse of one search node; a malformed node is skipped, not fatal."""
-    if not isinstance(node, dict):
-        return None
-    number = node.get("number")
-    if not isinstance(number, int):
-        return None
-    login = _name_or_none(node.get("author"), "login")
-    repo = _name_or_none(node.get("repository"), "nameWithOwner")
-    head_ref = str(node.get("headRefName", ""))
-    # GraphQL marks both non-null; a node missing either is malformed and unreviewable.
-    if repo is None or not head_ref:
-        return None
-    return ReviewPR(
-        number=number,
-        title=str(node.get("title", "")),
-        url=str(node.get("url", "")),
-        created_at=str(node.get("createdAt", "")),
-        updated_at=str(node.get("updatedAt", "")),
-        head_ref=head_ref,
-        author=login,
-        repo=repo,
-        head_repo=_name_or_none(node.get("headRepository"), "nameWithOwner"),
-        mode=mode,
+    url = str(node.get("detailsUrl") or "")
+    return Check(
+        name=" ".join(printable.split())[:_CHECK_NAME_MAX_CHARS] or "unknown",
+        outcome=_check_outcome(node),
+        url=url if _ACTIONS_RUN_URL_RE.fullmatch(url) else "",
     )
 
 
-def _name_or_none(block: object, key: str) -> str | None:
-    """``block[key]`` when it is a non-empty string, else None (null block, missing
-    key, or a non-string value all read as "unknown")."""
-    if not isinstance(block, dict):
-        return None
-    value = block.get(key)
-    return value if isinstance(value, str) and value else None
-
-
-def _label_names(labels: object) -> list[str]:
-    """Flatten the label shapes gh returns to bare names. Handles both the REST
-    ``[{"name": ...}, ...]`` list and the GraphQL ``{"nodes": [{"name": ...}]}``
-    wrapper, plus a bare list of strings."""
-    if isinstance(labels, dict):
-        labels = labels.get("nodes")
-    if not isinstance(labels, list):
-        return []
-    names: list[str] = []
-    for lbl in labels:
-        if isinstance(lbl, dict) and isinstance(lbl.get("name"), str):
-            names.append(lbl["name"])
-        elif isinstance(lbl, str):
-            names.append(lbl)
-    return names
-
-
-def _graphql_nodes(data: object, *path: str) -> list[object]:
-    """Walk a nested GraphQL response down ``path`` and return the node list, or an
-    empty list when any hop is missing/wrong-shaped. Keeps the poll parsers free of
-    the repeated isinstance ladder."""
-    node: object = data
-    for key in path:
-        if not isinstance(node, dict):
-            return []
-        node = node.get(key)
-    return node if isinstance(node, list) else []
+def _rollup_failed(rollup: object) -> bool:
+    """Whether a PR's `statusCheckRollup` holds a failed check. None is a PR without
+    checks."""
+    if rollup is None:
+        return False
+    node = _object(rollup, "statusCheckRollup")
+    contexts = _object(node.get("contexts"), "check contexts")
+    listed = _list(contexts.get("nodes"), "check contexts")
+    if any(_check(c).failed for c in listed):
+        return True
+    page = _object(contexts.get("pageInfo"), "check contexts page")
+    return (
+        page.get("hasNextPage") is not False and node.get("state") in FAILING_CI_STATES
+    )

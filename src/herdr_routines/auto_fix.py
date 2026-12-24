@@ -11,8 +11,8 @@ import re
 import shlex
 import textwrap
 from collections import defaultdict
-from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal, assert_never
@@ -21,19 +21,16 @@ from herdr_routines.config import (
     DEFAULT_TRUSTED_REVIEW_AUTHORS,
     GateCheck,
     GateCheckKind,
+    GithubEventMatch,
 )
 from herdr_routines.findings import Finding
 from herdr_routines.github import (
-    FAILING_CI_STATES,
+    AuthoredText,
     GhClient,
-    PostedBody,
-    _author_login,
-    _graphql_nodes,
-    _label_names,
-    effective_trusted_authors,
-    failed_checks,
-    is_same_repo_pr,
-    is_trusted_author,
+    GitHubError,
+    Issue,
+    PullRequest,
+    TrustedAuthors,
 )
 from herdr_routines.history import HistoryState, WorkerFailedReason, read_job
 from herdr_routines.runner_seam import BoundedRunner as Runner
@@ -67,23 +64,10 @@ def _is_countable_attempt(state: HistoryState, extra: object) -> bool:
 
 
 @dataclass(frozen=True, slots=True)
-class PRInfo:
-    """Minimal PR info for eligibility checking."""
-
-    number: int
-    head_ref: str
-    author: str
-    url: str
-    # The head commit when listed (issue 070): what a fix worker's push is measured
-    # against. None when the payload did not carry it.
-    head_sha: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
 class EligiblePR:
     """A PR confirmed eligible for auto-fix."""
 
-    pr: PRInfo
+    pr: PullRequest
     reason: Literal["ci_failure", "unresolved_threads", "both"]
 
 
@@ -93,154 +77,60 @@ def list_open_prs(
     owner: str,
     repo: str,
     branch_prefix: str,
-    author: str,
-    trusted_authors: frozenset[str],
-) -> list[PRInfo]:
-    """List open PRs whose headRefName starts with branch_prefix, opened by ``author``
-    (the authenticated gh user) or a login in ``trusted_authors``, from a branch in
-    this repository.
+    trusted_authors: TrustedAuthors,
+) -> list[PullRequest]:
+    """The open PRs whose head branch starts with branch_prefix, opened by a trusted
+    author (the authenticated gh user is always one), from a branch in this repository.
 
     The branch prefix alone is not provenance: anyone can open a PR from an ``auto/*``
-    branch, including a bot account, so the author must be trusted. A PR from a fork
-    (``isCrossRepository``) is excluded outright, and a payload that does not say is
-    treated as a fork rather than guessed at.
+    branch, including a bot account, so the author must be trusted. A PR from a fork is
+    excluded outright.
     """
     try:
-        raw = gh.pr_list(owner=owner, repo=repo, state="open", limit=100)
-    except Exception as e:  # noqa: BLE001 — any gh failure means no eligible PRs
-        log.warning("gh pr list failed: %s", e)
+        prs = gh.open_prs(owner=owner, repo=repo)
+    except GitHubError as e:
+        log.warning("could not list the open PRs: %s", e)
         return []
-
-    result: list[PRInfo] = []
-    for pr in raw:
-        head = pr.get("headRefName", "")
-        login = _author_login(pr)
-        num = pr.get("number")
-        url = pr.get("url", "")
-        head_sha = pr.get("headRefOid")
-        if not (
-            isinstance(head, str)
-            and head.startswith(branch_prefix)
-            and isinstance(num, int)
-            and isinstance(url, str)
-        ):
-            continue
-        if not is_same_repo_pr(pr):
-            continue
-        if not isinstance(login, str):
-            continue
-        if login == author or is_trusted_author(login, trusted_authors):
-            result.append(
-                PRInfo(
-                    number=num,
-                    head_ref=head,
-                    author=login,
-                    url=url,
-                    head_sha=head_sha
-                    if isinstance(head_sha, str) and head_sha
-                    else None,
-                )
-            )
-    return result
+    return [
+        pr
+        for pr in prs
+        if pr.head_ref.startswith(branch_prefix)
+        and pr.in_this_repo
+        and trusted_authors.trusts(pr.author)
+    ]
 
 
-def _has_ci_failure(gh: GhClient, *, owner: str, repo: str, number: int) -> bool:
-    """Check if any statusCheckRollup entry is in a failing state."""
-    try:
-        view = gh.pr_view(owner=owner, repo=repo, number=number)
-    except Exception as e:  # noqa: BLE001 — any gh failure is treated as "no CI failure"
-        log.warning("gh pr view %d failed: %s", number, e)
-        return False
-
-    return bool(failed_checks(view.get("statusCheckRollup")))
-
-
-def fetch_failing_checks(gh: GhClient, *, owner: str, repo: str, number: int) -> str:
-    """Fetch failing check names and states from statusCheckRollup."""
-    try:
-        view = gh.pr_view(owner=owner, repo=repo, number=number)
-    except Exception as e:  # noqa: BLE001 — best-effort detail fetch must not raise
-        log.warning("gh pr view %d failed for failing_checks: %s", number, e)
-        return "(could not fetch CI status)"
-
-    rollup = view.get("statusCheckRollup")
-    if not isinstance(rollup, list):
-        return "(no check data available)"
-
-    failing = [f"  - {c.name}: {c.outcome}" for c in failed_checks(rollup)]
-    return "\n".join(failing) if failing else "(no failing checks found)"
-
-
-# One query for both the eligibility check and the prompt detail. `comments(first: 1)` is
-# the thread's root comment: its author is whose feedback the thread carries, and replies
-# (from anyone) are never read.
-_REVIEW_THREADS_QUERY = """
-query($owner: String!, $repo: String!, $number: Int!) {
-  repository(owner: $owner, name: $repo) {
-    pullRequest(number: $number) {
-      reviewThreads(first: 50) {
-        nodes {
-          id
-          isResolved
-          comments(first: 1) {
-            nodes {
-              author { login }
-              body
-            }
-          }
-        }
-      }
-    }
-  }
-}
-"""
-
-
-def _trusted_unresolved_threads(
-    data: object, trusted_authors: frozenset[str]
-) -> list[tuple[str, str]]:
-    """``(thread_id, root_body)`` for every unresolved thread whose root comment was
-    written by a trusted author. Threads from anyone else are dropped here, before
-    eligibility is decided or any text reaches a prompt: an unattended fix worker only
-    acts on feedback from trusted authors."""
-    nodes = _graphql_nodes(
-        data, "data", "repository", "pullRequest", "reviewThreads", "nodes"
-    )
-    threads: list[tuple[str, str]] = []
-    for thread in nodes:
-        if not isinstance(thread, dict) or thread.get("isResolved") is not False:
-            continue
-        comments = thread.get("comments", {})
-        comment_nodes = comments.get("nodes", []) if isinstance(comments, dict) else []
-        root = comment_nodes[0] if comment_nodes else None
-        if not isinstance(root, dict):
-            continue
-        if not is_trusted_author(_author_login(root), trusted_authors):
-            continue
-        body = root.get("body", "")
-        threads.append(
-            (str(thread.get("id", "unknown")), body if isinstance(body, str) else "")
-        )
-    return threads
-
-
-def _has_unresolved_threads(
+def _open_trusted_threads(
     gh: GhClient,
     *,
     owner: str,
     repo: str,
     number: int,
-    trusted_authors: frozenset[str],
-) -> bool:
-    """Whether any unresolved review thread was opened by a trusted author."""
+    trusted_authors: TrustedAuthors,
+) -> list[tuple[str, str]]:
+    """``(thread_id, root_body)`` for every unresolved thread whose root comment was
+    written by a trusted author. Threads from anyone else are dropped here, before
+    eligibility is decided or any text reaches a prompt: an unattended fix worker only
+    acts on feedback from trusted authors."""
+    threads = gh.review_feedback(owner=owner, repo=repo, number=number).threads
+    return [
+        (thread.id, body)
+        for thread in threads
+        if not thread.is_resolved
+        and (body := thread.root.text.text_from(trusted_authors)) is not None
+    ]
+
+
+def fetch_failing_checks(gh: GhClient, *, owner: str, repo: str, number: int) -> str:
+    """The names and outcomes of the PR's failed checks, for the fix prompt."""
     try:
-        data = gh.graphql(
-            _REVIEW_THREADS_QUERY, owner=owner, repo=repo, number=str(number)
-        )
-    except Exception as e:  # noqa: BLE001 — any gh failure is treated as "no unresolved threads"
-        log.warning("GraphQL reviewThreads query failed for PR %d: %s", number, e)
-        return False
-    return bool(_trusted_unresolved_threads(data, trusted_authors))
+        detail = gh.pull_request(owner=owner, repo=repo, number=number)
+    except GitHubError as e:
+        log.warning("could not read the checks of PR %d: %s", number, e)
+        return "(could not fetch CI status)"
+
+    failing = [f"  - {c.name}: {c.outcome}" for c in detail.checks if c.failed]
+    return "\n".join(failing) if failing else "(no failing checks found)"
 
 
 def fetch_fix_worker_threads(
@@ -249,20 +139,23 @@ def fetch_fix_worker_threads(
     owner: str,
     repo: str,
     number: int,
-    trusted_authors: frozenset[str],
+    trusted_authors: TrustedAuthors,
 ) -> tuple[str, tuple[str, ...] | None]:
     """The prompt text for the unresolved trusted threads, plus their ids: exactly the
     threads the worker is told to answer (issue 070's reply proof checks those, by id).
     The ids are None when the fetch failed, so nothing is then provable by replying."""
     try:
-        data = gh.graphql(
-            _REVIEW_THREADS_QUERY, owner=owner, repo=repo, number=str(number)
+        threads = _open_trusted_threads(
+            gh,
+            owner=owner,
+            repo=repo,
+            number=number,
+            trusted_authors=trusted_authors,
         )
-    except Exception as e:  # noqa: BLE001 — best-effort detail fetch must not raise
-        log.warning("GraphQL reviewThreads query failed for PR %d: %s", number, e)
+    except GitHubError as e:
+        log.warning("could not read the review threads of PR %d: %s", number, e)
         return "(could not fetch review threads)", None
 
-    threads = _trusted_unresolved_threads(data, trusted_authors)
     bodies = [f"  - Thread {thread_id}: {body[:200]}" for thread_id, body in threads]
     text = "\n".join(bodies) if bodies else "(no unresolved threads)"
     return text, tuple(thread_id for thread_id, _ in threads)
@@ -273,22 +166,31 @@ def is_eligible(
     *,
     owner: str,
     repo: str,
-    pr: PRInfo,
-    trusted_authors: frozenset[str],
+    pr: PullRequest,
+    trusted_authors: TrustedAuthors,
 ) -> EligiblePR | None:
-    """Check if a PR is eligible for auto-fix (failing CI or unresolved threads opened
-    by a trusted author — see `_trusted_unresolved_threads`).
-
-    Returns EligiblePR carrying the real PRInfo, or None if not eligible.
+    """Whether the PR has something to fix: a failed check, or an unresolved thread a
+    trusted author opened. A read that fails counts as nothing to fix.
     """
-    has_ci = _has_ci_failure(gh, owner=owner, repo=repo, number=pr.number)
-    has_threads = _has_unresolved_threads(
-        gh,
-        owner=owner,
-        repo=repo,
-        number=pr.number,
-        trusted_authors=trusted_authors,
-    )
+    try:
+        detail = gh.pull_request(owner=owner, repo=repo, number=pr.number)
+        has_ci = any(c.failed for c in detail.checks)
+    except GitHubError as e:
+        log.warning("could not read the checks of PR %d: %s", pr.number, e)
+        has_ci = False
+    try:
+        has_threads = bool(
+            _open_trusted_threads(
+                gh,
+                owner=owner,
+                repo=repo,
+                number=pr.number,
+                trusted_authors=trusted_authors,
+            )
+        )
+    except GitHubError as e:
+        log.warning("could not read the review threads of PR %d: %s", pr.number, e)
+        has_threads = False
 
     if has_ci and has_threads:
         return EligiblePR(pr=pr, reason="both")
@@ -441,19 +343,6 @@ def build_worker_agent_name(job_name: str, pr_number: int, run_id: str) -> str:
 # ---------------------------------------------------------------------------
 # kind: review helpers (issue 055)
 # ---------------------------------------------------------------------------
-
-
-def has_trusted_marker(
-    posted: Iterable[PostedBody], marker: str, trusted_authors: frozenset[str]
-) -> bool:
-    """Whether a trusted author posted ``marker``. The marker is plain text anyone can
-    write on a public PR, so a copy from anyone else neither suppresses a review nor
-    proves one was posted. One function for the pre-dispatch guard and the
-    post-condition, like `review_marker`, so the two can never disagree."""
-    return any(
-        marker in p.body and is_trusted_author(p.author, trusted_authors)
-        for p in posted
-    )
 
 
 def review_target_hash(job_name: str, target_key: str) -> str:
@@ -889,8 +778,8 @@ class GithubEvent:
     """One polled, dedupable GitHub event for a `github_event` check.
 
     `event_id` is the stable dedup key (the spec's `extra.event_id`); re-polls that
-    return an ID already in `last_seen_event_ids` are clean no-ops. `payload` is the
-    raw read the poll produced so the seeded prompt can quote real fields.
+    return an ID already in `last_seen_event_ids` are clean no-ops. Whether `title` may
+    reach the prompt is `event_title`'s answer.
 
     `is_issue` distinguishes an `issues:opened` event (an issue number, no head ref)
     from a PR-backed event, so detail enrichment and history `target` never treat an
@@ -898,33 +787,35 @@ class GithubEvent:
 
     `head_sha` is the PR head commit captured by `enrich_event_detail` at dispatch time
     (issue 078): the settle gates compare it to the PR's current head to prove a push.
-    It stays None for issue events and when `pr_view` could not report it."""
+    It stays None for issue events and when the PR could not be read."""
 
     event_id: str
     number: int
-    title: str
+    title: AuthoredText
     head_ref: str | None
     label: str | None
-    payload: Mapping[str, object]
     is_issue: bool = False
     head_sha: str | None = None
 
 
-def _event_matches(event: Mapping[str, object], match: Mapping[str, object]) -> bool:
+def _labels_of(item: PullRequest | Issue) -> tuple[str, ...]:
+    """The item's labels. A label match, or the label in an event id, must not read
+    "cannot tell" as "none"."""
+    if item.labels is None:
+        raise GitHubError(f"could not read the labels of #{item.number}")
+    return item.labels
+
+
+def _event_matches(item: PullRequest | Issue, match: GithubEventMatch) -> bool:
     """Elevate the config-level `match` mapping to a predicate over one polled event."""
     label = match.get("label")
-    if label is not None and (
-        not isinstance(label, str) or label not in _label_names(event.get("labels"))
-    ):
+    if label is not None and label not in _labels_of(item):
         return False
     author = match.get("author")
-    if author is not None:
-        auth = event.get("author", {})
-        login = auth.get("login") if isinstance(auth, dict) else None
-        if login != author:
-            return False
+    if author is not None and item.author != author:
+        return False
     branch = match.get("branch")
-    return not (branch is not None and event.get("headRefName") != branch)
+    return branch is None or (isinstance(item, PullRequest) and item.head_ref == branch)
 
 
 def poll_github_event(
@@ -937,165 +828,83 @@ def poll_github_event(
 ) -> list[GithubEvent]:
     """Read-only poll for a `github_event` check (spec v2 §2).
 
-    Always raises on a failing `gh` call (auth, rate limit, transient error) so the
-    tick can fail closed as a gate error — the "unverifiable ≠ green" rule that
-    `commit_check_runs` already follows. One list query plus per-event detail only;
-    detail (title/head ref) is cheap REST data already present in the list/poll
-    shapes. The `title` field may be left empty by queries whose list shape lacks it;
-    the tick enriches new events right before dispatch.
+    Always raises `GitHubError` when GitHub cannot be read, so the tick can fail closed
+    as a gate error. One list read per poll; the tick enriches new events right before
+    dispatch.
 
-    PR events come only from same-repository PRs (`is_same_repo_pr`): a PR event's
-    head branch is checked out in our clone, and a fork chooses its own branch names.
-    An `issues:opened` check without `match.author` only fires on issues opened by a
-    trusted author (``trusted_review_authors`` plus the authenticated gh user,
-    `effective_trusted_authors`), because the issue's text seeds the worker; an
-    explicit `match.author` keeps its exact-match meaning."""
+    PR events come only from same-repository PRs: a PR event's head branch is checked
+    out in our clone, and a fork chooses its own branch names. An `issues:opened` check
+    without `match.author` only fires on issues opened by a trusted author
+    (``trusted_review_authors`` plus the authenticated gh user), because the issue's
+    text seeds the worker; an explicit `match.author` keeps its exact-match meaning."""
     query = check.query or "prs:labels"
     match = check.match or {}
 
     if query == "prs:labels":
-        raw = gh.pr_list(owner=owner, repo=repo, state="open", limit=100)
-        match_label = (
-            match.get("label") if isinstance(match.get("label"), str) else None
-        )
+        match_label = match.get("label")
         result: list[GithubEvent] = []
-        for pr in raw:
-            number = pr.get("number")
-            if not isinstance(number, int) or not _event_matches(pr, match):
-                continue
-            if not is_same_repo_pr(pr):
+        for pr in gh.open_prs(owner=owner, repo=repo):
+            if not pr.in_this_repo or not _event_matches(pr, match):
                 continue
             # The dedup key is the event's *own* label (the matched one when configured,
             # else the first label the PR carries), so `evt-pr-<n>-<label>` is stable
             # and self-describing rather than depending on the match config.
-            names = sorted(_label_names(pr.get("labels")))
+            names = sorted(_labels_of(pr))
             label = (
                 match_label
                 if match_label is not None
                 else (names[0] if names else None)
             )
-            head_ref = pr.get("headRefName")
             suffix = f"-{label}" if label else ""
             result.append(
                 GithubEvent(
-                    event_id=f"evt-pr-{number}{suffix}",
-                    number=number,
-                    title="",
-                    head_ref=head_ref if isinstance(head_ref, str) else None,
+                    event_id=f"evt-pr-{pr.number}{suffix}",
+                    number=pr.number,
+                    title=pr.title,
+                    head_ref=pr.head_ref or None,
                     label=label,
-                    payload=pr,
                 )
             )
         return result
 
     if query == "ci:failed":
-        # One GraphQL read for every open PR plus its status rollup, rather than a
-        # `pr_list` + per-PR `pr_view` N+1 (which could trip rate limits on a busy
-        # repo). A failing `gh` call raises, so the tick still fails closed.
-        gql = """
-        query($owner: String!, $repo: String!) {
-          repository(owner: $owner, name: $repo) {
-            pullRequests(first: 100, states: OPEN) {
-              nodes {
-                number
-                title
-                headRefName
-                isCrossRepository
-                author { login }
-                labels(first: 20) { nodes { name } }
-                statusCheckRollup { state }
-              }
-            }
-          }
-        }
-        """
-        data = gh.graphql(gql, owner=owner, repo=repo)
-        nodes = _graphql_nodes(data, "data", "repository", "pullRequests", "nodes")
-        result = []
-        for node in nodes:
-            if not isinstance(node, dict) or not _event_matches(node, match):
-                continue
-            if not is_same_repo_pr(node):
-                continue
-            number = node.get("number")
-            if not isinstance(number, int):
-                continue
-            rollup = node.get("statusCheckRollup")
-            failing = (
-                isinstance(rollup, dict) and rollup.get("state") in FAILING_CI_STATES
+        # One read for every open PR with its checks, rather than a list plus one read
+        # per PR (which could trip rate limits on a busy repo).
+        return [
+            GithubEvent(
+                event_id=f"evt-ci-{pr.number}",
+                number=pr.number,
+                title=pr.title,
+                head_ref=pr.head_ref or None,
+                label=None,
             )
-            if not failing:
-                continue
-            title = node.get("title")
-            head_ref = node.get("headRefName")
-            result.append(
-                GithubEvent(
-                    event_id=f"evt-ci-{number}",
-                    number=number,
-                    title=title if isinstance(title, str) else "",
-                    head_ref=head_ref if isinstance(head_ref, str) else None,
-                    label=None,
-                    payload=node,
-                )
-            )
-        return result
+            for pr in gh.prs_with_failed_ci(owner=owner, repo=repo)
+            if pr.in_this_repo and _event_matches(pr, match)
+        ]
 
     if query == "issues:opened":
-        gql = """
-        query($owner: String!, $repo: String!, $searchQuery: String!) {
-          search(query: $searchQuery, type: ISSUE, first: 50) {
-            nodes {
-              ... on Issue {
-                id number title author { login } labels(first: 10) { nodes { name } }
-              }
-            }
-          }
-        }
-        """
-        data = gh.graphql(
-            gql,
-            owner=owner,
-            repo=repo,
-            searchQuery=f"repo:{owner}/{repo} is:issue is:open",
-        )
-        nodes = _graphql_nodes(data, "data", "search", "nodes")
-        # Only needed when no explicit `match.author` narrows the poll. `api_user`
-        # raises on failure like every other read here, so an unknown viewer fails the
-        # poll closed instead of trusting nobody's or everybody's issues.
+        issues = gh.open_issues(owner=owner, repo=repo)
+        # Only needed when no explicit `match.author` narrows the poll. An unknown
+        # viewer fails the poll closed instead of trusting nobody's or everybody's
+        # issues.
         trusted = (
-            effective_trusted_authors(
-                trusted_review_authors, viewer_login=gh.api_user()
-            )
+            TrustedAuthors.of(trusted_review_authors, viewer_login=gh.api_user())
             if match.get("author") is None
             else None
         )
-        issue_events: list[GithubEvent] = []
-        for node in nodes:
-            if not isinstance(node, dict):
-                continue
-            number = node.get("number")
-            if not isinstance(number, int):
-                continue
-            if not _event_matches(node, match):
-                continue
-            if trusted is not None and not is_trusted_author(
-                _author_login(node), trusted
-            ):
-                continue
-            label = match.get("label") if isinstance(match.get("label"), str) else None
-            title = node.get("title")
-            issue_events.append(
-                GithubEvent(
-                    event_id=f"evt-issue-{number}",
-                    number=number,
-                    title=title if isinstance(title, str) else "",
-                    head_ref=None,
-                    label=label,
-                    payload=node,
-                    is_issue=True,
-                )
+        return [
+            GithubEvent(
+                event_id=f"evt-issue-{issue.number}",
+                number=issue.number,
+                title=issue.title,
+                head_ref=None,
+                label=match.get("label"),
+                is_issue=True,
             )
-        return issue_events
+            for issue in issues
+            if _event_matches(issue, match)
+            and (trusted is None or trusted.trusts(issue.author))
+        ]
 
     log.warning("unknown github_event query %r — nothing to poll", query)
     return []
@@ -1121,35 +930,52 @@ def event_worktree_slug(event_id: str) -> str:
 def enrich_event_detail(
     gh: GhClient, event: GithubEvent, *, owner: str, repo: str
 ) -> GithubEvent:
-    """Best-effort detail fill-in (title, head ref) for a new event right before the
-    prompt is built. Only called for events about to dispatch, so a clean tick never
-    pays for it (spec v2 §2: "per-new-event detail only"). Never raises: an event whose
-    detail cannot be read still dispatches with what the list poll already returned.
+    """Best-effort detail fill-in (title, head ref, head commit) for a new event right
+    before the prompt is built. Only called for events about to dispatch, so a clean tick
+    never pays for it (spec v2 §2: "per-new-event detail only"). Never raises: an event
+    whose detail cannot be read still dispatches with what the list poll returned.
 
-    Issue events are returned unchanged: an issue has no PR head ref, and its title
-    already came from the `issues:opened` search read — `pr_view` would fail on an
-    issue number, so it must not be called for one."""
+    Issue events are returned unchanged: an issue has no PR head ref, and `pull_request`
+    would fail on an issue number."""
     if event.is_issue:
         return event
     try:
-        view = gh.pr_view(owner=owner, repo=repo, number=event.number)
-    except Exception as e:  # noqa: BLE001 — detail is best-effort, never blocks dispatch
+        detail = gh.pull_request(owner=owner, repo=repo, number=event.number)
+    except GitHubError as e:
         log.warning(
-            "gh pr view %d failed for new event %s: %s", event.number, event.event_id, e
+            "could not read PR %d for new event %s: %s", event.number, event.event_id, e
         )
         return event
-    title = view.get("title")
-    head_ref = view.get("headRefName")
-    head_sha = view.get("headRefOid")
-    return GithubEvent(
-        event_id=event.event_id,
-        number=event.number,
-        title=title if isinstance(title, str) and title else event.title,
-        head_ref=head_ref if isinstance(head_ref, str) and head_ref else event.head_ref,
-        label=event.label,
-        payload=event.payload,
-        is_issue=event.is_issue,
-        head_sha=head_sha if isinstance(head_sha, str) and head_sha else event.head_sha,
+    return replace(
+        event,
+        title=detail.title,
+        head_ref=detail.head_ref or event.head_ref,
+        head_sha=detail.head_sha or event.head_sha,
+    )
+
+
+def event_title(
+    gh: GhClient,
+    event: GithubEvent,
+    *,
+    match_author: str | None,
+    trusted_review_authors: Iterable[str],
+) -> str | None:
+    """The event's title, if the worker's prompt may carry it: it is an issue or the
+    check names an author with `match.author` (the poll applied either rule already, and
+    a PR's author never changes), or the author is trusted. None otherwise, and when the
+    viewer cannot be read."""
+    if event.is_issue or match_author is not None:
+        return event.title.text_from_anyone()
+    try:
+        viewer = gh.api_user()
+    except GitHubError as e:
+        log.warning(
+            "could not read the gh user, %s gets no title: %s", event.event_id, e
+        )
+        return None
+    return event.title.text_from(
+        TrustedAuthors.of(trusted_review_authors, viewer_login=viewer)
     )
 
 
@@ -1176,14 +1002,19 @@ def build_event_fix_prompt(
     owner_repo: str,
     report_path: str,
     base: str,
+    *,
+    title: str | None,
 ) -> str:
-    """Build the prompt for an event-triggered worker: seeded with the event payload
-    (its stable id, number, title and labels) so the agent knows what fired (spec v2 §2).
+    """Build the prompt for an event-triggered worker: seeded with the event (its stable
+    id, number, `title` when `event_title` gave one, and label) so the agent knows what
+    fired (spec v2 §2).
 
     The publish step matches how `_dispatch_event_worker` prepared the worktree: a PR
     event is already checked out at its head branch (commit + push updates that PR), an
     issue event has no head branch (branch off the base and open a PR)."""
     label_line = f"Label: {event.label}\n" if event.label else ""
+    # Ends with the template's indentation, so leaving it out changes nothing else.
+    title_line = f"Title: {title}\n        " if title is not None else ""
     if event.head_ref:
         publish_step = (
             f"4. The worktree is already checked out at the event's head branch "
@@ -1202,8 +1033,7 @@ def build_event_fix_prompt(
         Job: {job_name}
         Event: {event.event_id}
         PR/Issue: #{event.number}
-        Title: {event.title}
-        {label_line}Report: {report_path}
+        {title_line}{label_line}Report: {report_path}
 
         Instructions:
         1. Read the event details above and make the changes they call for.

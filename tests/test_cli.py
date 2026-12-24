@@ -21,11 +21,13 @@ import pytest
 from herdr_routines import cli, tick
 from herdr_routines.cli import _check_systemd_timeout, _cmd_validate, default_log_path
 from herdr_routines.config import GateCheck, Job, RoutinesConfig
+from herdr_routines.github import GitHubError
 from herdr_routines.history import HistoryRecord, append, rolled_path
 from herdr_routines.runner import RunOutcome
 from herdr_routines.tick import TickOutcome
 from tests.dispatch_modules import patch_dispatch
-from tests.test_review_scan import ReviewGh, _pr
+from tests.fake_github import FakeGitHub
+from tests.test_review_scan import ReviewGh, _already_posted, _pr
 from tests.test_scheduled import event_job_yaml
 
 
@@ -1117,7 +1119,7 @@ def _write_review_scan_config(tmp_path: Path) -> Path:
 
 
 def _review_scan_setup(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gh: ReviewGh
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gh: FakeGitHub
 ) -> Path:
     """Point the global `--config` at the tmp jobs file, the state dir at
     `tmp/state` (history, reports, repos all resolve from the env var), and the
@@ -1139,7 +1141,7 @@ def _scan_argv(config_path: Path, *extra: str) -> list[str]:
     return ["--config", str(config_path), "review-scan", job, *rest]
 
 
-def _mixed_review_gh() -> ReviewGh:
+def _mixed_review_gh() -> FakeGitHub:
     """Six PRs in one repo hitting every pre-dispatch disposition: #1 author_mismatch
     and #2 routine_owned_branch (scan skips), #3 max_attempts_exceeded (budget, seeded
     in history), #4 review_already_posted (trusted marker), #5 would_dispatch, and #6
@@ -1153,7 +1155,7 @@ def _mixed_review_gh() -> ReviewGh:
         _pr(6, repo="acme/alpha", created_at="2026-10-02T00:00:00Z"),
     )
     gh = ReviewGh(prs=prs)
-    gh.posted.add("acme/alpha#4")
+    _already_posted(gh, "acme/alpha#4")
     return gh
 
 
@@ -1249,11 +1251,12 @@ def test_review_scan_auth_and_search_failures_exits_1_stderr(
     config_path = _write_review_scan_config(tmp_path)
     monkeypatch.setenv("HERDR_PLUGIN_STATE_DIR", str(tmp_path / "state"))
 
-    class _ApiUserFails(ReviewGh):
-        def api_user(self) -> str:
-            raise RuntimeError("gh: not logged in")
+    def not_logged_in() -> str:
+        raise GitHubError("gh: not logged in")
 
-    monkeypatch.setattr(cli, "RealGhClient", lambda: _ApiUserFails())
+    gh = ReviewGh()
+    gh.on["api_user"] = not_logged_in
+    monkeypatch.setattr(cli, "RealGhClient", lambda: gh)
     assert _code(lambda: cli.main(_scan_argv(config_path))) == 1
     captured = capsys.readouterr()
     assert "gh_auth_missing" in captured.err
@@ -1364,11 +1367,12 @@ def test_review_scan_json_stdout_only_array_with_pinned_fields(
 
     # Exit codes identical to the human path: an auth failure is still 1, with the
     # reason on stderr and no clean empty array on stdout.
-    class _ApiUserFails(ReviewGh):
-        def api_user(self) -> str:
-            raise RuntimeError("gh: not logged in")
+    def not_logged_in() -> str:
+        raise GitHubError("gh: not logged in")
 
-    monkeypatch.setattr(cli, "RealGhClient", lambda: _ApiUserFails())
+    gh = ReviewGh()
+    gh.on["api_user"] = not_logged_in
+    monkeypatch.setattr(cli, "RealGhClient", lambda: gh)
     assert _code(lambda: cli.main(_scan_argv(config_path, "--json"))) == 1
     captured = capsys.readouterr()
     assert "gh_auth_missing" in captured.err

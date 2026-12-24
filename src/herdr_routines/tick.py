@@ -815,7 +815,7 @@ def _poll_event_trigger(
     except Exception as e:  # noqa: BLE001
         return _poll_failed("github_event_poll_failed", str(e))
 
-    last_seen = _last_seen_event_ids(history_path, job.name)
+    last_seen = _last_seen_event_ids(history_path, job.name, check.query)
 
     def _poll_record(
         watermark: list[str], reason: str, *, new: int, dispatched: int

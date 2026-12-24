@@ -37,6 +37,7 @@ from herdr_routines.history import (
 from herdr_routines.runner import RunOutcome
 from herdr_routines.tick import run_tick
 from tests.dispatch_modules import patch_dispatch
+from tests.fake_github import FakeGitHub
 from tests.test_github_event import (
     EVENT_ID,
     EventGhClient,
@@ -311,15 +312,14 @@ def _sync_kind_job(kind: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
             retry_on=("clone_failed", "repo_sync_failed"),
         )
 
-        class _Gh:
-            def api_user(self) -> str:
-                return "me"
-
         monkeypatch.setattr(
             "herdr_routines.gated_pr_flow.repo_owner_and_name",
             lambda _url: ("acme", "widgets"),
         )
-        monkeypatch.setattr("herdr_routines.gated_pr_flow.RealGhClient", lambda: _Gh())
+        monkeypatch.setattr(
+            "herdr_routines.gated_pr_flow.RealGhClient",
+            lambda: FakeGitHub(login="me"),
+        )
         monkeypatch.setattr(
             "herdr_routines.gated_pr_flow.list_open_prs", lambda *_a, **_k: []
         )

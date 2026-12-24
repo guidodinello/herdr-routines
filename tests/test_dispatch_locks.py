@@ -25,6 +25,7 @@ import pytest
 from herdr_routines import cli, repos, tick
 from herdr_routines.auto_fix import GithubEvent
 from herdr_routines.config import GateCheck, RoutinesConfig
+from herdr_routines.github import AuthoredText
 from herdr_routines.history import (
     HistoryRecord,
     append,
@@ -365,7 +366,11 @@ def test_skipped_event_dispatch_leaves_the_event_unseen(
         _unparked(dispatch_calls),
     )
     event = GithubEvent(
-        event_id="evt-1", number=1, title="t", head_ref=None, label="go", payload={}
+        event_id="evt-1",
+        number=1,
+        title=AuthoredText(None, "t"),
+        head_ref=None,
+        label="go",
     )
     patch_dispatch(monkeypatch, "poll_github_event", lambda gh, **kw: [event])
     _register(history, job, at=FROZEN_NOW - timedelta(days=2))

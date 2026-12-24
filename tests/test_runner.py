@@ -6,6 +6,7 @@ import inspect
 import json
 import re
 import textwrap
+from collections import defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -17,7 +18,7 @@ import pytest
 from herdr_routines import pipeline_run, wait_loop
 from herdr_routines import runner as runner_module
 from herdr_routines.config import Job
-from herdr_routines.github import GhClient, PostedBody
+from herdr_routines.github import GhClient, PullRequestDetail, TrustedAuthors
 from herdr_routines.herdr import (
     HerdrClient,
     HerdrCliError,
@@ -37,6 +38,7 @@ from herdr_routines.runner import (
 )
 from herdr_routines.verify import VerifyTarget
 from herdr_routines.wait_loop import matched_failure_marker
+from tests.fake_github import FakeGitHub, pr
 
 
 def make_job(tmp_path: Path, **overrides: Any) -> Job:
@@ -2698,67 +2700,23 @@ class ReviewFileClient(ScriptedClient):
         return status
 
 
-class ReviewPostGh:
-    """GhClient-shaped fake for the publisher and the `review_posted` gate.
+def ReviewPostGh(
+    *, poster: str = "tester", view_error: Exception | None = None
+) -> FakeGitHub:
+    """GitHub for the publisher and the `review_posted` gate.
 
-    A posted review is immediately readable through `pr_review_bodies`, with a fresh
-    timestamp, which is what makes the gate pass "by construction" when code posted it.
+    A posted review is immediately readable as a PR comment, with a fresh timestamp,
+    which is what makes the gate pass "by construction" when code posted it.
     """
 
-    def __init__(
-        self, *, poster: str = "tester", view_error: Exception | None = None
-    ) -> None:
-        self.poster = poster
-        self.view_error = view_error
-        self.labels_removed: list[tuple[int, str]] = []
-        self.viewed: list[int] = []
-        self.attempts: list[dict[str, Any]] = []
-        self.reviews: list[PostedBody] = []
-        self.labels_added: list[tuple[int, str]] = []
+    def pull_request(*, number: int) -> PullRequestDetail:
+        if view_error is not None:
+            raise view_error
+        return pr(number, head_sha=_REVIEW_HEAD_SHA, labels=("pending-review",))
 
-    def api_user(self) -> str:
-        return self.poster
-
-    def pr_view(self, *, owner: str, repo: str, number: int) -> dict[str, object]:
-        self.viewed.append(number)
-        if self.view_error is not None:
-            raise self.view_error
-        return {"headRefOid": _REVIEW_HEAD_SHA, "labels": [{"name": "pending-review"}]}
-
-    def pr_review_create(
-        self,
-        *,
-        owner: str,
-        repo: str,
-        number: int,
-        commit_id: str,
-        body: str,
-        comments: Sequence[dict[str, object]],
-    ) -> None:
-        self.attempts.append(
-            {
-                "number": number,
-                "commit_id": commit_id,
-                "body": body,
-                "comments": [dict(comment) for comment in comments],
-            }
-        )
-        self.reviews.append(
-            PostedBody(author=self.poster, body=body, created_at=datetime.now(UTC))
-        )
-
-    def pr_remove_label(
-        self, *, owner: str, repo: str, number: int, label: str
-    ) -> None:
-        self.labels_removed.append((number, label))
-
-    def pr_add_label(self, *, owner: str, repo: str, number: int, label: str) -> None:
-        self.labels_added.append((number, label))
-
-    def pr_review_bodies(
-        self, *, owner: str, repo: str, number: int
-    ) -> list[PostedBody]:
-        return list(self.reviews)
+    return FakeGitHub(
+        login=poster, posted=defaultdict(tuple), on={"pull_request": pull_request}
+    )
 
 
 def test_execute_run_review_gated_target_posts_review_file_before_verify(
@@ -2805,7 +2763,7 @@ def test_execute_run_review_gated_target_posts_review_file_before_verify(
             agent_name="rt-a-rv123456-run-abc123",
             report_path=report,
             marker=marker,
-            trusted_authors=frozenset({"tester"}),
+            trusted_authors=TrustedAuthors.of((), viewer_login="tester"),
         ),
     )
 

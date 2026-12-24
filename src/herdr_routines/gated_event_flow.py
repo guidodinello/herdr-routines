@@ -18,6 +18,7 @@ from herdr_routines.auto_fix import (
     build_event_fix_prompt,
     build_worker_agent_name,
     enrich_event_detail,
+    event_title,
     event_worktree_slug,
     last_quota_walls,
     poll_github_event,
@@ -72,18 +73,23 @@ from herdr_routines.verify import VerifyContext, VerifyTarget
 log = get_logger(__name__)
 
 
-def _last_seen_event_ids(history_path: Path, job_name: str) -> list[str] | None:
-    """The event IDs the most recent poll already handled: the `last_seen_event_ids`
-    of the latest terminal record that carries one (a failed poll carries none and
-    leaves the watermark where it was). None when no poll has ever succeeded, which
-    is not the same as an empty watermark.
+def _last_seen_event_ids(
+    history_path: Path, job_name: str, query: str | None
+) -> list[str] | None:
+    """The event IDs the most recent poll of `query` already handled: the
+    `last_seen_event_ids` of the latest record that carries them (a failed poll carries
+    none and leaves the watermark where it was). A record that names another query is
+    not this one's, so a job whose query was changed starts afresh; one that names none
+    counts. None when no poll has ever succeeded, which is not the same as an empty
+    watermark.
 
     The latest watermark, not a union over all history: an event that clears and
     comes back (CI red again on the same PR, a label removed and re-added) is absent
     from the poll in between, so it drops out of the watermark and fires again."""
-    for r in reversed(read_job(history_path, job_name)):
-        ids = r.extra.get("last_seen_event_ids") if r.extra else None
-        if isinstance(ids, list):
+    for record in reversed(read_job(history_path, job_name)):
+        extra = record.extra or {}
+        ids = extra.get("last_seen_event_ids")
+        if isinstance(ids, list) and extra.get("query") in (None, query):
             return [e for e in ids if isinstance(e, str)]
     return None
 
@@ -222,7 +228,7 @@ def _process_event_target(
         return f"{job.name}: failed (repo_detection_failed)", True
 
     # Fail closed: an auth/rate-limit/transient `gh` failure is a gate ERROR, never
-    # "no events" — the same rule commit_check_runs follows (unverifiable != green).
+    # "no events" — the same rule every GitHub read follows (unverifiable != green).
     try:
         events = poll_github_event(
             gh,
@@ -257,7 +263,7 @@ def _process_event_target(
             )
         return f"{job.name}: failed (github_event_poll_failed)", True
 
-    last_seen = _last_seen_event_ids(history_path, job.name)
+    last_seen = _last_seen_event_ids(history_path, job.name, check.query)
     if last_seen is None and check.query == "issues:opened":
         # First successful poll: every open issue would look new and get a fix worker.
         # Adopt them as the baseline instead, so only issues opened from now on fire.
@@ -502,6 +508,9 @@ def _process_event_target(
             owner=owner,
             repo=repo_name,
             client=client,
+            gh=gh,
+            match_author=(check.match or {}).get("author"),
+            trusted_review_authors=trusted_review_authors,
         )
 
         # Same refusal rule as the pr path (issue 070): no agent ran, so it is a `skipped`
@@ -706,6 +715,9 @@ def _dispatch_event_worker(
     owner: str,
     repo: str,
     client: HerdrClient,
+    gh: GhClient,
+    match_author: str | None,
+    trusted_review_authors: tuple[str, ...],
 ) -> _WorkerResult:
     """Dispatch one fix worker for a new GitHub event. Mirrors `_dispatch_fix_worker`
     but seeds `build_event_fix_prompt` from the event payload instead of PR CI/threads.
@@ -750,6 +762,12 @@ def _dispatch_event_worker(
         owner_repo=f"{owner}/{repo}",
         report_path=str(report_path),
         base=job.base,
+        title=event_title(
+            gh,
+            event,
+            match_author=match_author,
+            trusted_review_authors=trusted_review_authors,
+        ),
     )
     prompt_text = substitute_prompt(
         prompt_text, report_path=report_path, job_name=job.name, run_id=event_run_id

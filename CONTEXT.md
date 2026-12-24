@@ -5,6 +5,11 @@ requests on GitHub.
 
 ## Language
 
+**Fact**:
+Something read from GitHub, as this tool understands it rather than as GitHub spells it. A
+**Fact** that could not be read is an error, never an empty one.
+_Avoid_: payload, response
+
 **Viewer**:
 The GitHub account `gh` is logged in as when a run reads or writes GitHub.
 _Avoid_: current user, bot user
@@ -14,9 +19,18 @@ A login whose PRs and review feedback unattended agents act on: the **Viewer** a
 configured `trusted_review_authors`.
 _Avoid_: allowed user, maintainer
 
+**Authored text**:
+Text somebody wrote on GitHub (a title, a comment, a review). Only a **Trusted author**'s
+reaches an unattended agent's prompt, or that of the author a job's `match.author` names.
+_Avoid_: user input, content
+
 **Check**:
 One result GitHub reports for a commit, either a GitHub Actions check run or a commit status.
 _Avoid_: CI job, status
+
+**Check outcome**:
+What a finished **Check** concluded. A running **Check** has none.
+_Avoid_: state, conclusion
 
 **Failed check**:
 A finished **Check** whose outcome means the code is at fault (`FAILURE`, `ERROR`,
@@ -27,6 +41,10 @@ _Avoid_: red check, broken build
 An inline conversation on a PR, opened by a root comment and either resolved or unresolved.
 _Avoid_: discussion
 
+**Root comment**:
+The comment that opens a **Review thread**. Its author is whose feedback the thread carries.
+_Avoid_: first comment, parent
+
 **Reply**:
 A comment added to a **Review thread** after its root comment.
 _Avoid_: answer, response
@@ -35,6 +53,10 @@ _Avoid_: answer, response
 The text of a whole review, as opposed to its inline comments.
 _Avoid_: review comment
 
+**Review feedback**:
+A PR's **Review threads** and **Review summaries** together.
+_Avoid_: comments, reviews
+
 **Same-repository PR**:
 A PR whose head branch GitHub explicitly places in the repository the PR targets.
 _Avoid_: internal PR
@@ -42,7 +64,8 @@ _Avoid_: internal PR
 ## Relationships
 
 - A PR has zero or more **Checks** and zero or more **Review threads**
-- A **Review thread** has one root comment and zero or more **Replies**
+- A **Review thread** has one **Root comment** and zero or more **Replies**
+- **Root comments**, **Replies** and **Review summaries** are **Authored text**
 - The **Viewer** is always a **Trusted author**
 
 ## Example dialogue

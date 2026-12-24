@@ -21,7 +21,7 @@ import json
 import os
 import shutil
 import subprocess
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -32,8 +32,11 @@ import pytest
 
 from herdr_routines import cli, self_update, tick
 from herdr_routines.config import Job, RoutinesConfig
+from herdr_routines.github import GitHubError
 from herdr_routines.history import HistoryRecord, append
 from herdr_routines.self_update import SelfUpdateResult, run_self_update
+from tests.fake_github import FakeGitHub
+from tests.gh_wire import GhWire, read_wire
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -176,72 +179,26 @@ def sandbox(tmp_path: Path) -> Sandbox:
 # ---------------------------------------------------------------------------
 
 
-class FakeGh:
-    """Stands in for `RealGhClient` on the `GhClient` protocol surface that
-    `run_self_update` uses. Implements the whole protocol so `uv run mypy` — a
-    required CI job that checks `tests/` — stays clean (spec finding F1)."""
+def FakeGh(
+    checks: list[dict[str, object]] | None = None,
+    *,
+    error: str | None = None,
+) -> FakeGitHub:
+    """GitHub as `run_self_update` reads it: the check runs of the commit it would
+    deploy, as REST spells them, or a read that fails with `error`."""
+    listed = GREEN_REST_CHECKS if checks is None else checks
+    runs = read_wire(
+        GhWire(check_runs=list(listed)),
+        lambda real: real.commit_checks(owner="o", repo="r", sha="abc"),
+    )
 
-    def __init__(
-        self,
-        checks: list[dict[str, object]] | None = None,
-        *,
-        error: str | None = None,
-    ) -> None:
-        self.checks = GREEN_REST_CHECKS if checks is None else checks
-        self.error = error
-        self.calls: list[str] = []
+    def unreadable(*, sha: str) -> None:
+        raise GitHubError(error or "")
 
-    def commit_check_runs(
-        self, *, owner: str, repo: str, sha: str
-    ) -> list[dict[str, object]]:
-        self.calls.append(sha)
-        if self.error is not None:
-            raise RuntimeError(self.error)
-        return list(self.checks)
-
-    def pr_review_comments(
-        self, *, owner: str, repo: str, number: int
-    ) -> list[dict[str, object]]:
-        return []
-
-    def api_user(self) -> str:
-        return "testuser"
-
-    def pr_list(
-        self, *, owner: str, repo: str, state: str, limit: int
-    ) -> list[dict[str, object]]:
-        return []
-
-    def pr_view(self, *, owner: str, repo: str, number: int) -> dict[str, object]:
-        return {}
-
-    def pr_remove_label(
-        self, *, owner: str, repo: str, number: int, label: str
-    ) -> None:
-        raise NotImplementedError
-
-    def pr_add_label(self, *, owner: str, repo: str, number: int, label: str) -> None:
-        raise NotImplementedError
-
-    def pr_review_create(
-        self,
-        *,
-        owner: str,
-        repo: str,
-        number: int,
-        commit_id: str,
-        body: str,
-        comments: Sequence[Mapping[str, object]],
-    ) -> None:
-        raise NotImplementedError
-
-    def pr_create(
-        self, *, owner: str, repo: str, branch: str, title: str, body: str
-    ) -> int:
-        return 1
-
-    def graphql(self, query: str, **variables: str) -> dict[str, object]:
-        return {"data": {}}
+    gh = FakeGitHub(commit_runs=runs)
+    if error is not None:
+        gh.on["commit_checks"] = unreadable
+    return gh
 
 
 class FakeValidate:
@@ -639,7 +596,7 @@ def test_self_update_defers_on_non_green_ci(tmp_path: Path) -> None:
     """Criterion 7. The runbook's step 0 ("never ship a red runner"), automated.
     Failing, still-pending and unqueryable all defer with exit 0 and no git change —
     fail-closed, because an unverifiable commit is not one to deploy."""
-    cases: list[tuple[str, FakeGh]] = [
+    cases: list[tuple[str, FakeGitHub]] = [
         (
             "failing",
             FakeGh(
@@ -984,7 +941,7 @@ def test_self_update_dry_run_makes_no_git_change(sandbox: Sandbox) -> None:
     assert sandbox.porcelain() == porcelain
     assert validate.calls == []
     assert notify.calls == []
-    assert gh.calls == [new]
+    assert gh.calls == [f"commit_checks:{new}"]
     assert "dry" in (result.reason or "").lower()
     assert result.old == old
     assert result.new == new
@@ -1147,7 +1104,7 @@ def test_self_update_git_operations_are_real_not_mocked(
     assert not any("--hard" in argv for argv in recorded)
     # The three fakes, and only those: no `uv` process was ever spawned.
     assert len(validate.calls) == 2
-    assert gh.calls == [new]
+    assert gh.calls == [f"commit_checks:{new}"]
     assert len(notify.calls) == 1
     assert not any(argv and argv[0] == "/usr/bin/uv" for argv in recorded)
 
@@ -1186,7 +1143,7 @@ def test_self_update_deploys_only_the_ci_gated_sha(
     assert result.new == gated
     assert sandbox.head() == gated
     assert sandbox.porcelain() == ""
-    assert gh.calls == [gated]
+    assert gh.calls == [f"commit_checks:{gated}"]
     assert ("merge", "--ff-only", gated) in git_calls.calls
     # One fetch, not two: the newcomer is not even in this checkout's object store.
     assert [c for c in git_calls.calls if c and c[0] == "fetch"] == [

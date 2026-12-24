@@ -30,6 +30,7 @@ from herdr_routines.dispatch_common import (
     _WorkerResult,
     _WorkerSettled,
 )
+from herdr_routines.github import AuthoredText, PullRequestDetail, RealGhClient
 from herdr_routines.herdr import HerdrCliError, PromptWatchdogKilled
 from herdr_routines.history import (
     TRIGGER_MANUAL,
@@ -45,6 +46,8 @@ from herdr_routines.runner import make_run_id
 from herdr_routines.self_update import pipeline_run_open
 from herdr_routines.tick import DispatchOutcome, _process_pipeline_job, run_tick
 from tests.dispatch_modules import patch_dispatch
+from tests.fake_github import FakeGitHub, check, feedback, pr
+from tests.gh_wire import GhWire, wire_pr
 
 
 @pytest.fixture(autouse=True)
@@ -893,20 +896,14 @@ def make_auto_fix_job(tmp_path: Path, **overrides: Any) -> Job:
     return replace(job, **overrides)
 
 
-class MockGhClient:
-    """Minimal gh client that returns no PRs."""
+def MockGhClient() -> FakeGitHub:
+    """GitHub with no open PR. A test that supplies its own PR reads it as one with no
+    check and no review thread."""
 
-    def api_user(self) -> str:
-        return "testuser"
+    def pull_request(*, number: int) -> PullRequestDetail:
+        return pr(number)
 
-    def pr_list(self, *, owner, repo, state, limit):
-        return []
-
-    def pr_view(self, *, owner, repo, number):
-        return {}
-
-    def graphql(self, query, **variables):
-        return {"data": {}}
+    return FakeGitHub(prs=[], threads=feedback(), on={"pull_request": pull_request})
 
 
 class MockSubprocess:
@@ -1044,33 +1041,21 @@ _COMMIT_STATUS_FAILED: dict[str, object] = {
 }
 
 
-class EligiblePrGhClient:
-    """gh client returning one PR (#42) eligible via a failing CI check, so the
-    pr-target dispatch loop actually reaches `_dispatch_fix_worker` instead of stopping
-    at an empty enumeration (see MockGhClient above, which returns none)."""
+def _eligible_pr(number: int, head_sha: str | None) -> PullRequestDetail:
+    """An open PR with a failed check and no review thread."""
+    return pr(
+        number,
+        head_ref=f"auto/fix-{number}",
+        head_sha=head_sha,
+        checks=(check("Tests (Python)"),),
+    )
 
-    def api_user(self) -> str:
-        return "testuser"
 
-    def pr_list(self, *, owner, repo, state, limit):
-        return [
-            {
-                "number": 42,
-                "headRefName": "auto/fix-42",
-                "headRefOid": "sha-before",
-                "author": {"login": "testuser", "is_bot": False},
-                "isCrossRepository": False,
-                "url": "https://github.com/test/repo/pull/42",
-            }
-        ]
-
-    def pr_view(self, *, owner, repo, number):
-        return {"statusCheckRollup": [_ACTIONS_CHECK_FAILED]}
-
-    def graphql(self, query, **variables):
-        return {
-            "data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": []}}}}
-        }
+def EligiblePrGhClient() -> FakeGitHub:
+    """One PR (#42) eligible via a failing CI check, so the pr-target dispatch loop
+    actually reaches `_dispatch_fix_worker` instead of stopping at an empty enumeration
+    (see MockGhClient above, which returns none)."""
+    return FakeGitHub(prs=[_eligible_pr(42, "sha-before")], threads=feedback())
 
 
 class FakePrDispatchClient:
@@ -1458,16 +1443,6 @@ def test_notify_policy_on_finding_surfaces_fallback_retry_but_on_failure_does_no
 # -- failed checks in both rollup shapes (issue 106) -----------------------------------
 
 
-class RollupGhClient(EligiblePrGhClient):
-    """PR #42 with the given checks and no review thread."""
-
-    def __init__(self, *checks: dict[str, object]) -> None:
-        self._checks = list(checks)
-
-    def pr_view(self, *, owner, repo, number):
-        return {"statusCheckRollup": self._checks}
-
-
 class PromptRecordingClient(FakePrDispatchClient):
     def __init__(self) -> None:
         super().__init__()
@@ -1487,8 +1462,15 @@ def _auto_fix_tick_over_checks(
     the job summary."""
     client = PromptRecordingClient()
     job = make_auto_fix_job(tmp_path)
+    listed = wire_pr(
+        42,
+        headRefName="auto/fix-42",
+        headRefOid="sha-before",
+        statusCheckRollup=list(checks),
+    )
+    GhWire(prs=[listed]).install(monkeypatch)
     history_path, outcome = _register_and_run_auto_fix_job(
-        job, tmp_path, monkeypatch, gh_client=RollupGhClient(*checks), client=client
+        job, tmp_path, monkeypatch, gh_client=RealGhClient(), client=client
     )
     rows = [
         r
@@ -1547,21 +1529,15 @@ def test_auto_fix_tick_dispatches_for_a_failed_commit_status(
 _PIPELINE_RUN_ID = "20261224T000000Z"
 
 
-class PipelinePrGhClient(EligiblePrGhClient):
+def PipelinePrGhClient(pipeline_head: str | None = "sha-pipeline") -> FakeGitHub:
     """Red PR #41, on a pipeline run's branch, ahead of the red PR #42."""
-
-    def __init__(self, pipeline_head: str | None = "sha-pipeline") -> None:
-        self._pipeline_head = pipeline_head
-
-    def pr_list(self, *, owner, repo, state, limit):
-        other = super().pr_list(owner=owner, repo=repo, state=state, limit=limit)[0]
-        pipeline = other | {
-            "number": 41,
-            "headRefName": f"auto/pipeline-{_PIPELINE_RUN_ID}",
-            "headRefOid": self._pipeline_head,
-            "url": "https://github.com/test/repo/pull/41",
-        }
-        return [pipeline, other]
+    pipeline = replace(
+        _eligible_pr(41, pipeline_head),
+        head_ref=f"auto/pipeline-{_PIPELINE_RUN_ID}",
+    )
+    return FakeGitHub(
+        prs=[pipeline, _eligible_pr(42, "sha-before")], threads=feedback()
+    )
 
 
 def _start_pipeline_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2754,7 +2730,6 @@ def test_dispatch_reuses_existing_worktree(
     out in another worktree — exactly what happens for every pipeline-authored PR,
     since the orchestrator deliberately retains its worktree — dispatches successfully
     by reusing that worktree instead of failing on a second `git worktree add`."""
-    from herdr_routines.auto_fix import PRInfo
     from herdr_routines.gated_pr_flow import _dispatch_fix_worker
 
     branch = "auto/pipeline-20260904T050000Z"
@@ -2769,13 +2744,17 @@ def test_dispatch_reuses_existing_worktree(
     patch_dispatch(monkeypatch, "ensure_repo", lambda job: job.repo)
 
     client = FakeFixWorkerClient(settle_status="idle")
-    pr = PRInfo(
-        number=81, head_ref=branch, author="bot", url="https://example.invalid/81"
+    fix_pr = pr(
+        81,
+        head_ref=branch,
+        author="bot",
+        url="https://example.invalid/81",
+        head_sha=None,
     )
 
     outcome = _dispatch_fix_worker(
         job=job,
-        pr=pr,
+        pr=fix_pr,
         reason="unresolved_threads",
         run_id="auto-fix-prs-20260904T053000Z",
         attempt=0,
@@ -2802,7 +2781,7 @@ def test_dispatch_failure_records_reason(
     reach the terminal history record instead of being silently dropped (36b — the
     tick-level log used to print `done (...)` regardless of per-PR outcome, making any
     dispatch failure un-triageable from history.jsonl alone)."""
-    from herdr_routines.auto_fix import EligiblePR, PRInfo
+    from herdr_routines.auto_fix import EligiblePR
 
     history_path = tmp_path / "state" / "history.jsonl"
     monkeypatch.setenv("HERDR_PLUGIN_STATE_DIR", str(tmp_path / "state"))
@@ -2814,8 +2793,8 @@ def test_dispatch_failure_records_reason(
     patch_dispatch(monkeypatch, "RealGhClient", MockGhClient)
     patch_dispatch(monkeypatch, "subprocess", MockSubprocess())
 
-    pr = PRInfo(
-        number=81,
+    fix_pr = pr(
+        81,
         head_ref="auto/pipeline-20260904T050000Z",
         author="bot",
         url="",
@@ -2824,7 +2803,7 @@ def test_dispatch_failure_records_reason(
     patch_dispatch(
         monkeypatch,
         "list_open_prs",
-        lambda gh, *, owner, repo, branch_prefix, author, trusted_authors: [pr],
+        lambda gh, *, owner, repo, branch_prefix, trusted_authors: [fix_pr],
     )
     patch_dispatch(
         monkeypatch,
@@ -2931,7 +2910,7 @@ def test_dispatch_worker_result_history_record(
     """The per-PR history record built from a fix-worker result: exact `extra` key order
     (it is the JSONL column order), the values copied from the worker, and the optional
     `reason`/`error` keys present only when the worker reported them."""
-    from herdr_routines.auto_fix import EligiblePR, PRInfo
+    from herdr_routines.auto_fix import EligiblePR
 
     history_path = tmp_path / "state" / "history.jsonl"
     monkeypatch.setenv("HERDR_PLUGIN_STATE_DIR", str(tmp_path / "state"))
@@ -2943,8 +2922,8 @@ def test_dispatch_worker_result_history_record(
     patch_dispatch(monkeypatch, "RealGhClient", MockGhClient)
     patch_dispatch(monkeypatch, "subprocess", MockSubprocess())
 
-    pr = PRInfo(
-        number=81,
+    fix_pr = pr(
+        81,
         head_ref="auto/pipeline-20260904T050000Z",
         author="bot",
         url="",
@@ -2953,7 +2932,7 @@ def test_dispatch_worker_result_history_record(
     patch_dispatch(
         monkeypatch,
         "list_open_prs",
-        lambda gh, *, owner, repo, branch_prefix, author, trusted_authors: [pr],
+        lambda gh, *, owner, repo, branch_prefix, trusted_authors: [fix_pr],
     )
     patch_dispatch(
         monkeypatch,
@@ -3405,7 +3384,6 @@ def test_pipeline_workers_capture_tail_before_close(
 ) -> None:
     """AC 6: Pipeline gated/base workers mirror the same capture-before-close with
     agent_read_visible --lines 200 and single tail file."""
-    from herdr_routines.auto_fix import PRInfo
     from herdr_routines.gated_pr_flow import _dispatch_fix_worker
 
     branch = "auto/pipeline-20260913T050000Z"
@@ -3415,13 +3393,17 @@ def test_pipeline_workers_capture_tail_before_close(
     patch_dispatch(monkeypatch, "ensure_repo", lambda job: job.repo)
 
     client = TailTrackingFixClient(visible_screen="pipeline worker tail output")
-    pr = PRInfo(
-        number=99, head_ref=branch, author="bot", url="https://example.invalid/99"
+    fix_pr = pr(
+        99,
+        head_ref=branch,
+        author="bot",
+        url="https://example.invalid/99",
+        head_sha=None,
     )
 
     outcome = _dispatch_fix_worker(
         job=job,
-        pr=pr,
+        pr=fix_pr,
         reason="failing_checks",
         run_id="auto-fix-prs-20260913T050000Z",
         attempt=0,
@@ -4173,10 +4155,9 @@ def _labelled(event_id: str) -> GithubEvent:
     return GithubEvent(
         event_id=event_id,
         number=1,
-        title="t",
+        title=AuthoredText(None, "t"),
         head_ref=None,
         label="go",
-        payload={},
     )
 
 

@@ -62,9 +62,8 @@ from herdr_routines.gates import (
 from herdr_routines.github import (
     GhClient,
     RealGhClient,
-    effective_trusted_authors,
-    failed_checks,
-    is_trusted_author,
+    ReviewFeedback,
+    TrustedAuthors,
 )
 from herdr_routines.herdr import (
     AGENT_STATUS_BLOCKED,
@@ -565,34 +564,6 @@ def _read_prompt(prompts_dir: Path, spec: StageSpec, values: dict[str, str]) -> 
 # Stage 7's review feedback, fetched and filtered in code
 # ---------------------------------------------------------------------------
 
-# Everything stage 7 may act on, in one read: the review threads (root comment only —
-# replies are never read) and the review summaries. `first: 100` is GitHub's page
-# ceiling; feedback past it is not shown to the agent, which errs on the side of
-# acting on less.
-REVIEW_FEEDBACK_QUERY = """
-query($owner: String!, $repo: String!, $number: Int!) {
-  repository(owner: $owner, name: $repo) {
-    pullRequest(number: $number) {
-      reviewThreads(first: 100) {
-        nodes {
-          id
-          isResolved
-          isOutdated
-          path
-          line
-          comments(first: 1) {
-            nodes { databaseId author { login } body url }
-          }
-        }
-      }
-      reviews(first: 100) {
-        nodes { databaseId state author { login } body url }
-      }
-    }
-  }
-}
-"""
-
 NO_REVIEW_FEEDBACK = "(no review feedback from trusted authors)"
 
 
@@ -616,97 +587,47 @@ class ReviewItem:
     outdated: bool = False
 
 
-def _fetch_review_feedback(
-    gh: GhClient, *, owner: str, repo: str, pr: int
-) -> Mapping[str, object]:
-    """The PR's `pullRequest` node from `REVIEW_FEEDBACK_QUERY`.
-
-    Raises `RuntimeError` for a failed `gh` call, a GraphQL `errors` payload, or a
-    response without the `pullRequest` object — all of them "unknown", which must never
-    be read as "no feedback" (the agent would then swap the PR's label on a review it
-    never saw)."""
-    data = gh.graphql(REVIEW_FEEDBACK_QUERY, owner=owner, repo=repo, number=str(pr))
-    errors = data.get("errors")
-    if errors:
-        raise RuntimeError(f"review feedback query returned errors: {errors}")
-    payload = data.get("data")
-    repository = payload.get("repository") if isinstance(payload, dict) else None
-    pull_request = (
-        repository.get("pullRequest") if isinstance(repository, dict) else None
-    )
-    if not isinstance(pull_request, dict):
-        # RuntimeError, like a failed gh call: both are "could not verify", not a bug.
-        raise RuntimeError(f"review feedback query returned no pull request #{pr}")  # noqa: TRY004
-    return pull_request
-
-
-def _nodes(container: object, key: str) -> list[Mapping[str, object]]:
-    block = container.get(key) if isinstance(container, Mapping) else None
-    nodes = block.get("nodes") if isinstance(block, dict) else None
-    return [n for n in nodes if isinstance(n, dict)] if isinstance(nodes, list) else []
-
-
-def _login(node: Mapping[str, object]) -> str | None:
-    author = node.get("author")
-    login = author.get("login") if isinstance(author, dict) else None
-    return login if isinstance(login, str) and login else None
-
-
-def _opt_int(value: object) -> int | None:
-    return value if isinstance(value, int) and not isinstance(value, bool) else None
-
-
 def _trusted_review_items(
-    pull_request: Mapping[str, object], trusted_authors: frozenset[str]
+    feedback: ReviewFeedback, trusted_authors: TrustedAuthors
 ) -> list[ReviewItem]:
     """The feedback stage 7 may act on: unresolved threads, outdated ones included, whose
     root comment a trusted author wrote, and non-empty, non-pending reviews by a trusted
-    author. Everything else — including a deleted account's — is dropped here, so its
-    text never reaches the prompt."""
+    author. Replies are never read. Everything else — including a deleted account's — is
+    dropped here, so its text never reaches the prompt."""
     items: list[ReviewItem] = []
-    for thread in _nodes(pull_request, "reviewThreads"):
-        if thread.get("isResolved") is not False:
+    for thread in feedback.threads:
+        author = thread.root.text.author
+        body = thread.root.text.text_from(trusted_authors)
+        if thread.is_resolved or author is None or body is None:
             continue
-        roots = _nodes(thread, "comments")
-        if not roots:
-            continue
-        root = roots[0]
-        author = _login(root)
-        body = root.get("body")
-        if author is None or not is_trusted_author(author, trusted_authors):
-            continue
-        if not isinstance(body, str) or not body.strip():
-            body = "(no text)"
-        path = thread.get("path")
         items.append(
             ReviewItem(
                 kind="thread",
                 author=author,
-                body=body,
-                url=str(root.get("url") or ""),
-                comment_id=_opt_int(root.get("databaseId")),
-                thread_id=str(thread.get("id") or "") or None,
-                path=path if isinstance(path, str) and path else None,
-                line=_opt_int(thread.get("line")),
-                outdated=thread.get("isOutdated") is True,
+                body=body if body.strip() else "(no text)",
+                url=thread.root.url,
+                comment_id=thread.root.database_id,
+                thread_id=thread.id or None,
+                path=thread.path,
+                line=thread.line,
+                outdated=thread.is_outdated,
             )
         )
-    for review in _nodes(pull_request, "reviews"):
-        author = _login(review)
-        body = review.get("body")
-        state = review.get("state")
-        if author is None or not is_trusted_author(author, trusted_authors):
+    for summary in feedback.summaries:
+        author = summary.comment.text.author
+        body = summary.comment.text.text_from(trusted_authors)
+        if author is None or body is None or not body.strip():
             continue
-        if state == "PENDING" or not isinstance(body, str) or not body.strip():
+        if summary.state == "PENDING":
             continue
         items.append(
             ReviewItem(
                 kind="review",
                 author=author,
                 body=body,
-                url=str(review.get("url") or ""),
-                comment_id=_opt_int(review.get("databaseId")),
-                state=state if isinstance(state, str) else None,
+                url=summary.comment.url,
+                comment_id=summary.comment.database_id,
+                state=summary.state,
             )
         )
     return items
@@ -776,7 +697,7 @@ def _review_feedback(
     owner: str,
     repo: str,
     configured_authors: Iterable[str],
-) -> tuple[str, frozenset[str], frozenset[str]]:
+) -> tuple[str, TrustedAuthors, frozenset[str]]:
     """Stage 7's rendered `$REVIEW_FEEDBACK`, the trusted set it was filtered with and
     the ids of the threads in it (gate 7 asks for a reply on exactly those).
 
@@ -788,14 +709,11 @@ def _review_feedback(
             detail="stage 7 has no PR number in state.json",
         )
     try:
-        viewer = gh.api_user()
-        trusted = effective_trusted_authors(configured_authors, viewer_login=viewer)
-        pull_request = _fetch_review_feedback(
-            gh, owner=owner, repo=repo, pr=state.pr_number
-        )
+        trusted = TrustedAuthors.of(configured_authors, viewer_login=gh.api_user())
+        feedback = gh.review_feedback(owner=owner, repo=repo, number=state.pr_number)
     except RuntimeError as e:
         raise _Abort("review_feedback_unavailable", detail=str(e)) from e
-    items = _trusted_review_items(pull_request, trusted)
+    items = _trusted_review_items(feedback, trusted)
     thread_ids = frozenset(i.thread_id for i in items if i.thread_id is not None)
     return _render_review_feedback(items), trusted, thread_ids
 
@@ -818,17 +736,13 @@ def _failed_ci_checks(state: _State, *, gh: GhClient, owner: str, repo: str) -> 
             "ci_status_unavailable", detail="stage 7 has no PR number in state.json"
         )
     try:
-        view = gh.pr_view(owner=owner, repo=repo, number=state.pr_number)
+        detail = gh.pull_request(owner=owner, repo=repo, number=state.pr_number)
     except RuntimeError as e:
         raise _Abort("ci_status_unavailable", detail=str(e)) from e
-    rollup = view.get("statusCheckRollup")
-    if not isinstance(rollup, list):
-        raise _Abort(
-            "ci_status_unavailable",
-            detail=f"gh pr view {state.pr_number} returned no statusCheckRollup",
-        )
     lines = [
-        f"- {c.name}: {c.outcome} ({c.url or 'no URL'})" for c in failed_checks(rollup)
+        f"- {c.name}: {c.outcome} ({c.url or 'no URL'})"
+        for c in detail.checks
+        if c.failed
     ]
     return "\n".join(lines) or NO_FAILED_CHECKS
 
@@ -2042,7 +1956,7 @@ def _gate_for_stage(
     repo: str,
     spec_text: str,
     runner: Runner,
-    trusted_authors: frozenset[str] | None = None,
+    trusted_authors: TrustedAuthors | None = None,
     given_thread_ids: frozenset[str] | None = None,
 ) -> GateVerdict:
     """The gate that must pass before stage `spec.stage + 1` starts.
@@ -2225,7 +2139,7 @@ def run_pipeline(
         pane_id: str | None = None
         # Set for stages 6 and 7: the trusted set gate 6 counts tier labels from, and
         # the one stage 7's feedback was filtered with.
-        stage_trusted: frozenset[str] | None = None
+        stage_trusted: TrustedAuthors | None = None
         # Set for stage 7: the threads it was given, which gate 7 wants a reply on.
         given_thread_ids: frozenset[str] | None = None
         try:
@@ -2338,7 +2252,7 @@ def run_pipeline(
             if spec.stage == PR_REVIEW_STAGE:
                 # Inside the try: an unresolvable gh user is a failed gate, never a gate
                 # that counts every author.
-                stage_trusted = effective_trusted_authors(
+                stage_trusted = TrustedAuthors.of(
                     trusted_review_authors, viewer_login=gh_client.api_user()
                 )
             verdict = _gate_for_stage(

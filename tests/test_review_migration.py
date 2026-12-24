@@ -23,7 +23,14 @@ import pytest
 from herdr_routines import cli, runner, tick, verify
 from herdr_routines.auto_fix import build_review_agent_name
 from herdr_routines.config import RoutinesConfig, TmpHygieneConfig, load_config_dir
-from herdr_routines.github import PostedBody, ReviewPR, ReviewSelectMode
+from herdr_routines.github import (
+    AuthoredText,
+    Comment,
+    GitHubError,
+    ReviewPR,
+    ReviewSearch,
+    ReviewSelectMode,
+)
 from herdr_routines.history import (
     STALE_MARGIN,
     HistoryRecord,
@@ -33,7 +40,13 @@ from herdr_routines.history import (
 from herdr_routines.review_prompt import build_review_prompt, review_marker
 from herdr_routines.runner import default_reports_dir, substitute_prompt
 from tests.dispatch_modules import patch_dispatch
-from tests.test_review_scan import ReviewGh, ReviewHerdrClient, _setup_repo
+from tests.fake_github import FakeGitHub, comment
+from tests.test_review_scan import (
+    ReviewGh,
+    ReviewHerdrClient,
+    _posted,
+    _setup_repo,
+)
 from tests.test_schedule import counted_from
 
 JOBS_DIR = Path(__file__).resolve().parent.parent / "deploy" / "jobs.d"
@@ -56,48 +69,42 @@ def _pr(
 ) -> ReviewPR:
     return ReviewPR(
         number=number,
-        title=f"PR {number}",
+        title=AuthoredText(author, f"PR {number}"),
         url=f"https://github.com/{repo}/pull/{number}",
         created_at=created_at,
         updated_at=created_at,
         head_ref=head_ref,
         author=author,
         repo=repo,
-        head_repo=head_repo if head_repo is not None else repo,
+        in_this_repo=head_repo is None or head_repo == repo,
         mode=mode,
     )
 
 
-class _MigrationGh(ReviewGh):
-    """`ReviewGh` with per-PR review threads: seeded bodies and one unreadable first read.
+def _MigrationGh(*, fail_first_read: set[str], **kw: Any) -> FakeGitHub:
+    """`ReviewGh` whose first read of each PR in `fail_first_read` fails.
 
-    The review published from the agent's file is recorded by `ReviewGh` itself, so the
+    The review published from the agent's file is recorded by the fake itself, so the
     post-run gate sees the same fresh body it would see in production.
     """
+    gh = ReviewGh(**kw)
 
-    def __init__(
-        self, *, fail_first_read: set[str], job_name: str = JOB, **kw: Any
-    ) -> None:
-        super().__init__(**kw)
-        self.fail_first_read = fail_first_read
-        self.job_name = job_name
-
-    def pr_review_bodies(
-        self, *, owner: str, repo: str, number: int
-    ) -> list[PostedBody] | None:
+    def comments(*, owner: str, repo: str, number: int) -> tuple[Comment, ...]:
         key = f"{owner}/{repo}#{number}"
-        self.bodies_calls.append((owner, repo, number))
-        if key in self.fail_first_read:
-            self.fail_first_read.discard(key)
-            return None
-        return super().pr_review_bodies(owner=owner, repo=repo, number=number)
+        if key in fail_first_read:
+            fail_first_read.discard(key)
+            raise GitHubError(f"could not read {key}")
+        return _posted(gh)[key]
+
+    gh.on["comments"] = comments
+    return gh
 
 
 class _MigrationClient(ReviewHerdrClient):
     """Serves the review-only path and the `execute_run` path alike: the agent writes the
     review file and report the prompt names; code publishes the review."""
 
-    def __init__(self, gh: _MigrationGh) -> None:
+    def __init__(self, gh: FakeGitHub) -> None:
         super().__init__()
         self.gh = gh
         self.cwds: list[str] = []
@@ -213,11 +220,11 @@ def test_review_job_selection_unchanged_after_migration(
         },
         raw_bodies={
             "acme/widgets#5": [
-                PostedBody("me", review_marker(JOB, "acme/widgets#5"), REGISTERED)
+                comment("me", review_marker(JOB, "acme/widgets#5"), at=REGISTERED)
             ],
             # A marker copied by someone outside the trusted set does not suppress a review.
             "acme/gadgets#6": [
-                PostedBody("mallory", review_marker(JOB, "acme/gadgets#6"), REGISTERED)
+                comment("mallory", review_marker(JOB, "acme/gadgets#6"), at=REGISTERED)
             ],
         },
     )
@@ -386,7 +393,7 @@ class _SilentClient(_MigrationClient):
 class _World:
     repos: Path
     own: Path
-    gh: _MigrationGh
+    gh: FakeGitHub
     client: _SilentClient
     history: Path
     jobs_dir: Path
@@ -433,7 +440,6 @@ def _world(
     )
     gh = _MigrationGh(
         fail_first_read=set(),
-        job_name="pr-sweeper",
         prs=prs,
         repo_infos={
             ("acme", "gadgets"): {
@@ -673,10 +679,8 @@ def test_per_target_running_records_carry_the_occurrences_trigger(
     _tick_world(world, job)  # the cron occurrence reviews #1
     # Manual and request runs of a newer PR each (the marker and budget guards hide #1).
     for number, extra_args in ((5, []), (6, ["--trigger", "request"])):
-        world.gh.prs = (
-            *_widgets_prs(1),
-            _pr("acme/widgets", number, created_at=f"2026-10-0{number}T00:00:00Z"),
-        )
+        newer = _pr("acme/widgets", number, created_at=f"2026-10-0{number}T00:00:00Z")
+        world.gh.search = ReviewSearch(prs=(*_widgets_prs(1), newer))
         assert cli.main(["run", "pr-sweeper", *extra_args]) == 0
 
     targets = [

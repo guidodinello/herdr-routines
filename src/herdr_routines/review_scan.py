@@ -16,17 +16,20 @@ from pathlib import Path
 
 from logger import get_logger
 
+from herdr_routines import verify
 from herdr_routines.auto_fix import (
     attempt_count_for_target,
-    has_trusted_marker,
     last_quota_walls,
 )
 from herdr_routines.config import Job
 from herdr_routines.github import (
     REVIEW_SEARCH_MAX_RESULTS,
+    AuthoredText,
     GhClient,
+    GitHubError,
     ReviewPR,
     ReviewSelectMode,
+    TrustedAuthors,
 )
 from herdr_routines.review_prompt import review_marker
 
@@ -65,7 +68,7 @@ class Candidate:
     owner: str
     repo_name: str
     number: int
-    title: str
+    title: AuthoredText
     url: str
     created_at: str
     updated_at: str
@@ -117,7 +120,7 @@ def _skip_reason(
         return "author_mismatch"
     if pr.head_ref.startswith("auto/") and not include_auto_branches:
         return "routine_owned_branch"
-    if pr.head_repo != pr.repo:
+    if not pr.in_this_repo:
         return "fork_pr"
     return None
 
@@ -130,8 +133,10 @@ def scan_review_targets(
     ``None`` is the fail-closed answer: the tick records ``failed (search_failed)``,
     because an unknown answer must never read as "nothing to review"."""
     modes = list(job.select or ())
-    result = gh.search_prs(modes, limit=limit)
-    if result is None:
+    try:
+        result = gh.search_prs(modes, limit=limit)
+    except GitHubError as e:
+        log.warning("review search failed: %s", e)
         return None
 
     seen: set[str] = set()
@@ -169,27 +174,33 @@ def apply_marker_guard(
     job_name: str,
     candidates: Sequence[Candidate],
     *,
-    trusted_authors: frozenset[str],
+    trusted_authors: TrustedAuthors,
 ) -> tuple[list[Candidate], list[Candidate]]:
     """Split *candidates* into (dispatchable, skipped-by-marker).
 
     Guard 1: a candidate whose PR already carries **this job's** marker for its target,
-    posted by a trusted author (`has_trusted_marker`), is ``review_already_posted``.
-    Another job's marker is not a match (the job name is in the marker), and neither is
-    a copy posted by anyone else. A body read that fails (``None``) is *unverified* — the
-    candidate stays dispatchable, since the attempt budget, not this guard, bounds a
-    missed marker."""
+    posted by a trusted author (`verify.is_trusted_review`, the same test the post-run
+    gate makes), is ``review_already_posted``. The marker is plain text anyone can write
+    on a public PR, so neither another job's marker (the job name is in it) nor a copy
+    posted by anyone else is a match. A read that fails is *unverified* — the candidate
+    stays dispatchable, since the attempt budget, not this guard, bounds a missed
+    marker."""
     dispatchable: list[Candidate] = []
     skipped: list[Candidate] = []
     for cand in candidates:
-        bodies = gh.pr_review_bodies(
-            owner=cand.owner, repo=cand.repo_name, number=cand.number
-        )
-        if bodies is None:
+        try:
+            comments = gh.comments(
+                owner=cand.owner, repo=cand.repo_name, number=cand.number
+            )
+        except GitHubError as e:
+            log.warning("could not read the reviews of %s: %s", cand.target_key, e)
             dispatchable.append(cand)
             continue
         marker = review_marker(job_name, cand.target_key)
-        if has_trusted_marker(bodies, marker, trusted_authors):
+        if any(
+            verify.is_trusted_review(c, marker=marker, trusted=trusted_authors)
+            for c in comments
+        ):
             skipped.append(replace(cand, skip_reason="review_already_posted"))
         else:
             dispatchable.append(cand)
@@ -251,7 +262,7 @@ class Classification:
     truncated_modes: tuple[ReviewSelectMode, ...]
     enumerated: int
     candidate_count: int
-    trusted_authors: frozenset[str]
+    trusted_authors: TrustedAuthors
 
 
 def classify_review_candidates(
@@ -260,7 +271,7 @@ def classify_review_candidates(
     *,
     login: str,
     history_path: Path,
-    trusted_authors: frozenset[str],
+    trusted_authors: TrustedAuthors,
     limit: int = REVIEW_SEARCH_MAX_RESULTS,
     now: datetime | None = None,
 ) -> Classification | None:

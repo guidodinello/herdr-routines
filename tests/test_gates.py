@@ -5,121 +5,86 @@ stricter, case-normalised gate `self-update` puts in front of a commit it is abo
 deploy (spec 20260929T050000Z finding F5).
 """
 
-from collections.abc import Mapping, Sequence
-
 import pytest
 
 from herdr_routines.gates import (
     BLOCKING_TAG,
     GATE_STAGE_CHOICES,
-    ReviewThread,
     evaluate_ci_checks,
     evaluate_commit_checks,
     evaluate_gate7,
-    has_reply,
     run_ci_gate,
     run_gate6,
     run_gate7,
 )
-from herdr_routines.github import GhClient, PostedBody, RealGhClient, ReviewSearch
-from tests.test_auto_fix import FakeGhClient as AutoFixFakeGhClient
+from herdr_routines.github import (
+    Check,
+    Comment,
+    GhClient,
+    PullRequestDetail,
+    RealGhClient,
+    ReviewFeedback,
+    ReviewThread,
+    TrustedAuthors,
+)
+from tests.fake_github import FakeGitHub, check, thread
+from tests.gh_wire import GhWire, Json, read_wire, wire_pr
+
+OWNER_ONLY = TrustedAuthors.of((), viewer_login="owner")
 
 
-class FakeGhClient:
-    """In-memory gh client: pr_view responses per call (queue), graphql fixed.
+def _detail(view: Json) -> PullRequestDetail:
+    """The PR a `gh pr view` payload describes."""
+    wire = GhWire(prs=[wire_pr(1, **{"headRefOid": None} | view)])
+    return read_wire(wire, lambda gh: gh.pull_request(owner="o", repo="r", number=1))
 
-    `commit_check_runs` is here because `GhClient` is a `typing.Protocol` and
-    `uv run mypy` — a required CI job that checks `tests/` — checks protocol
-    conformance *statically*. A fake missing the method is 19 mypy errors in 2 test
-    files, and a red `typecheck-python` means this feature's own "require green CI
-    before updating" gate would refuse to install the commit that adds it (spec
-    finding F1).
-    """
 
-    def __init__(
-        self,
-        *,
-        pr_views: list[dict[str, object]] | None = None,
-        review_threads: dict[str, object] | None = None,
-        check_runs: list[dict[str, object]] | None = None,
-        inline_comments: list[dict[str, object]] | None = None,
-    ) -> None:
-        self._inline_comments = list(inline_comments or [])
-        self._pr_views = list(pr_views or [])
-        self._review_threads = review_threads or {"data": {}}
-        self._check_runs = list(check_runs or [])
-        self.pr_view_calls = 0
-        self.graphql_calls = 0
-        self.check_runs_calls: list[str] = []
-        self.created_prs: list[dict[str, str]] = []
+def _checks(*rollup: Json) -> tuple[Check, ...]:
+    return _detail({"statusCheckRollup": list(rollup)}).checks
 
-    def api_user(self) -> str:
-        return "testuser"
 
-    def pr_list(
-        self, *, owner: str, repo: str, state: str, limit: int
-    ) -> list[dict[str, object]]:
-        return []
+def _commit_checks(*runs: Json) -> tuple[Check, ...]:
+    wire = GhWire(check_runs=list(runs))
+    return read_wire(wire, lambda gh: gh.commit_checks(owner="o", repo="r", sha="abc"))
 
-    def pr_remove_label(
-        self, *, owner: str, repo: str, number: int, label: str
-    ) -> None:
-        raise NotImplementedError
 
-    def pr_add_label(self, *, owner: str, repo: str, number: int, label: str) -> None:
-        raise NotImplementedError
+def FakeGhClient(
+    *,
+    pr_views: list[Json] | None = None,
+    review_threads: list[Json] | None = None,
+    check_runs: list[Json] | None = None,
+    inline_comments: list[Json] | None = None,
+) -> FakeGitHub:
+    """GitHub answering from raw payloads, read by the real adapter. Successive PR views
+    answer successive reads and the last one repeats; the first is also the PR's
+    conversation."""
+    views = list(pr_views or [])
+    said = GhWire(prs=[wire_pr(1, **views[0])] if views else [wire_pr(1)])
+    inline = GhWire(inline=list(inline_comments or []))
+    reviewed = GhWire(threads=list(review_threads or []))
 
-    def pr_review_create(
-        self,
-        *,
-        owner: str,
-        repo: str,
-        number: int,
-        commit_id: str,
-        body: str,
-        comments: Sequence[Mapping[str, object]],
-    ) -> None:
-        raise NotImplementedError
+    def pull_request(*, number: int) -> PullRequestDetail:
+        return _detail(views.pop(0) if len(views) > 1 else views[0])
 
-    def pr_create(
-        self, *, owner: str, repo: str, branch: str, title: str, body: str
-    ) -> int:
-        self.created_prs.append({"branch": branch, "title": title, "body": body})
-        return 9001
+    def comments(*, owner: str, repo: str, number: int) -> tuple[Comment, ...]:
+        return read_wire(said, lambda gh: gh.comments(owner=owner, repo=repo, number=1))
 
-    def pr_view(self, *, owner: str, repo: str, number: int) -> dict[str, object]:
-        self.pr_view_calls += 1
-        if len(self._pr_views) == 1:
-            return self._pr_views[0]
-        return self._pr_views.pop(0)
+    def feedback_of(*, number: int) -> ReviewFeedback:
+        return read_wire(
+            reviewed, lambda gh: gh.review_feedback(owner="o", repo="r", number=1)
+        )
 
-    def graphql(self, query: str, **variables: str) -> dict[str, object]:
-        self.graphql_calls += 1
-        return self._review_threads
-
-    def commit_check_runs(
-        self, *, owner: str, repo: str, sha: str
-    ) -> list[dict[str, object]]:
-        self.check_runs_calls.append(sha)
-        return list(self._check_runs)
-
-    def pr_review_comments(
-        self, *, owner: str, repo: str, number: int
-    ) -> list[dict[str, object]]:
-        return list(self._inline_comments)
-
-    # issue 055 widened the GhClient protocol with the review-search trio; these stubs
-    # keep the static (mypy) and runtime protocol-conformance checks green.
-    def search_prs(self, modes: Sequence[str], limit: int = 100) -> ReviewSearch | None:
-        return None
-
-    def pr_review_bodies(
-        self, *, owner: str, repo: str, number: int
-    ) -> list[PostedBody] | None:
-        return None
-
-    def repo_info(self, *, owner: str, repo: str) -> dict[str, object] | None:
-        return None
+    return FakeGitHub(
+        inline=read_wire(
+            inline, lambda gh: gh.inline_comments(owner="o", repo="r", number=1)
+        ),
+        commit_runs=_commit_checks(*(check_runs or [])),
+        on={
+            "pull_request": pull_request,
+            "comments": comments,
+            "review_feedback": feedback_of,
+        },
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -135,7 +100,7 @@ def test_pipeline_ci_failure_routes_to_stage7() -> None:
         {"name": "Lint Python", "status": "COMPLETED", "conclusion": "FAILURE"},
         {"name": "pytest", "status": "COMPLETED", "conclusion": "SUCCESS"},
     ]
-    verdict = evaluate_ci_checks(checks)
+    verdict = evaluate_ci_checks(_checks(*checks))
     assert verdict.passed is False
     assert "Lint Python" in (verdict.reason or "")
 
@@ -146,7 +111,7 @@ def test_ci_gate_tolerates_skipped_checks() -> None:
         {"name": "neutral-job", "status": "COMPLETED", "conclusion": "NEUTRAL"},
         {"name": "pytest", "status": "COMPLETED", "conclusion": "SUCCESS"},
     ]
-    verdict = evaluate_ci_checks(checks)
+    verdict = evaluate_ci_checks(_checks(*checks))
     assert verdict.passed is True
 
 
@@ -162,7 +127,7 @@ def test_run_ci_gate_passes_once_settled() -> None:
     )
     verdict = run_ci_gate(gh, owner="o", repo="r", pr=1)
     assert verdict.passed is True
-    assert gh.pr_view_calls == 1
+    assert gh.calls.count("pull_request:1") == 1
 
 
 def test_run_ci_gate_polls_until_non_pending_then_fails() -> None:
@@ -252,7 +217,7 @@ class _FakeClock:
 
 @pytest.mark.parametrize("conclusion", ["FAILURE", "TIMED_OUT", "STARTUP_FAILURE"])
 def test_ci_gate_fails_on_every_failed_outcome(conclusion: str) -> None:
-    verdict = evaluate_ci_checks([_actions_check(conclusion)])
+    verdict = evaluate_ci_checks(_checks(_actions_check(conclusion)))
     assert verdict.passed is False
     assert "pytest" in (verdict.reason or "")
 
@@ -263,11 +228,13 @@ def test_ci_gate_fails_on_every_failed_outcome(conclusion: str) -> None:
 def test_ci_gate_tolerates_outcomes_that_are_not_the_codes_fault(
     conclusion: str,
 ) -> None:
-    assert evaluate_ci_checks([_actions_check(conclusion)]).passed is True
+    assert evaluate_ci_checks(_checks(_actions_check(conclusion))).passed is True
 
 
 def test_ci_gate_reads_a_commit_status() -> None:
-    verdict = evaluate_ci_checks([{"context": "CLA Signing", "state": "FAILURE"}])
+    verdict = evaluate_ci_checks(
+        _checks({"context": "CLA Signing", "state": "FAILURE"})
+    )
     assert verdict.passed is False
     assert "CLA Signing" in (verdict.reason or "")
 
@@ -436,8 +403,8 @@ def test_run_ci_gate_does_not_sleep_past_its_timeout() -> None:
     assert clock.now == 20.0
 
 
-def _unanswered_thread(thread_id: str) -> dict[str, object]:
-    node = {
+def _unanswered_thread(thread_id: str) -> list[Json]:
+    node: Json = {
         "id": thread_id,
         "isResolved": False,
         "comments": {
@@ -445,8 +412,7 @@ def _unanswered_thread(thread_id: str) -> dict[str, object]:
             "nodes": [{"author": {"login": "me"}, "body": "[non-blocking] fyi"}],
         },
     }
-    pull_request = {"reviewThreads": {"nodes": [node]}}
-    return {"data": {"repository": {"pullRequest": pull_request}}}
+    return [node]
 
 
 @pytest.mark.parametrize(
@@ -474,9 +440,24 @@ def test_gate7_asks_for_replies_on_the_given_threads(
 # ---------------------------------------------------------------------------
 
 
+def _thread(
+    *,
+    is_resolved: bool,
+    comment_count: int,
+    first_comment_body: str,
+    first_comment_author: str | None = None,
+) -> ReviewThread:
+    return thread(
+        body=first_comment_body,
+        author=first_comment_author,
+        resolved=is_resolved,
+        count=comment_count,
+    )
+
+
 def test_gate6_fails_on_unreplied_thread() -> None:
     threads = [
-        ReviewThread(
+        _thread(
             is_resolved=False, comment_count=1, first_comment_body="[non-blocking] fyi"
         )
     ]
@@ -487,7 +468,7 @@ def test_gate6_fails_on_unreplied_thread() -> None:
 
 def test_gate6_passes_on_replied_nonblocking() -> None:
     threads = [
-        ReviewThread(
+        _thread(
             is_resolved=False, comment_count=2, first_comment_body="[non-blocking] fyi"
         )
     ]
@@ -500,14 +481,14 @@ def test_blocking_tag_match_excludes_non_blocking() -> None:
     even replied, an unresolved [blocking] thread fails; an unresolved
     [non-blocking] thread with a reply passes."""
     blocking_replied = [
-        ReviewThread(
+        _thread(
             is_resolved=False, comment_count=2, first_comment_body="[blocking] fix this"
         )
     ]
     assert evaluate_gate7(blocking_replied).passed is False
 
     non_blocking_replied = [
-        ReviewThread(
+        _thread(
             is_resolved=False, comment_count=2, first_comment_body="[non-blocking] fyi"
         )
     ]
@@ -516,40 +497,17 @@ def test_blocking_tag_match_excludes_non_blocking() -> None:
 
 def test_gate6_resolved_threads_are_ignored() -> None:
     threads = [
-        ReviewThread(
-            is_resolved=True, comment_count=1, first_comment_body="[blocking] old"
-        )
+        _thread(is_resolved=True, comment_count=1, first_comment_body="[blocking] old")
     ]
     assert evaluate_gate7(threads).passed is True
 
 
 def test_run_gate6_parses_graphql_response() -> None:
-    gh = FakeGhClient(
-        review_threads={
-            "data": {
-                "repository": {
-                    "pullRequest": {
-                        "reviewThreads": {
-                            "nodes": [
-                                {
-                                    "isResolved": False,
-                                    "comments": {
-                                        "totalCount": 1,
-                                        "nodes": [
-                                            {"body": "[non-blocking] du glob note"}
-                                        ],
-                                    },
-                                }
-                            ]
-                        }
-                    }
-                }
-            }
-        }
-    )
+    comments = {"totalCount": 1, "nodes": [{"body": "[non-blocking] du glob note"}]}
+    gh = FakeGhClient(review_threads=[{"isResolved": False, "comments": comments}])
     verdict = run_gate7(gh, owner="o", repo="r", pr=81)
     assert verdict.passed is False
-    assert gh.graphql_calls == 1
+    assert gh.calls.count("review_feedback:81") == 1
 
 
 # ---------------------------------------------------------------------------
@@ -573,18 +531,23 @@ def test_evaluate_commit_checks_accepts_rest_and_graphql_shapes() -> None:
         {"name": "pytest", "status": "COMPLETED", "conclusion": "SKIPPED"},
         {"name": "docs", "status": "COMPLETED", "conclusion": "NEUTRAL"},
     ]
-    assert evaluate_commit_checks(rest).passed is True
-    assert evaluate_commit_checks(graphql).passed is True
+    assert evaluate_commit_checks(_commit_checks(*rest)).passed is True
+    assert evaluate_commit_checks(_commit_checks(*graphql)).passed is True
     # Mixed casing within one payload (and stray whitespace) is still green.
     assert (
         evaluate_commit_checks(
-            [{"name": "x", "status": " Completed ", "conclusion": " Success "}]
+            _commit_checks(
+                {"name": "x", "status": " Completed ", "conclusion": " Success "}
+            )
         ).passed
         is True
     )
     # The legacy commit-status shape (state, no status) is accepted too.
     assert (
-        evaluate_commit_checks([{"context": "ci", "state": "success"}]).passed is True
+        evaluate_commit_checks(
+            _commit_checks({"context": "ci", "state": "success"})
+        ).passed
+        is True
     )
 
 
@@ -596,7 +559,7 @@ def test_evaluate_commit_checks_defers_on_empty_pending_and_bad_conclusions() ->
     {SUCCESS, SKIPPED, NEUTRAL}. For a commit about to be *deployed* a CANCELLED or
     STALE runner is not green, which is the deliberate divergence from the PR
     gate."""
-    assert evaluate_commit_checks([]).passed is False
+    assert evaluate_commit_checks(_commit_checks()).passed is False
 
     for status, conclusion in [
         ("in_progress", None),
@@ -604,7 +567,9 @@ def test_evaluate_commit_checks_defers_on_empty_pending_and_bad_conclusions() ->
         ("COMPLETED", None),
     ]:
         verdict = evaluate_commit_checks(
-            [{"name": "pytest", "status": status, "conclusion": conclusion}]
+            _commit_checks(
+                {"name": "pytest", "status": status, "conclusion": conclusion}
+            )
         )
         assert verdict.passed is False, (status, conclusion)
 
@@ -617,7 +582,9 @@ def test_evaluate_commit_checks_defers_on_empty_pending_and_bad_conclusions() ->
         "something_new_from_a_runner_we_do_not_know",
     ]:
         verdict = evaluate_commit_checks(
-            [{"name": "pytest", "status": "completed", "conclusion": conclusion}]
+            _commit_checks(
+                {"name": "pytest", "status": "completed", "conclusion": conclusion}
+            )
         )
         assert verdict.passed is False, conclusion
         assert "pytest" in (verdict.reason or "")
@@ -625,10 +592,10 @@ def test_evaluate_commit_checks_defers_on_empty_pending_and_bad_conclusions() ->
     # A single bad check among green ones still defers.
     assert (
         evaluate_commit_checks(
-            [
+            _commit_checks(
                 {"name": "a", "status": "completed", "conclusion": "success"},
                 {"name": "b", "status": "completed", "conclusion": "cancelled"},
-            ]
+            )
         ).passed
         is False
     )
@@ -636,19 +603,19 @@ def test_evaluate_commit_checks_defers_on_empty_pending_and_bad_conclusions() ->
     # The PR gate tolerates what is not a failed outcome.
     assert (
         evaluate_ci_checks(
-            [{"name": "a", "status": "COMPLETED", "conclusion": "CANCELLED"}]
+            _checks({"name": "a", "status": "COMPLETED", "conclusion": "CANCELLED"})
         ).passed
         is True
     )
     assert (
         evaluate_ci_checks(
-            [{"name": "a", "status": "COMPLETED", "conclusion": "FAILURE"}]
+            _checks({"name": "a", "status": "COMPLETED", "conclusion": "FAILURE"})
         ).passed
         is False
     )
 
 
-def test_gh_client_fakes_implement_commit_check_runs() -> None:
+def test_gh_client_fakes_implement_commit_checks() -> None:
     """Criterion 13 (spec finding F1). `GhClient` is a `typing.Protocol` and the
     required `typecheck-python` CI job runs `uv run mypy` over `tests/`, so widening
     the protocol without widening the fakes that get passed to `GhClient`-annotated
@@ -657,17 +624,14 @@ def test_gh_client_fakes_implement_commit_check_runs() -> None:
     "require green CI before updating" gate defers forever and the host never
     installs the commit that adds the gate."""
     required = {name for name in dir(GhClient) if not name.startswith("_")}
-    assert "commit_check_runs" in required
-    for fake in (FakeGhClient, AutoFixFakeGhClient, RealGhClient):
+    assert "commit_checks" in required
+    for fake in (FakeGitHub, RealGhClient):
         missing = required - {name for name in dir(fake) if not name.startswith("_")}
         assert missing == set(), f"{fake.__name__} is missing {sorted(missing)}"
 
-    gates_fake = FakeGhClient(check_runs=[{"status": "completed"}])
-    assert gates_fake.commit_check_runs(owner="o", repo="r", sha="abc") == [
-        {"status": "completed"}
-    ]
-    assert gates_fake.check_runs_calls == ["abc"]
-    assert AutoFixFakeGhClient().commit_check_runs(owner="o", repo="r", sha="abc") == []
+    gates_fake = FakeGitHub(commit_runs=[check()])
+    assert gates_fake.commit_checks(owner="o", repo="r", sha="abc") == (check(),)
+    assert gates_fake.calls == ["commit_checks:abc"]
 
 
 # ---------------------------------------------------------------------------
@@ -732,7 +696,7 @@ def test_gate6_ignores_tier_labels_from_untrusted_authors() -> None:
     it, on both the `gh pr view` surfaces (``author.login``) and inline comments
     (REST ``user.login``). A deleted account (no login) is never trusted. Without a set
     (the standalone CLI), every author still counts, like gate 7."""
-    trusted = frozenset({"owner"})
+    trusted = OWNER_ONLY
     untrusted_only = FakeGhClient(
         pr_views=[
             {
@@ -800,9 +764,7 @@ def test_gate6_passes_clean_review_with_only_non_blocking_notes() -> None:
             for n in range(4)
         ],
     )
-    verdict = run_gate6(
-        gh, owner="o", repo="r", pr=211, trusted_authors=frozenset({"owner"})
-    )
+    verdict = run_gate6(gh, owner="o", repo="r", pr=211, trusted_authors=OWNER_ONLY)
     assert verdict.passed is True
 
 
@@ -880,7 +842,7 @@ def test_gate6_ignores_summary_from_untrusted_authors() -> None:
     test_gate6_ignores_tier_labels_from_untrusted_authors: a drive-by quoting the
     skill's summary line, or a deleted "ghost" author, is not evidence; without a
     set (the standalone CLI) every author still counts."""
-    trusted = frozenset({"owner"})
+    trusted = OWNER_ONLY
     untrusted_summary = FakeGhClient(
         pr_views=[
             {
@@ -938,13 +900,13 @@ def test_gates_3_and_4_are_not_cli_stages() -> None:
 
 def test_evaluate_gate7_scopes_to_trusted_authors_when_given() -> None:
     threads = [
-        ReviewThread(
+        _thread(
             is_resolved=False,
             comment_count=1,
             first_comment_body="[blocking] unanswered",
             first_comment_author="drive-by",
         ),
-        ReviewThread(
+        _thread(
             is_resolved=False,
             comment_count=2,
             first_comment_body="answered",
@@ -953,74 +915,7 @@ def test_evaluate_gate7_scopes_to_trusted_authors_when_given() -> None:
     ]
     # Without a trusted set every thread counts (the standalone `gate 7` CLI).
     assert evaluate_gate7(threads).passed is False
-    assert evaluate_gate7(threads, trusted_authors=frozenset({"owner"})).passed is True
+    assert evaluate_gate7(threads, trusted_authors=OWNER_ONLY).passed is True
     # A thread whose author is unknown is never in scope of a trusted-only check.
-    ghost = [ReviewThread(is_resolved=False, comment_count=1, first_comment_body="x")]
-    assert evaluate_gate7(ghost, trusted_authors=frozenset({"owner"})).passed is True
-
-
-# ---------------------------------------------------------------------------
-# has_reply — the one definition of "replied" shared with the fix-worker gate (issue 070)
-# ---------------------------------------------------------------------------
-
-
-def _threads_graphql(
-    *comments_per_thread: list[dict[str, object]],
-) -> dict[str, object]:
-    nodes = [
-        {
-            "id": f"t{i}",
-            "isResolved": False,
-            "comments": {"totalCount": len(comments), "nodes": comments},
-        }
-        for i, comments in enumerate(comments_per_thread)
-    ]
-    return {
-        "data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": nodes}}}}
-    }
-
-
-def _c(login: str, at: str) -> dict[str, object]:
-    return {"author": {"login": login}, "body": "x", "createdAt": at}
-
-
-def test_parse_review_threads_fills_ids_and_replies() -> None:
-    from herdr_routines.gates import _parse_review_threads
-
-    [thread] = _parse_review_threads(
-        _threads_graphql(
-            [_c("alice", "2026-10-21T04:00:00Z"), _c("bot", "2026-10-21T05:00:00Z")]
-        )
-    )
-    assert thread.thread_id == "t0"
-    assert thread.comment_count == 2
-    assert [
-        (r.author, r.created_at.isoformat() if r.created_at else None)
-        for r in thread.replies
-    ] == [("bot", "2026-10-21T05:00:00+00:00")]
-
-
-def test_has_reply_without_filters_is_gate7s_count_rule() -> None:
-    assert has_reply(ReviewThread(False, 2, "x")) is True
-    assert has_reply(ReviewThread(False, 1, "x")) is False
-
-
-def test_has_reply_filters_on_trusted_author_and_freshness() -> None:
-    from datetime import UTC, datetime
-
-    from herdr_routines.gates import ThreadComment
-
-    since = datetime(2026, 10, 21, 5, 0, tzinfo=UTC)
-    trusted = frozenset({"me"})
-
-    def thread(*replies: ThreadComment) -> ReviewThread:
-        return ReviewThread(False, 1 + len(replies), "x", replies=replies)
-
-    fresh = ThreadComment("me", since)
-    assert has_reply(thread(fresh), trusted_authors=trusted, since=since) is True
-    stale = ThreadComment("me", since.replace(hour=4))
-    assert has_reply(thread(stale), trusted_authors=trusted, since=since) is False
-    stranger = ThreadComment("stranger", since)
-    assert has_reply(thread(stranger), trusted_authors=trusted, since=since) is False
-    undated = ThreadComment("me", None)
-    assert has_reply(thread(undated), trusted_authors=trusted, since=since) is False
+    ghost = [_thread(is_resolved=False, comment_count=1, first_comment_body="x")]
+    assert evaluate_gate7(ghost, trusted_authors=OWNER_ONLY).passed is True
