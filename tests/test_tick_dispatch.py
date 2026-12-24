@@ -1521,3 +1521,24 @@ def test_a_reboot_closes_the_gate_worker_of_a_long_named_job(
 
     assert client.closed == ["w3:p1"]
     assert worker != build_gate_worker_agent_name(name, f"{name}-20261008T070000Z")
+
+
+def test_a_fallback_audit_that_writes_no_manifest_still_names_its_model(
+    audit_repo: Path, history: Path
+) -> None:
+    job = _two_model_audit(audit_repo, history)
+
+    class _SecondWritesNothing(_Walled):
+        def _settle(self, agent: Any) -> str:
+            if self._times:
+                return super()._settle(agent)
+            self._on_wall = False
+            return "idle"
+
+    client = _SecondWritesNothing(AUDIT_AGENT, None, times=1)
+
+    _tick_audit(job, history, client)
+
+    record, extra = _last_audit(history)
+    assert (record.state, extra["reason"]) == ("failed", "findings_manifest_invalid")
+    assert extra["fallback_model"] == "vendor/second"

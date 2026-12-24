@@ -504,6 +504,11 @@ def _diff_and_fix(
             run_id=run_id,
             paths=paths,
             reason=reason,
+            extra=(
+                None
+                if fallback_model is None
+                else HistoryExtra(fallback_model=fallback_model)
+            ),
         )
 
     manifest = load_findings_manifest_full(paths.manifest)

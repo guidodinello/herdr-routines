@@ -42,9 +42,7 @@ from herdr_routines.wait_loop import (
 
 log = logging.getLogger(__name__)
 
-# How often _wait_for_agent_ready re-checks `agent get` while waiting for the agent's TUI to
-# accept typed input. Module-level so tests can zero it out.
-# A fallback with less time left than this, or than half the limit, is not worth starting.
+# A fallback is not started with less time left than the smaller of this and half the limit.
 MIN_FALLBACK_MS: Final = 300_000
 
 # Prepended to the prompt of a second agent run on another model. The failed one may have
@@ -56,6 +54,8 @@ FALLBACK_PREAMBLE: Final = (
     "correct, and finish the task below exactly as instructed."
 )
 
+# How often _wait_for_agent_ready re-checks `agent get` while waiting for the agent's TUI to
+# accept typed input. Module-level so tests can zero it out.
 READY_POLL_INTERVAL_S = 1.0
 
 
