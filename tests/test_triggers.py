@@ -32,7 +32,9 @@ from herdr_routines.history import (
     append,
     read_job,
 )
-from herdr_routines.runner import RunOutcome
+from herdr_routines.runner import (
+    RunOutcome,
+)
 from tests.dispatch_modules import patch_dispatch
 from tests.gh_wire import GhWire, newest_issues, wire_issue
 from tests.test_schedule import counted_from

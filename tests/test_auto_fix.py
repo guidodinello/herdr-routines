@@ -1053,7 +1053,9 @@ def test_auto_fix_gate_branch_and_agent_name() -> None:
     """Acceptance 6: branch auto/<job>-<ts> and agent rt-<job>-gate-<run_id>
     within 32-char NAME_RE cap."""
     from herdr_routines.auto_fix import build_gate_worker_agent_name
-    from herdr_routines.runner import build_branch_name
+    from herdr_routines.runner import (
+        build_branch_name,
+    )
 
     # Branch name
     branch = build_branch_name("repo-hygiene", "repo-hygiene-20260830T130000Z")

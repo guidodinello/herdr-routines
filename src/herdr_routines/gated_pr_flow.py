@@ -562,10 +562,12 @@ def _dispatch_fix_worker(
     the PR head branch directly (review finding B), not build_branch_name which
     creates a new auto/* branch that the agent would push to instead of the PR
     branch."""
-    from herdr_routines.runner import (
+    from herdr_routines.agent_run import (
         _capture_visible_tail,
         _close_run_pane,
         _wait_for_agent_ready,
+    )
+    from herdr_routines.runner import (
         default_reports_dir,
         substitute_prompt,
     )

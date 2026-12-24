@@ -48,13 +48,15 @@ def _process_base_target(
     job: Job, history_path: Path, *, client: HerdrClient, now: datetime, run_id: str
 ) -> tuple[str, bool]:
     """Base-target gate: create worktree at base, run command checks, dispatch fix agent on failure."""
-    from herdr_routines.runner import (
+    from herdr_routines.agent_run import (
         _capture_visible_tail,
         _close_run_pane,
         _wait_for_agent_ready,
+        prompt_agent,
+    )
+    from herdr_routines.runner import (
         build_branch_name,
         default_reports_dir,
-        prompt_agent,
         substitute_prompt,
     )
 

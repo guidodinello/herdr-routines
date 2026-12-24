@@ -28,7 +28,9 @@ from herdr_routines.history import (
     append,
     read_job,
 )
-from herdr_routines.runner import RunOutcome
+from herdr_routines.runner import (
+    RunOutcome,
+)
 from herdr_routines.tick import run_tick
 from tests.dispatch_modules import patch_dispatch
 from tests.fake_github import FakeGitHub

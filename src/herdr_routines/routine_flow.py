@@ -11,6 +11,7 @@ from pathlib import Path
 
 from logger import get_logger
 
+from herdr_routines.agent_run import extract_prompt_excerpt
 from herdr_routines.config import (
     MULTI_TARGET_SELECTORS,
     Job,
@@ -39,7 +40,6 @@ from herdr_routines.routine_targets_flow import (
 from herdr_routines.runner import (
     RunOutcome,
     execute_run,
-    extract_prompt_excerpt,
     make_run_id,
 )
 from herdr_routines.target_selectors import (

@@ -69,14 +69,6 @@ def error_body_code(e: HerdrCliError) -> str | None:
     return code if isinstance(code, str) else None
 
 
-def is_settle_timeout(e: HerdrCliError) -> bool:
-    """True when the prompt was delivered but the agent didn't settle within timeout_ms
-    (herdr exits 1 with a JSON body, code "timeout"). Resending in that case would
-    double-prompt. Any malformed body conservatively classifies as not-a-settle-timeout
-    rather than raising — see error_body_code."""
-    return error_body_code(e) == "timeout"
-
-
 def is_retryable_prompt_error(e: HerdrCliError) -> bool:
     """True only for provably-early server rejections: herdr exited 1 with a parsed JSON
     error body whose error.code is present and is not "timeout" (the session-not-ready

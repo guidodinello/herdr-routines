@@ -150,7 +150,9 @@ def test_tmp_hygiene_keeps_tmp_under_threshold(tmp_path: Path) -> None:
 
 def test_tmp_hygiene_diagnosis_distinguishes_disk_full(tmp_path: Path) -> None:
     """diagnose_tmp returns tmp_full=True when df shows >=95% Use%."""
-    from herdr_routines.runner import diagnose_tmp
+    from herdr_routines.agent_run import (
+        diagnose_tmp,
+    )
 
     # Mock subprocess.run to simulate df output with 98% usage
     fake_df_output = (
@@ -168,7 +170,7 @@ def test_tmp_hygiene_diagnosis_distinguishes_disk_full(tmp_path: Path) -> None:
             p.stdout = fake_df_output
         return p
 
-    with patch("herdr_routines.runner.subprocess.run", side_effect=fake_run):
+    with patch("herdr_routines.agent_run.subprocess.run", side_effect=fake_run):
         diagnosis = diagnose_tmp()
 
     assert diagnosis["tmp_full"] is True
@@ -190,7 +192,7 @@ def test_tmp_hygiene_diagnosis_distinguishes_disk_full(tmp_path: Path) -> None:
             p.stdout = low_usage_output
         return p
 
-    with patch("herdr_routines.runner.subprocess.run", side_effect=fake_run_low):
+    with patch("herdr_routines.agent_run.subprocess.run", side_effect=fake_run_low):
         diagnosis_low = diagnose_tmp()
 
     assert diagnosis_low["tmp_full"] is False

@@ -18,7 +18,7 @@ from typing import Any
 
 import pytest
 
-from herdr_routines import dispatch_common, runner, tick
+from herdr_routines import agent_run, dispatch_common, runner, tick
 from herdr_routines.auto_fix import (
     build_audit_agent_name,
     build_gate_worker_agent_name,
@@ -929,7 +929,7 @@ def test_review_agent_that_never_gets_ready_is_recorded_as_agent_not_interactive
 ) -> None:
     # Same reason as the audit flow and docs/failure-reaping.md for an exhausted
     # readiness poll; still counted as a failed review target.
-    monkeypatch.setattr(runner, "READY_POLL_INTERVAL_S", 0.0)
+    monkeypatch.setattr(agent_run, "READY_POLL_INTERVAL_S", 0.0)
     env = _review_env(
         tmp_path,
         monkeypatch,
@@ -953,7 +953,7 @@ def test_review_agent_that_never_gets_ready_is_recorded_as_agent_not_interactive
 def test_review_agent_whose_prompt_fails_is_recorded_as_agent_prompt_failed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(runner, "PROMPT_RETRY_DELAYS_S", ())
+    monkeypatch.setattr(agent_run, "PROMPT_RETRY_DELAYS_S", ())
     env = _review_env(
         tmp_path,
         monkeypatch,
@@ -1097,8 +1097,8 @@ class _FixNotReady(_FakeHerdr):
 @pytest.fixture
 def fast_waits(monkeypatch: pytest.MonkeyPatch) -> None:
     """Collapse the ready-poll sleep and the prompt retry backoff."""
-    monkeypatch.setattr(runner, "READY_POLL_INTERVAL_S", 0.0)
-    monkeypatch.setattr(runner, "PROMPT_RETRY_DELAYS_S", ())
+    monkeypatch.setattr(agent_run, "READY_POLL_INTERVAL_S", 0.0)
+    monkeypatch.setattr(agent_run, "PROMPT_RETRY_DELAYS_S", ())
 
 
 def test_audit_flow_runs_the_audit_then_one_fix_worker_in_their_own_worktrees(

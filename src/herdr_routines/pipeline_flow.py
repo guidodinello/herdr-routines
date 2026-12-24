@@ -12,6 +12,7 @@ from pathlib import Path
 from logger import get_logger
 
 from herdr_routines import pipeline_state
+from herdr_routines.agent_run import effective_failure_markers
 from herdr_routines.config import (
     PRE_AGENT_RETRY_REASONS,
     Job,
@@ -47,10 +48,7 @@ from herdr_routines.repos import (
     CheckoutBusy,
     ensure_repo,
 )
-from herdr_routines.runner import (
-    default_reports_dir,
-    effective_failure_markers,
-)
+from herdr_routines.runner import default_reports_dir
 
 log = get_logger(__name__)
 

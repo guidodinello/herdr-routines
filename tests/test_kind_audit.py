@@ -33,7 +33,9 @@ from herdr_routines.findings import (
     save_ledger,
 )
 from herdr_routines.history import read_job
-from herdr_routines.runner import substitute_prompt
+from herdr_routines.runner import (
+    substitute_prompt,
+)
 from tests.dispatch_modules import patch_dispatch
 
 NOW = datetime(2026, 10, 10, 4, 0, 0, tzinfo=UTC)

@@ -44,7 +44,9 @@ from herdr_routines.config_file import load_config
 from herdr_routines.gated_event_flow import _last_seen_event_ids
 from herdr_routines.github import AuthoredText, Issue, PullRequestDetail
 from herdr_routines.history import HistoryRecord, append, read_job
-from herdr_routines.runner import RunOutcome
+from herdr_routines.runner import (
+    RunOutcome,
+)
 from herdr_routines.tick import run_tick
 from tests.dispatch_modules import patch_dispatch
 from tests.fake_github import FakeGitHub, check, issue, pr

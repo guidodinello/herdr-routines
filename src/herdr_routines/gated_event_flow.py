@@ -723,10 +723,12 @@ def _dispatch_event_worker(
     but seeds `build_event_fix_prompt` from the event payload instead of PR CI/threads.
     The worker checks out the event's head branch when the event carries one (a PR
     event), else a detached base checkout."""
-    from herdr_routines.runner import (
+    from herdr_routines.agent_run import (
         _capture_visible_tail,
         _close_run_pane,
         _wait_for_agent_ready,
+    )
+    from herdr_routines.runner import (
         default_reports_dir,
         substitute_prompt,
     )

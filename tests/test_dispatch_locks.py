@@ -32,7 +32,9 @@ from herdr_routines.history import (
     read_job,
 )
 from herdr_routines.repos import CheckoutBusy, _ensure_checkout, checkout_lock
-from herdr_routines.runner import RunOutcome
+from herdr_routines.runner import (
+    RunOutcome,
+)
 from tests.dispatch_modules import patch_dispatch
 from tests.test_manual_run import FROZEN_NOW, _Client, _FrozenDatetime, _job, _register
 from tests.test_schedule import counted_from

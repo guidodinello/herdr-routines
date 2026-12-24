@@ -32,7 +32,7 @@ from typing import Any, Final, cast
 
 import pytest
 
-from herdr_routines import gates, pipeline_run, runner, tick
+from herdr_routines import agent_run, gates, pipeline_run, tick
 from herdr_routines.gates import GATE_STAGE_CHOICES, PR_GATE_STAGES, gate3_test_names
 from herdr_routines.github import (
     Comment,
@@ -3190,7 +3190,7 @@ def test_pipeline_stage_waits_for_interactive_ready_before_first_prompt(
     after a successful `agent_start` and before `prompt_with_watchdog`, and sends no
     prompt while readiness is false. Stage 1 is scripted false, false, true: a prompt
     that races ahead would show up before the third poll."""
-    monkeypatch.setattr("herdr_routines.runner.READY_POLL_INTERVAL_S", 0.0)
+    monkeypatch.setattr("herdr_routines.agent_run.READY_POLL_INTERVAL_S", 0.0)
     stage1 = f"pl-1-{RUN_ID}".lower()
     client = _client(ready_responses={stage1: [False, False, True]})
 
@@ -3227,7 +3227,7 @@ def test_pipeline_stage_readiness_timeout_aborts_without_prompt(
             for spec in STAGES
         ),
     )
-    monkeypatch.setattr("herdr_routines.runner.READY_POLL_INTERVAL_S", 0.0)
+    monkeypatch.setattr("herdr_routines.agent_run.READY_POLL_INTERVAL_S", 0.0)
     client = _client(ready=False)
 
     outcome, client, _gh = _run(prepared, client=client)
@@ -3252,7 +3252,7 @@ def test_pipeline_stage_readiness_poll_errors_are_inert(
     """Criterion 3: one `HerdrCliError` and one `OSError` from individual readiness polls
     are swallowed and polled again, on the pipeline path and in the shared helper, so a
     transiently unreachable server never aborts a stage."""
-    monkeypatch.setattr("herdr_routines.runner.READY_POLL_INTERVAL_S", 0.0)
+    monkeypatch.setattr("herdr_routines.agent_run.READY_POLL_INTERVAL_S", 0.0)
     stage1 = f"pl-1-{RUN_ID}".lower()
     client = _client(
         ready_responses={
@@ -3289,7 +3289,7 @@ def test_pipeline_stage_readiness_poll_errors_are_inert(
             return True
 
     probe = _FlakyProbe()
-    assert runner._wait_for_agent_ready(
+    assert agent_run._wait_for_agent_ready(
         cast(HerdrClient, probe), "rt-a", timeout_s=1
     ) == (True, None)
     assert probe.calls == 3
@@ -3298,13 +3298,13 @@ def test_pipeline_stage_readiness_poll_errors_are_inert(
 def test_pipeline_stage_readiness_uses_shared_client_probe(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Criterion 4: the pipeline reuses `runner._wait_for_agent_ready` and
+    """Criterion 4: the pipeline reuses `agent_run._wait_for_agent_ready` and
     `HerdrClient.agent_interactive_ready` — no second poll loop and no new CLI shape.
     A response without `interactive_ready` fails open, and a malformed shape raises the
     client's `HerdrCliError`, which the shared poll retries like any other error."""
     # The import next to DEFAULT_FAILURE_MARKERS is the reuse, not a copy of the loop.
-    assert pipeline_run._wait_for_agent_ready is runner._wait_for_agent_ready
-    monkeypatch.setattr("herdr_routines.runner.READY_POLL_INTERVAL_S", 0.0)
+    assert pipeline_run._wait_for_agent_ready is agent_run._wait_for_agent_ready
+    monkeypatch.setattr("herdr_routines.agent_run.READY_POLL_INTERVAL_S", 0.0)
 
     class _CannedRunner:
         def __init__(self, body: dict[str, object]) -> None:
@@ -3320,14 +3320,14 @@ def test_pipeline_stage_readiness_uses_shared_client_probe(
     # Older herdr builds may omit the flag; absence is ready, not a wedge.
     fail_open = _CannedRunner({"result": {"agent": {"agent_status": "idle"}}})
     client = HerdrClient(runner=fail_open)
-    assert runner._wait_for_agent_ready(client, "pl-1", timeout_s=1) == (True, None)
+    assert agent_run._wait_for_agent_ready(client, "pl-1", timeout_s=1) == (True, None)
     assert fail_open.calls[0][1:4] == ["agent", "get", "pl-1"]
 
     # A malformed shape becomes a HerdrCliError from the shared probe and is retried,
     # so the eventual timeout reports the last poll error rather than an AttributeError.
     malformed = _CannedRunner({"result": {"agent": None}})
     client = HerdrClient(runner=malformed)
-    ready, error = runner._wait_for_agent_ready(client, "pl-1", timeout_s=0.02)
+    ready, error = agent_run._wait_for_agent_ready(client, "pl-1", timeout_s=0.02)
     assert ready is False
     assert error is not None and "HerdrCliError" in error
     assert "unexpected herdr agent response shape" in error
@@ -3341,7 +3341,7 @@ def test_every_pipeline_stage_including_fallback_gates_on_readiness(
     `agent_start`ed through the same gate. Stage 4 is driven onto its fallback (a
     provider error on the first settle) so it starts twice; stage 7 starts with a
     `session_id`, i.e. as a resume."""
-    monkeypatch.setattr("herdr_routines.runner.READY_POLL_INTERVAL_S", 0.0)
+    monkeypatch.setattr("herdr_routines.agent_run.READY_POLL_INTERVAL_S", 0.0)
     client = _client(settles={4: ["blocked", "idle"]})
 
     outcome, client, _gh = _run(
@@ -3416,7 +3416,7 @@ def test_pipeline_stage_never_retries_unknown_delivery(
 ) -> None:
     """Criterion 7: an ambiguous delivery (`error.code == "timeout"`, or the wrapper's
     exit 124) aborts `stage_prompt_failed` after exactly one delivery attempt, on the
-    pipeline path and through `runner._prompt_with_watchdog`. Resending could
+    pipeline path and through `agent_run._prompt_with_watchdog`. Resending could
     double-prompt an agent that already received the text."""
     monkeypatch.setattr("herdr_routines.pipeline_run.PROMPT_RETRY_DELAYS_S", (0.0, 0.0))
     client = _PromptAlwaysFails(error)
@@ -3431,7 +3431,7 @@ def test_pipeline_stage_never_retries_unknown_delivery(
     # The routine-job seam shares the same whitelist: one attempt, then the error.
     probe = _PromptAlwaysFails(error)
     with pytest.raises(HerdrCliError):
-        runner._prompt_with_watchdog(
+        agent_run._prompt_with_watchdog(
             cast(HerdrClient, probe),
             job_name="routine",
             target="rt-a",
@@ -3451,7 +3451,7 @@ def test_pipeline_run_stage_retry_still_delivers_once_after_readiness(
     retry. A first prompt rejected with `agent_prompt_stalled` is resent once, the run
     ends `ok`, and every stage still receives exactly one delivered prompt."""
     monkeypatch.setattr("herdr_routines.pipeline_run.PROMPT_RETRY_DELAYS_S", (0.0,))
-    monkeypatch.setattr("herdr_routines.runner.READY_POLL_INTERVAL_S", 0.0)
+    monkeypatch.setattr("herdr_routines.agent_run.READY_POLL_INTERVAL_S", 0.0)
     client = StallingFirstPromptHerdr()
 
     outcome, _client, _gh = _run(prepared, client=client)

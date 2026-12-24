@@ -14,6 +14,7 @@ from typing import Final, Literal, assert_never
 from logger import get_logger
 
 from herdr_routines import verify
+from herdr_routines.agent_run import SUCCESS_AGENT_STATUSES
 from herdr_routines.auto_fix import (
     QUOTA_WALL_MEMORY,
     build_audit_agent_name,
@@ -38,10 +39,7 @@ from herdr_routines.history import (
     append,
     read_job,
 )
-from herdr_routines.runner import (
-    SUCCESS_AGENT_STATUSES,
-    default_reports_dir,
-)
+from herdr_routines.runner import default_reports_dir
 
 log = get_logger(__name__)
 NotifyKind = Literal["progress", "success", "failure", "finding"]
@@ -131,7 +129,7 @@ def _prompt_fix_worker(
     rejected prompt, or a quota wall that stopped the agent, is a `_WorkerFailed`; anything
     else settled. A marker on the screen of a finished agent travels with it, so the settle
     gates can overrule it."""
-    from herdr_routines.runner import (
+    from herdr_routines.agent_run import (
         _capture_visible_tail,
         _close_run_pane,
         prompt_agent,
@@ -278,7 +276,7 @@ def _run_agent_in_worktree(
     """Start `agent_name` in a pane at `wt_path`, prompt it and wait for it to settle,
     then close the pane. The same start / ready / watchdog / tail / close path
     `_process_base_target` uses. Never raises; the caller owns the worktree."""
-    from herdr_routines.runner import (
+    from herdr_routines.agent_run import (
         _capture_visible_tail,
         _close_run_pane,
         _prompt_with_watchdog,

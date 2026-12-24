@@ -29,7 +29,7 @@ def tmp_history_path(tmp_path: Path) -> Path:
 # `execute_run` consults the real filesystem (`df -h /tmp`, issue 027) to decide
 # whether to report `tmp_full` instead of the underlying failure reason.  Left
 # unstubbed that made six tests pass on CI — where runners have free disk — and
-# fail on any host at >=95%.  Shape matches `runner.diagnose_tmp`'s return.
+# fail on any host at >=95%.  Shape matches `agent_run.diagnose_tmp`'s return.
 NOT_FULL_DIAGNOSIS: dict[str, Any] = {
     "tmp_full": False,
     "df_tmp": (
@@ -59,7 +59,7 @@ def _no_opencode_background_drain(
         return status
 
     monkeypatch.setattr("herdr_routines.wait_loop.drain_opencode_background", settle)
-    monkeypatch.setattr("herdr_routines.runner.drain_opencode_background", settle)
+    monkeypatch.setattr("herdr_routines.agent_run.drain_opencode_background", settle)
 
 
 @pytest.fixture(autouse=True)
@@ -159,7 +159,7 @@ def _no_long_real_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
             pytest.fail(
                 f"the code under test slept {seconds} s for real: shorten both the "
                 "interval it polls with and its deadline (for example "
-                "`runner.READY_POLL_INTERVAL_S` and `start_timeout_ms`), or pass `sleep=`"
+                "`agent_run.READY_POLL_INTERVAL_S` and `start_timeout_ms`), or pass `sleep=`"
             )
         real_sleep(seconds)
 

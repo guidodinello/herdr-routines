@@ -15,8 +15,10 @@ from typing import Any, cast
 
 import pytest
 
-from herdr_routines import pipeline_run, wait_loop
-from herdr_routines import runner as runner_module
+from herdr_routines import agent_run, pipeline_run, wait_loop
+from herdr_routines.agent_run import (
+    DEFAULT_FAILURE_MARKERS,
+)
 from herdr_routines.config import Job
 from herdr_routines.github import GhClient, PullRequestDetail, TrustedAuthors
 from herdr_routines.herdr import (
@@ -26,10 +28,7 @@ from herdr_routines.herdr import (
 )
 from herdr_routines.review_prompt import review_marker
 from herdr_routines.runner import (
-    DEFAULT_FAILURE_MARKERS,
     TargetPlacement,
-    _is_retryable_prompt_error,
-    _is_settle_timeout,
     build_branch_name,
     build_dry_run_argv,
     execute_run,
@@ -37,6 +36,9 @@ from herdr_routines.runner import (
     substitute_prompt,
 )
 from herdr_routines.verify import VerifyTarget
+from herdr_routines.wait_loop import (
+    is_retryable_prompt_error as _is_retryable_prompt_error,
+)
 from herdr_routines.wait_loop import matched_failure_marker
 from tests.fake_github import FakeGitHub, pr
 
@@ -507,7 +509,7 @@ def test_execute_run_agent_start_failure_short_circuits(tmp_path: Path) -> None:
 def test_execute_run_prompt_failure_short_circuits(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("herdr_routines.runner.PROMPT_RETRY_DELAYS_S", ())
+    monkeypatch.setattr("herdr_routines.agent_run.PROMPT_RETRY_DELAYS_S", ())
     job = make_job(tmp_path)
     client = ScriptedClient(raise_on="agent_prompt_wait")
     outcome = execute_run(job, client, run_id="a-run8")  # type: ignore[arg-type]
@@ -538,7 +540,7 @@ def test_execute_run_prompts_only_after_readiness(tmp_path: Path) -> None:
 def test_execute_run_unready_agent_fails_without_prompting(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("herdr_routines.runner.READY_POLL_INTERVAL_S", 0.0)
+    monkeypatch.setattr("herdr_routines.agent_run.READY_POLL_INTERVAL_S", 0.0)
     job = make_job(tmp_path, start_timeout_ms=50)
     client = ScriptedClient(interactive_ready=False)
     outcome = execute_run(job, client, run_id="a-run10")  # type: ignore[arg-type]
@@ -554,7 +556,7 @@ def test_execute_run_ready_polling_survives_cli_errors(
     """A transiently unreachable server during the readiness wait must not crash the run —
     it keeps polling until the deadline, then maps to agent_not_interactive with the last
     poll error preserved for attribution."""
-    monkeypatch.setattr("herdr_routines.runner.READY_POLL_INTERVAL_S", 0.0)
+    monkeypatch.setattr("herdr_routines.agent_run.READY_POLL_INTERVAL_S", 0.0)
     job = make_job(tmp_path, start_timeout_ms=50)
     client = ScriptedClient(raise_on="agent_interactive_ready")
     outcome = execute_run(job, client, run_id="a-run11")  # type: ignore[arg-type]
@@ -569,7 +571,7 @@ def test_execute_run_reaps_blocked_agent_on_name_collision(
     """issue 051: a prior run that ended `blocked` leaves its agent registered under the
     recurring name. `agent start` then fails `agent_name_taken` every run until a human
     intervenes. The runner now force-closes that parked pane and retries the start once."""
-    monkeypatch.setattr("herdr_routines.runner.READY_POLL_INTERVAL_S", 0.0)
+    monkeypatch.setattr("herdr_routines.agent_run.READY_POLL_INTERVAL_S", 0.0)
     job = make_job(tmp_path)
     report_path = tmp_path / "state" / "reports" / "a-run-c1.md"
     client = ScriptedClient(
@@ -592,7 +594,7 @@ def test_execute_run_does_not_reap_a_working_agent_on_collision(
 ) -> None:
     """A name collision with a genuinely `working` agent (sticky_agent_pane returns None)
     must NOT be force-closed — fall straight through to agent_start_failed."""
-    monkeypatch.setattr("herdr_routines.runner.READY_POLL_INTERVAL_S", 0.0)
+    monkeypatch.setattr("herdr_routines.agent_run.READY_POLL_INTERVAL_S", 0.0)
     job = make_job(tmp_path)
     client = ScriptedClient(agent_start_collides_once=True, sticky_pane=None)
     outcome = execute_run(job, client, run_id="a-run-c2")  # type: ignore[arg-type]
@@ -620,7 +622,7 @@ def test_execute_run_readiness_polling_survives_oserror(
     """An OSError during readiness polling used to escape execute_run — its only unwrapped
     client call site — leaving tick.py without a terminal history record and skipping the
     remaining jobs in the tick. It must degrade to a failed RunOutcome instead."""
-    monkeypatch.setattr("herdr_routines.runner.READY_POLL_INTERVAL_S", 0.0)
+    monkeypatch.setattr("herdr_routines.agent_run.READY_POLL_INTERVAL_S", 0.0)
     job = make_job(tmp_path, start_timeout_ms=50)
     client = MissingBinaryPollClient()
     outcome = execute_run(job, client, run_id="a-run18")  # type: ignore[arg-type]
@@ -660,7 +662,7 @@ def test_execute_run_retries_early_prompt_failures(
     _isolated_reports_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr("herdr_routines.runner.PROMPT_RETRY_DELAYS_S", (0.0,))
+    monkeypatch.setattr("herdr_routines.agent_run.PROMPT_RETRY_DELAYS_S", (0.0,))
     job = make_job(tmp_path)
     run_id = "a-run12"
     report_path = _isolated_reports_dir / f"{run_id}.md"
@@ -673,7 +675,7 @@ def test_execute_run_retries_early_prompt_failures(
 def test_execute_run_prompt_retries_exhausted_is_failed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("herdr_routines.runner.PROMPT_RETRY_DELAYS_S", (0.0, 0.0))
+    monkeypatch.setattr("herdr_routines.agent_run.PROMPT_RETRY_DELAYS_S", (0.0, 0.0))
     job = make_job(tmp_path)
     client = FlakyPromptClient(fail_times=99)
     outcome = execute_run(job, client, run_id="a-run13")  # type: ignore[arg-type]
@@ -687,7 +689,7 @@ def test_execute_run_never_resends_after_settle_timeout(
 ) -> None:
     """A JSON code:"timeout" error proves the prompt was delivered — retrying would make the
     agent do the work twice."""
-    monkeypatch.setattr("herdr_routines.runner.PROMPT_RETRY_DELAYS_S", (0.0,))
+    monkeypatch.setattr("herdr_routines.agent_run.PROMPT_RETRY_DELAYS_S", (0.0,))
 
     class SettleTimeoutClient(ScriptedClient):
         def agent_prompt_wait(self, *, target, text, timeout_ms):
@@ -725,7 +727,7 @@ def test_execute_run_wrapper_subprocess_timeout_is_not_retried(
     """_subprocess_runner maps a hang past timeout_ms+grace to exit 124 with no error body.
     The prompt was almost certainly delivered, so there is exactly one send attempt and the
     run records a failure."""
-    monkeypatch.setattr("herdr_routines.runner.PROMPT_RETRY_DELAYS_S", (0.0,))
+    monkeypatch.setattr("herdr_routines.agent_run.PROMPT_RETRY_DELAYS_S", (0.0,))
     job = make_job(tmp_path)
     client = TerminalPromptClient(
         error=HerdrCliError(
@@ -743,7 +745,7 @@ def test_execute_run_post_settle_shape_error_is_not_retried(
 ) -> None:
     """_extract_status raises exit_code=0 only after delivery AND settle already succeeded —
     only the response JSON was unexpected. Retrying would make the agent do the work twice."""
-    monkeypatch.setattr("herdr_routines.runner.PROMPT_RETRY_DELAYS_S", (0.0,))
+    monkeypatch.setattr("herdr_routines.agent_run.PROMPT_RETRY_DELAYS_S", (0.0,))
     job = make_job(tmp_path)
     client = TerminalPromptClient(
         error=HerdrCliError("unexpected herdr agent response shape: {}", exit_code=0)
@@ -757,11 +759,11 @@ def test_execute_run_post_settle_shape_error_is_not_retried(
 def test_execute_run_flat_timeout_body_fails_without_crash_or_resend(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A flat {"error": "timeout"} body used to crash _is_settle_timeout (AttributeError on
+    """A flat {"error": "timeout"} body used to crash the prompt-error classifier (AttributeError on
     .get of a str) inside the retry loop's except block. It must classify conservatively —
     not a settle timeout, and lacking error.code not retryable either: one send, clean failed
     outcome, nothing raised out of execute_run."""
-    monkeypatch.setattr("herdr_routines.runner.PROMPT_RETRY_DELAYS_S", (0.0,))
+    monkeypatch.setattr("herdr_routines.agent_run.PROMPT_RETRY_DELAYS_S", (0.0,))
     job = make_job(tmp_path)
     client = TerminalPromptClient(
         error=HerdrCliError("timed out", exit_code=1, error_body={"error": "timeout"})
@@ -770,32 +772,6 @@ def test_execute_run_flat_timeout_body_fails_without_crash_or_resend(
     assert outcome.state == "failed"
     assert outcome.reason == "agent_prompt_failed"
     assert client.calls.count("agent_prompt_wait") == 1
-
-
-def test_is_settle_timeout_survives_malformed_bodies() -> None:
-    """_is_settle_timeout runs inside an except block and must never raise itself; any shape
-    without a nested string code conservatively reads as not a settle timeout."""
-    bodies: list[dict[str, object] | None] = [
-        None,
-        {},
-        {"error": "timeout"},
-        {"error": {}},
-        {"error": {"code": 7}},
-        {"error": ["timeout"]},
-    ]
-    for body in bodies:
-        e = HerdrCliError("x", exit_code=1, error_body=body)
-        assert _is_settle_timeout(e) is False
-
-
-def test_nested_timeout_body_is_still_a_settle_timeout() -> None:
-    """The genuine settle-timeout signature keeps classifying as such."""
-    e = HerdrCliError(
-        "x",
-        exit_code=1,
-        error_body={"error": {"code": "timeout", "message": "timed out"}},
-    )
-    assert _is_settle_timeout(e) is True
 
 
 def test_only_provably_early_rejections_are_retryable() -> None:
@@ -865,7 +841,7 @@ def test_prompt_retry_whitelist_unchanged_for_stalled_and_terminal_shapes() -> N
 
     # One classifier and one wait loop, imported by both the routine and pipeline paths.
     assert _is_retryable_prompt_error is wait_loop.is_retryable_prompt_error
-    assert runner_module.prompt_with_watchdog is wait_loop.prompt_with_watchdog
+    assert agent_run.prompt_with_watchdog is wait_loop.prompt_with_watchdog
     assert pipeline_run.prompt_with_watchdog is wait_loop.prompt_with_watchdog
 
 
@@ -1009,7 +985,7 @@ def test_settle_timeout_with_quota_marker_is_quota_exhausted(
 ) -> None:
     """Regression for the overnight wedge: a settle timeout with the quota modal on screen
     classifies as quota_exhausted, leaves the screen tail as evidence, and reaps the pane."""
-    monkeypatch.setattr("herdr_routines.runner.PROMPT_RETRY_DELAYS_S", ())
+    monkeypatch.setattr("herdr_routines.agent_run.PROMPT_RETRY_DELAYS_S", ())
     job = make_job(tmp_path)
     run_id = "a-quota"
     client = QuotaWedgeClient(
@@ -1031,7 +1007,7 @@ def test_settle_timeout_without_marker_stays_agent_prompt_failed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """An empty/irrelevant screen keeps the plain agent_prompt_failed classification."""
-    monkeypatch.setattr("herdr_routines.runner.PROMPT_RETRY_DELAYS_S", ())
+    monkeypatch.setattr("herdr_routines.agent_run.PROMPT_RETRY_DELAYS_S", ())
     job = make_job(tmp_path)
     client = QuotaWedgeClient(visible_screen="")
     outcome = execute_run(job, client, run_id="a-plain")  # type: ignore[arg-type]
@@ -1044,7 +1020,7 @@ def test_marker_in_own_prompt_is_skipped(
 ) -> None:
     """The visible screen contains our own prompt echo, so a marker appearing verbatim in the
     prompt must not classify the run as quota exhaustion (§3.2's false-positive guard)."""
-    monkeypatch.setattr("herdr_routines.runner.PROMPT_RETRY_DELAYS_S", ())
+    monkeypatch.setattr("herdr_routines.agent_run.PROMPT_RETRY_DELAYS_S", ())
     job = make_job(
         tmp_path,
         prompt="Never print the phrase Free usage exceeded. Write $ROUTINE_REPORT.",
@@ -1057,7 +1033,7 @@ def test_marker_in_own_prompt_is_skipped(
 def test_custom_failure_markers_override_defaults(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("herdr_routines.runner.PROMPT_RETRY_DELAYS_S", ())
+    monkeypatch.setattr("herdr_routines.agent_run.PROMPT_RETRY_DELAYS_S", ())
     job = make_job(tmp_path, failure_markers=("Out of credits",))
     client = QuotaWedgeClient(
         visible_screen="Free usage exceeded\nOut of credits — retrying"
@@ -1072,7 +1048,7 @@ def test_explicit_empty_failure_markers_disable_scanning(
 ) -> None:
     """An explicit empty list is valid config meaning 'scan nothing' — it must NOT fall back
     to the defaults via falsy-`or` (found by the muse review on this very PR)."""
-    monkeypatch.setattr("herdr_routines.runner.PROMPT_RETRY_DELAYS_S", ())
+    monkeypatch.setattr("herdr_routines.agent_run.PROMPT_RETRY_DELAYS_S", ())
     job = make_job(tmp_path, failure_markers=())
     client = QuotaWedgeClient(visible_screen="Free usage exceeded")
     outcome = execute_run(job, client, run_id="a-empty")  # type: ignore[arg-type]
@@ -1082,7 +1058,7 @@ def test_explicit_empty_failure_markers_disable_scanning(
 def test_agent_not_interactive_reaps_pane(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("herdr_routines.runner.READY_POLL_INTERVAL_S", 0.0)
+    monkeypatch.setattr("herdr_routines.agent_run.READY_POLL_INTERVAL_S", 0.0)
     job = make_job(tmp_path, start_timeout_ms=50)
     client = ScriptedClient(interactive_ready=False, visible_screen="partial boot")
     outcome = execute_run(job, client, run_id="a-unready")  # type: ignore[arg-type]
@@ -1177,7 +1153,7 @@ def test_failed_pane_close_never_breaks_execute_run(
 ) -> None:
     """A pane_close failure at reap time degrades to today's behavior (warning + leftover
     pane), never to a crash — execute_run's never-raises contract (§5)."""
-    monkeypatch.setattr("herdr_routines.runner.PROMPT_RETRY_DELAYS_S", ())
+    monkeypatch.setattr("herdr_routines.agent_run.PROMPT_RETRY_DELAYS_S", ())
 
     class UnreapableWedge(QuotaWedgeClient):
         def pane_close(self, pane_id):
@@ -1492,9 +1468,11 @@ def test_watchdog_kill_never_retries_prompt(
     """Criterion 7: the double-prompt invariant — a watchdog-triggered termination is never
     retried via PROMPT_RETRY_DELAYS_S / _is_retryable_prompt_error. One delivery, no
     retry-delay sleeps, one terminal record."""
-    monkeypatch.setattr("herdr_routines.runner.PROMPT_RETRY_DELAYS_S", (5.0, 15.0))
+    monkeypatch.setattr("herdr_routines.agent_run.PROMPT_RETRY_DELAYS_S", (5.0, 15.0))
     sleeps: list[float] = []
-    monkeypatch.setattr("herdr_routines.runner.time.sleep", lambda s: sleeps.append(s))
+    monkeypatch.setattr(
+        "herdr_routines.agent_run.time.sleep", lambda s: sleeps.append(s)
+    )
     client = WatchdogClient(
         polls=(QUOTA_SCREEN, QUOTA_SCREEN),
         settle_status=None,
@@ -1559,7 +1537,7 @@ def test_execute_run_keeps_underlying_reason_when_disk_not_full(
         "herdr_routines.runner._best_effort_tmp_diagnosis",
         lambda *_a, **_k: {"tmp_full": False, "df_tmp": "10%", "du_tmp": ""},
     )
-    monkeypatch.setattr("herdr_routines.runner.READY_POLL_INTERVAL_S", 0.0)
+    monkeypatch.setattr("herdr_routines.agent_run.READY_POLL_INTERVAL_S", 0.0)
     job = make_job(tmp_path, start_timeout_ms=50)
     client = ScriptedClient(raise_on="agent_interactive_ready")
     outcome = execute_run(job, client, run_id="a-run-038c")  # type: ignore[arg-type]
@@ -1598,7 +1576,9 @@ def test_blocked_prompt_excerpt_is_truncated_and_best_effort() -> None:
     """AC 5: Prompt excerpt extraction is truncated (<=300 chars), agent-agnostic,
     and never fails the run — an empty or unparseable tail still produces a valid
     excerpt."""
-    from herdr_routines.runner import extract_prompt_excerpt
+    from herdr_routines.agent_run import (
+        extract_prompt_excerpt,
+    )
 
     # Empty tail
     assert extract_prompt_excerpt("") == ""
@@ -2179,7 +2159,9 @@ ZEN_DAILY_SCREEN = "quota_zen_daily_free_messages_blocked"
 def test_effective_failure_markers_contract() -> None:
     """None means "use the defaults"; an explicit empty tuple means "scan nothing" and must
     stay empty (the documented opt-out); a custom tuple passes through untouched."""
-    from herdr_routines.runner import effective_failure_markers
+    from herdr_routines.agent_run import (
+        effective_failure_markers,
+    )
 
     assert effective_failure_markers(None) == DEFAULT_FAILURE_MARKERS
     assert effective_failure_markers(()) == ()
@@ -2190,23 +2172,25 @@ def test_effective_failure_markers_contract() -> None:
 def test_failure_markers_have_one_source_of_truth(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Every dispatch path resolves its markers through runner.effective_failure_markers:
+    """Every dispatch path resolves its markers through agent_run.effective_failure_markers:
     no hardcoded marker tuple and no `job.failure_markers or ...` fallback survive in src/,
     and an explicit empty tuple reaches the call sites unchanged instead of silently
     re-enabling the defaults."""
     from herdr_routines import pipeline_flow
+    from herdr_routines.agent_run import (
+        effective_failure_markers,
+    )
     from herdr_routines.dispatch_common import _run_agent_in_worktree
-    from herdr_routines.runner import effective_failure_markers
 
     call_sites = (
-        "runner.py",
+        "agent_run.py",
         "dispatch_common.py",
         "gated_base_flow.py",
         "gated_pr_flow.py",
         "gated_event_flow.py",
         "pipeline_flow.py",
     )
-    # The gated flows prompt through `runner.prompt_agent`, which resolves the markers for
+    # The gated flows prompt through `agent_run.prompt_agent`, which resolves the markers for
     # them (issue 105).
     delegating = {"gated_base_flow.py", "gated_pr_flow.py", "gated_event_flow.py"}
     helper_call = re.compile(r"effective_failure_markers\(\s*job\.failure_markers\s*\)")
@@ -2220,7 +2204,7 @@ def test_failure_markers_have_one_source_of_truth(
             f"{name} still has an `or` fallback"
         )
 
-    # The only bare marker literals in src/ are the two in runner.DEFAULT_FAILURE_MARKERS.
+    # The only bare marker literals in src/ are the two in agent_run.DEFAULT_FAILURE_MARKERS.
     # cli.py's --failure-marker help prose quotes the old wording inside a longer string,
     # which the AST scan below deliberately does not treat as a marker literal.
     for path in sorted(SRC_ROOT.glob("*.py")):
@@ -2232,7 +2216,7 @@ def test_failure_markers_have_one_source_of_truth(
             and isinstance(node.value, str)
             and node.value in MARKER_LITERALS
         )
-        if path.name == "runner.py":
+        if path.name == "agent_run.py":
             assert bare == sorted(MARKER_LITERALS)
         else:
             assert bare == [], f"hardcoded marker literal(s) in {path.name}: {bare}"
@@ -2263,7 +2247,7 @@ def test_failure_markers_have_one_source_of_truth(
         return "idle"
 
     monkeypatch.setattr(
-        "herdr_routines.runner._prompt_with_watchdog", fake_prompt_with_watchdog
+        "herdr_routines.agent_run._prompt_with_watchdog", fake_prompt_with_watchdog
     )
     _run_agent_in_worktree(
         make_job(tmp_path, failure_markers=None),
