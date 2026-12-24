@@ -13,7 +13,7 @@ import sys
 import time
 from collections.abc import Callable
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -26,6 +26,7 @@ from herdr_routines.runner import RunOutcome
 from herdr_routines.tick import TickOutcome
 from tests.dispatch_modules import patch_dispatch
 from tests.test_review_scan import ReviewGh, _pr
+from tests.test_scheduled import event_job_yaml
 
 
 def make_job(tmp_path: Path, timeout_ms: int, name: str = "a") -> Job:
@@ -1524,3 +1525,94 @@ def test_validate_warns_inherited_verify_on_non_routine_kind(
     assert "a: inherits verify" not in err
     # `kind: review` fixes its own gate, so the default is overridden, not warned about.
     assert "r: inherits verify" not in err
+
+
+# -- status agrees with the tick (issue 108) ---------------------------------------------
+
+
+def _status_line(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    *,
+    job_yaml: str,
+    started_ago: timedelta,
+    running: bool = False,
+) -> str:
+    """`status` output for one job registered before an occurrence `started_ago`, with a
+    run in flight from that occurrence when `running`. `job_yaml` holds `{cron}`, filled
+    with the daily cron that fired then."""
+    occurrence = (datetime.now(UTC) - started_ago).replace(second=0, microsecond=0)
+    config_path = tmp_path / "jobs.yaml"
+    config_path.write_text(
+        "version: 1\njobs:\n"
+        + job_yaml.replace("{cron}", f"{occurrence.minute} {occurrence.hour} * * *")
+    )
+    history_path = tmp_path / "state" / "history.jsonl"
+    registered = occurrence - timedelta(hours=1)
+    append(history_path, HistoryRecord(ts=registered, job="job", state="registered"))
+    if running:
+        append(
+            history_path,
+            HistoryRecord(ts=occurrence, job="job", state="running", run_id="job-1"),
+        )
+
+    assert cli.main(["--config", str(config_path), "status"]) == 0
+
+    return capsys.readouterr().out.strip()
+
+
+def test_status_shows_no_schedule_for_an_event_job(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    line = _status_line(
+        tmp_path,
+        capsys,
+        job_yaml=event_job_yaml("job", "{cron}", tmp_path),
+        started_ago=timedelta(minutes=5),
+    )
+
+    assert line == "job: last=never run; no schedule"
+
+
+def test_status_shows_a_pipeline_in_flight_as_running(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    line = _status_line(
+        tmp_path,
+        capsys,
+        job_yaml=(
+            "  - name: job\n"
+            "    kind: pipeline\n"
+            "    cron: '{cron}'\n"
+            f"    repo: {tmp_path}\n"
+            "    prompt_file: docs/pipeline/orchestrator-prompt.md\n"
+            "    deadline_ms: 25200000\n"
+        ),
+        started_ago=timedelta(hours=5),
+        running=True,
+    )
+
+    assert line == "job: last=never run; running"
+
+
+def test_status_keeps_due_now_for_a_routine_with_an_event_trigger(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    line = _status_line(
+        tmp_path,
+        capsys,
+        job_yaml=(
+            "  - name: job\n"
+            f"    repo: {tmp_path}\n"
+            "    trigger:\n"
+            "      cron: '{cron}'\n"
+            "      event:\n"
+            "        github_event:\n"
+            "          query: prs:labels\n"
+            "          repo: owner/repo\n"
+            "          match: {label: ship-it}\n"
+        ),
+        started_ago=timedelta(minutes=5),
+    )
+
+    assert line == "job: last=never run; due now"

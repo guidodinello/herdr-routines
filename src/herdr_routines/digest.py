@@ -32,9 +32,11 @@ from herdr_routines.history import (
     is_currently_running,
     last_scheduled_terminal_run,
     last_terminal_run,
+    read_job,
 )
 from herdr_routines.host_drift import DriftFinding, format_findings
 from herdr_routines.schedule import occurrences_since
+from herdr_routines.scheduled import effective_cron, run_limit_ms
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,17 +48,39 @@ class DigestRow:
     enabled: bool = True
 
 
-def _report_path_for(record: HistoryRecord, reports_dir: Path) -> Path | None:
-    """The report file `runner.execute_run` writes for this run, if it still exists.
+def _recorded_report(record: HistoryRecord) -> Path | None:
+    """The report `record` names, if it still exists. Pipeline records use `report`, the
+    others `report_path`, and an audit record can name a file that was never written."""
+    extra = record.extra or {}
+    for key in ("report", "report_path"):
+        value = extra.get(key)
+        if isinstance(value, str) and value and (path := Path(value)).exists():
+            return path
+    return None
 
-    Report files live at `reports_dir / f"{run_id}.md"` (runner.default_reports_dir).
-    A record with no run_id (shouldn't happen for a terminal state, but history is an
-    append-only log we don't fully control) has no report to link.
+
+def _report_path_for(
+    record: HistoryRecord, history_path: Path, reports_dir: Path
+) -> Path | None:
+    """The report of the run `record` belongs to, if the file still exists.
+
+    The path on the record wins. A record without one (older rows, PR-gate and
+    multi-target aggregates) is looked up by the run's file names. The run's other records
+    come last, for an event run, which writes one report per event and no aggregate: after
+    the names, so a multi-target row links its aggregate and not one target's report.
     """
+    if path := _recorded_report(record):
+        return path
     if record.run_id is None:
         return None
-    path = reports_dir / f"{record.run_id}.md"
-    return path if path.exists() else None
+    for name in (f"{record.run_id}.md", f"review-{record.run_id}.md"):
+        path = reports_dir / name
+        if path.exists():
+            return path
+    for other in reversed(read_job(history_path, record.job)):
+        if other.run_id == record.run_id and (path := _recorded_report(other)):
+            return path
+    return None
 
 
 def build_digest(
@@ -79,7 +103,9 @@ def build_digest(
             name=job.name,
             state=record.state if record else None,
             ts=record.ts if record else None,
-            report_path=_report_path_for(record, reports_dir) if record else None,
+            report_path=_report_path_for(record, history_path, reports_dir)
+            if record
+            else None,
             enabled=job.enabled,
         )
         if not job.enabled and not include_disabled:
@@ -107,8 +133,9 @@ def missed_runs(
     One alert per job, in config order, naming the single most recent expected occurrence
     (not one per occurrence). Disabled jobs are skipped: they are issue 046's territory and
     never alert here, regardless of `--include-disabled` (which only affects the per-job
-    rows). Jobs without a cron trigger (event/request-only) have no schedule to miss, and a
-    job with a live run in flight is the opposite of missed.
+    rows). Jobs the tick runs on no cron (`scheduled.effective_cron`) have no schedule to
+    miss, and a job with a run in flight, within `scheduled.run_limit_ms`, is the opposite
+    of missed.
 
     The window starts at the last *scheduled* terminal run, so a manual/event/request run
     can neither satisfy nor shift it (issues 074/075); for a seen-but-never-run job it
@@ -122,10 +149,11 @@ def missed_runs(
     """
     missed: list[MissedRow] = []
     for job in config.jobs:
-        if not job.enabled or job.cron is None:
+        cron = effective_cron(job)
+        if not job.enabled or cron is None:
             continue
         if is_currently_running(
-            history_path, job.name, timeout_ms=job.timeout_ms, now=now
+            history_path, job.name, timeout_ms=run_limit_ms(job), now=now
         ):
             continue
 
@@ -136,7 +164,7 @@ def missed_runs(
         if since is None:
             continue
 
-        occurrences = occurrences_since(job.cron, job.timezone, since, now)
+        occurrences = occurrences_since(cron, job.timezone, since, now)
         if not occurrences:
             continue
         expected = occurrences[-1]
