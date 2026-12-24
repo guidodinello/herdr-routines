@@ -5,7 +5,6 @@ Split out of `tick.py` (issue 060).
 """
 
 import subprocess
-from collections.abc import Callable
 from datetime import datetime
 from functools import partial
 from pathlib import Path
@@ -43,6 +42,7 @@ from herdr_routines.dispatch_common import (
     _notify_gate,
     _quota_verdict,
     _run_fix_worker,
+    _VerifyWorker,
     _WorkerFailed,
     _WorkerResult,
     _WorkerSettled,
@@ -727,7 +727,7 @@ def _dispatch_event_worker(
     gh: GhClient,
     match_author: str | None,
     trusted_review_authors: tuple[str, ...],
-    verify_worker: Callable[..., tuple[verify.VerifyResult, ...]] | None = None,
+    verify_worker: _VerifyWorker | None = None,
 ) -> _WorkerResult:
     """Dispatch one fix worker for a new GitHub event. Mirrors `_dispatch_fix_worker`
     but seeds `build_event_fix_prompt` from the event payload instead of PR CI/threads.

@@ -6,12 +6,12 @@ Split out of `tick.py` (issue 060).
 
 import re
 import subprocess
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from functools import partial
 from pathlib import Path
-from typing import Final, Literal, assert_never
+from typing import Final, Literal, Protocol, assert_never
 
 from logger import get_logger
 
@@ -111,6 +111,14 @@ def _quota_verdict(
 _WorkerResult = _WorkerFailed | _WorkerSettled
 
 
+class _VerifyWorker(Protocol):
+    """The settle gates of one dispatched fix worker."""
+
+    def __call__(
+        self, *, worker: _WorkerSettled
+    ) -> tuple[verify.VerifyResult, ...]: ...
+
+
 # The reason recorded for an agent with no settled run to verify, by how it ended.
 _WORKER_FAILED_REASONS: Final[Mapping[AgentEndKind, WorkerFailedReason]] = {
     "no_pane": "agent_start_failed",
@@ -162,12 +170,12 @@ def _run_fix_worker(
     task: AgentTask,
     *,
     wt_path: Path,
-    verify_worker: Callable[..., tuple[verify.VerifyResult, ...]] | None,
+    verify_worker: _VerifyWorker | None,
     dispatch_head_sha: str | None = None,
 ) -> _WorkerResult:
     """Run one PR or event fix worker, and a second on `fallback_model` if it met the
-    quota wall. `verify_worker(worker=...)` runs the settle gates: a worker that finished
-    with the wall on its screen and passes them all has done the work."""
+    quota wall. A worker that finished with the wall on its screen and passes every gate of
+    `verify_worker` has done the work."""
     result = partial(
         _worker_result,
         report_path=task.proof_path,

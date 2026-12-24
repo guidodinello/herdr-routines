@@ -5,7 +5,6 @@ Split out of `tick.py` (issue 060).
 """
 
 import subprocess
-from collections.abc import Callable
 from datetime import datetime
 from functools import partial
 from pathlib import Path
@@ -40,6 +39,7 @@ from herdr_routines.dispatch_common import (
     _pr_worker_is_live,
     _quota_verdict,
     _run_fix_worker,
+    _VerifyWorker,
     _WorkerFailed,
     _WorkerResult,
     _WorkerSettled,
@@ -561,7 +561,7 @@ def _dispatch_fix_worker(
     client: HerdrClient,
     failing_checks: str,
     thread_bodies: str,
-    verify_worker: Callable[..., tuple[verify.VerifyResult, ...]] | None = None,
+    verify_worker: _VerifyWorker | None = None,
 ) -> _WorkerResult:
     """Dispatch a single fix worker for a PR. Uses git worktree add to checkout
     the PR head branch directly (review finding B), not build_branch_name which
