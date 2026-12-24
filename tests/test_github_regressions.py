@@ -270,3 +270,58 @@ def test_a_full_list_of_open_prs_is_warned_about_once(
     assert len(warnings) == 1
     assert "100" in warnings[0]
     assert "open PRs" in warnings[0]
+
+
+def _wire_issue(number: int) -> dict[str, object]:
+    return {
+        "number": number,
+        "title": f"Issue {number}",
+        "author": {"__typename": "User", "login": "testuser"},
+        "labels": {"nodes": []},
+    }
+
+
+def _newest_first(*numbers: int) -> list[dict[str, object]]:
+    return [_wire_issue(n) for n in sorted(numbers, reverse=True)]
+
+
+def test_an_old_issue_that_slides_into_the_window_is_not_news(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The read returns the newest 50 open issues, so closing one of them brings an
+    older one, never seen, into the answer."""
+    window = range(11, 61)
+    wire = GhWire(issues=_newest_first(*window)).install(monkeypatch)
+    job = _issue_job(_init_repo(tmp_path))
+    client = RecordingHerdrClient()
+    tick = _event_ticks(job, tmp_path, monkeypatch, RealGhClient(), client)  # type: ignore[arg-type]
+    tick(1)
+
+    still_open = [n for n in window if n != 40]
+    wire.issues = _newest_first(10, *still_open)
+    tick(2)
+
+    assert _dispatched_numbers(client) == []
+
+    wire.issues = _newest_first(61, *still_open)
+    tick(3)
+
+    assert _dispatched_numbers(client) == [61]
+
+
+def test_a_new_issue_left_over_the_cap_is_not_taken_for_backlog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only the newer of two new issues fits the first tick. The older one is older than
+    everything seen, yet it was opened after the baseline."""
+    wire = GhWire().install(monkeypatch)
+    job = replace(_issue_job(_init_repo(tmp_path)), max_workers_per_tick=1)
+    client = RecordingHerdrClient()
+    tick = _event_ticks(job, tmp_path, monkeypatch, RealGhClient(), client)  # type: ignore[arg-type]
+    tick(1)
+
+    wire.issues = _newest_first(10, 11)
+    tick(2)
+    tick(3)
+
+    assert _dispatched_numbers(client) == [11, 10]

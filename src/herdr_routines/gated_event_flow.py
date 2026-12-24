@@ -89,6 +89,36 @@ def _last_seen_event_ids(history_path: Path, job_name: str) -> list[str] | None:
     return None
 
 
+def _backlog_ids(
+    events: list[GithubEvent], seen: set[str], history_path: Path, job_name: str
+) -> set[str]:
+    """The polled issues that are old backlog, not news.
+
+    The read returns only the newest open issues, so closing one brings an older one,
+    never seen, into the answer. It is backlog when it is older than every seen issue
+    still there, and no newer than the newest one the baseline adopted. The second half
+    keeps an issue opened since then, and left over by the worker cap or a failed
+    worker, from being taken for backlog: issue numbers only grow."""
+    oldest_seen = min((e.number for e in events if e.event_id in seen), default=0)
+    newest_adopted = 0
+    for record in reversed(read_job(history_path, job_name)):
+        extra = record.extra
+        if extra and extra.get("gate") == "baseline":
+            ids = extra.get("last_seen_event_ids")
+            numbers = [
+                int(i.rsplit("-", 1)[1])
+                for i in (ids if isinstance(ids, list) else [])
+                if isinstance(i, str)
+            ]
+            newest_adopted = max(numbers, default=0)
+            break
+    return {
+        e.event_id
+        for e in events
+        if e.number < oldest_seen and e.number <= newest_adopted
+    }
+
+
 def _previous_poll_failed(history_path: Path, job_name: str) -> bool:
     """Whether the job's last poll failed, so an outage pages once (the rule of
     `tick._poll_event_trigger`). A poll that answered leaves a watermark; only the three
@@ -289,6 +319,9 @@ def _process_event_target(
         return f"{job.name}: done (baseline, {len(events)} open issues adopted)", False
 
     seen = set(last_seen or [])
+    if check.query == "issues:opened":
+        backlog = _backlog_ids(events, seen, history_path, job.name)
+        seen |= backlog
     new_events = [e for e in events if e.event_id not in seen]
     # The watermark is the polled events that need nothing more: already seen, or
     # handled this tick (worker done, or budget exhausted). An over-cap event or one

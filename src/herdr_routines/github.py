@@ -256,7 +256,7 @@ class GhClient(Protocol):
         ...
 
     def open_issues(self, *, owner: str, repo: str) -> tuple[Issue, ...]:
-        """At most `OPEN_ISSUES_LIMIT` open issues."""
+        """The newest `OPEN_ISSUES_LIMIT` open issues, newest first."""
         ...
 
     def pull_request(
@@ -536,7 +536,8 @@ class RealGhClient:
     def open_issues(self, *, owner: str, repo: str) -> tuple[Issue, ...]:
         data = self._graphql(
             _OPEN_ISSUES_QUERY,
-            searchQuery=f"repo:{owner}/{repo} is:issue is:open",
+            # Newest first, which the `issues:opened` backlog rule relies on.
+            searchQuery=f"repo:{owner}/{repo} is:issue is:open sort:created-desc",
         )
         nodes = _nodes(data.get("search"), "search")
         _warn_if_full(len(nodes), OPEN_ISSUES_LIMIT, "open issues", f"{owner}/{repo}")

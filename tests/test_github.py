@@ -269,7 +269,7 @@ def test_open_issues(monkeypatch: pytest.MonkeyPatch) -> None:
 
     assert (issue.number, issue.author, issue.labels) == (4, "me", ("bug",))
     assert issue.title.text_from(TRUSTED) == "It breaks"
-    assert "searchQuery=repo:o/r is:issue is:open" in gh.argvs[0]
+    assert "searchQuery=repo:o/r is:issue is:open sort:created-desc" in gh.argvs[0]
 
 
 @pytest.mark.parametrize("reply", [{}, _graphql(), _graphql(search={})])
