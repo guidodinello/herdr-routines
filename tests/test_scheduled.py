@@ -3,6 +3,7 @@ show every jobs.yaml job with its next-fire time (reusing schedule.py's croniter
 enumeration) and must surface disabled jobs marked DISABLED rather than omitting them — the
 concrete `herdr-pr-review` disable case from the spec."""
 
+import json
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -257,3 +258,84 @@ def test_enabled_column_uses_one_register(
     out = capsys.readouterr().out
     assert "ENABLED" in _job_line(out, "nightly")
     assert "yes" not in out
+
+
+# --- issue 108: an event job has no schedule ---------------------------------------------
+
+
+def event_job_yaml(name: str, cron: str, repo: Path) -> str:
+    """A gated job whose only check is `github_event`: the tick polls it every tick and
+    ignores its cron (issue 077)."""
+    return (
+        f"  - name: {name}\n"
+        f"    cron: '{cron}'\n"
+        f"    repo: {repo}\n"
+        "    kind: gated\n"
+        "    checks:\n"
+        "      - github_event:\n"
+        "          query: prs:labels\n"
+        "          repo: owner/repo\n"
+        "          match: {label: ready-for-agent}\n"
+    )
+
+
+def test_scheduled_shows_no_schedule_for_an_event_job(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from herdr_routines import cli
+
+    make_state_dir(tmp_path, monkeypatch)
+    config_path = tmp_path / "jobs.yaml"
+    config_path.write_text(
+        "version: 1\njobs:\n" + event_job_yaml("on-label", "*/10 * * * *", tmp_path)
+    )
+
+    assert cli.main(["--config", str(config_path), "scheduled"]) == 0
+    line = _job_line(capsys.readouterr().out, "on-label")
+    assert line.split() == ["on-label", "ENABLED", "-", "UTC", "-", "never", "run"]
+
+    assert cli.main(["--config", str(config_path), "scheduled", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == [
+        {
+            "name": "on-label",
+            "enabled": True,
+            "cron": None,
+            "timezone": "UTC",
+            "next_fire": None,
+            "last_state": None,
+            "last_run_at": None,
+        }
+    ]
+
+
+def test_scheduled_keeps_the_cron_of_a_routine_with_an_event_trigger(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Only the migrated gated form drops the cron path: this job fires on both."""
+    from herdr_routines import cli
+
+    make_state_dir(tmp_path, monkeypatch)
+    config_path = tmp_path / "jobs.yaml"
+    config_path.write_text(
+        "version: 1\n"
+        "jobs:\n"
+        "  - name: both\n"
+        f"    repo: {tmp_path}\n"
+        "    trigger:\n"
+        "      cron: '0 3 * * *'\n"
+        "      event:\n"
+        "        github_event:\n"
+        "          query: prs:labels\n"
+        "          repo: owner/repo\n"
+        "          match: {label: ship-it}\n"
+    )
+
+    assert cli.main(["--config", str(config_path), "scheduled"]) == 0
+
+    line = _job_line(capsys.readouterr().out, "both")
+    assert "0 3 * * *" in line
+    assert "03:00 UTC" in line

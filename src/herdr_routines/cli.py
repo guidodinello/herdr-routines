@@ -54,6 +54,7 @@ from herdr_routines.history import (
     HistoryExtra,
     default_history_path,
     first_seen_at,
+    is_currently_running,
     last_scheduled_terminal_run,
     last_terminal_run,
     read_job,
@@ -108,7 +109,12 @@ from herdr_routines.runner import (
     make_run_id,
 )
 from herdr_routines.schedule import Decision, decide
-from herdr_routines.scheduled import build_scheduled_rows, render_scheduled
+from herdr_routines.scheduled import (
+    build_scheduled_rows,
+    effective_cron,
+    render_scheduled,
+    run_limit_ms,
+)
 from herdr_routines.self_update import default_state_path, run_self_update
 from herdr_routines.table import render_table
 from herdr_routines.telegram_spawn import (
@@ -792,12 +798,18 @@ def _cmd_status(args: argparse.Namespace) -> int:
         last = last_terminal_run(history_path, job.name)
         last_desc = f"{last.state} at {last.ts.isoformat()}" if last else "never run"
         enabled_desc = "" if job.enabled else " [disabled]"
-        if job.cron is None:
-            # Event / request only (issue 075): nothing for the schedule to decide.
+        if is_currently_running(
+            history_path, job.name, timeout_ms=run_limit_ms(job), now=now
+        ):
+            print(f"{job.name}{enabled_desc}: last={last_desc}; running")
+            continue
+        cron = effective_cron(job)
+        if cron is None:
+            # Event / request only (issues 075, 077): nothing for the schedule to decide.
             print(f"{job.name}{enabled_desc}: last={last_desc}; no schedule")
             continue
         result = decide(
-            cron=job.cron,
+            cron=cron,
             timezone=job.timezone,
             catch_up_minutes=job.catch_up_minutes,
             now=now,
@@ -1510,7 +1522,7 @@ def _render_prune_result(result: PruneResult, *, would_be: bool, what: str) -> N
     remove_label = "would remove" if would_be else "removed"
     rows = [[remove_label, str(p)] for p in result.removed]
     rows += [["keep (fresh)", str(p)] for p in result.kept_fresh]
-    rows += [["protected (in-flight pipeline run)", str(p)] for p in result.protected]
+    rows += [["protected (pipeline run)", str(p)] for p in result.protected]
     if rows:
         print(render_table(["ACTION", "PATH"], rows))
     else:

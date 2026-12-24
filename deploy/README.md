@@ -198,8 +198,8 @@ running when the tick timer is stopped or wedged.
 **Note on state-dir retention (issue 021):** nothing is collected unless you ask.
 `history.jsonl` rotation is opt-in via the `retention:` block (a rename at the end of
 every tick — it can never lose a record); reports and rolled history are only deleted by
-`herdr-routines prune`, which requires `--yes` and spares anything belonging to an
-in-flight pipeline run. Copy [`jobs.d/retention.yaml`](jobs.d/retention.yaml) or the
+`herdr-routines prune`, which requires `--yes` and spares anything belonging to a
+pipeline run whose worktree still exists. Copy [`jobs.d/retention.yaml`](jobs.d/retention.yaml) or the
 commented block in [`jobs.example.yaml`](jobs.example.yaml) to set thresholds, and put
 `prune` on a timer only once you have read its `--dry-run` output — see
 [`../docs/plan-v1.md`](../docs/plan-v1.md#retention).

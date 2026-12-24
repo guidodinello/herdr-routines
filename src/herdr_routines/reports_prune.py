@@ -14,8 +14,8 @@ recursion), per-entry `try/except OSError` so one unreadable entry never aborts 
 symlinks skipped, and a `PruneResult` counter returned for the caller to render.
 
 Not `gc.py` (pure git, 800+ lines of branch collection) and not `tmp_hygiene.py` (/tmp
-leaks only): this is state-dir retention with a different safety predicate — an in-flight
-pipeline run's files are protected regardless of age.
+leaks only): this is state-dir retention with a different safety predicate — the files of
+a pipeline run whose worktree still exists are protected regardless of age.
 """
 
 import time
@@ -25,7 +25,10 @@ from pathlib import Path
 from logger import get_logger
 
 from herdr_routines.history import rolled_history_paths
-from herdr_routines.ps import default_scan_dirs, scan_pipeline_runs
+from herdr_routines.pipeline_watchdog import (
+    default_worktrees_root,
+    pipeline_run_ids_with_state,
+)
 
 log = get_logger(__name__)
 
@@ -65,38 +68,23 @@ class PruneResult:
         return len(self.errors)
 
 
-def protected_paths(reports_dirs: list[Path] | None = None) -> set[Path]:
-    """Every path in the state dir that belongs to an **in-flight** pipeline run and must
-    therefore survive a prune regardless of age.
+def protected_paths(reports_dir: Path) -> set[Path]:
+    """Every entry of *reports_dir* named after a pipeline run whose worktree still holds a
+    `state.json`, which must survive a prune regardless of age.
 
-    The predicate is reused, not reinvented: `ps.scan_pipeline_runs` finds each run's
-    `state.json` and `PipelineRun.in_progress` is exactly "its final report has not been
-    written yet". Pruning such a run's `state.json` would make `ps` drop the row entirely
-    and let `pick_feature` re-pick the same issue; pruning a report a run still needs
-    would make `pipeline_watchdog._has_terminal_report` disagree with reality the same way.
-    So: protect the `state.json`, the report path `ps` resolved, and both documented report
-    naming conventions (`pipeline-<run_id>.md` from design.md, `<run_id>.md` from
-    orchestrator-prompt.md) beside the state file and beside its parent — the same two
-    locations `ps._resolve_report_path` and `pipeline_watchdog._candidate_report_paths`
-    check. Paths that don't exist are harmless; the sweep only consults them for entries
-    it actually found.
+    Finished runs are included on purpose: with the report gone and the worktree still
+    there, `find_inflight_runs` reads the run as unfinished, and the watchdog acts on it
+    again and writes a false "failed" report. An unfinished run keeps its `state.json`,
+    review file and logs outside this dir, so what it has here is all covered.
 
-    A *finished* run's report is deliberately not protected: keeping those is what would
-    make the reports dir grow without bound, which is the whole point of the command.
+    An error while looking propagates, so the prune deletes nothing.
     """
-    runs = scan_pipeline_runs(
-        default_scan_dirs() if reports_dirs is None else reports_dirs
-    )
-    protected: set[Path] = set()
-    for run in runs.values():
-        if not run.in_progress:
-            continue
-        protected.add(run.state_path)
-        protected.add(run.report_path)
-        for base in (run.state_path.parent, run.state_path.parent.parent):
-            protected.add(base / f"pipeline-{run.run_id}.md")
-            protected.add(base / f"{run.run_id}.md")
-    return protected
+    run_ids = pipeline_run_ids_with_state(default_worktrees_root())
+    return {
+        entry
+        for entry in reports_dir.iterdir()
+        if any(run_id in entry.name.lower() for run_id in run_ids)
+    }
 
 
 def prune_reports(
@@ -109,10 +97,10 @@ def prune_reports(
     """Delete entries in *reports_dir* whose mtime is older than *older_than_days*.
 
     Covers the whole flat set the state dir accumulates: `{run_id}.md` per run,
-    `{run_id}.tail.txt` per failure, `auto-fix-*.md` gate/worker reports, and `state.json`
-    per pipeline run. Top level only — nothing here recurses, so a subdirectory is skipped
-    rather than descended into (the reports dir is flat by construction; a stray directory
-    is left for a human to look at).
+    `{run_id}.tail.txt` per failure, and `auto-fix-*.md` gate/worker reports. Top level
+    only — nothing here recurses, so a subdirectory is skipped rather than descended into
+    (the reports dir is flat by construction; a stray directory is left for a human to look
+    at).
 
     A missing reports dir is not an error: a host that has never run anything has nothing
     to prune, and `prune` must stay usable there.
@@ -120,9 +108,7 @@ def prune_reports(
     if not reports_dir.is_dir():
         return PruneResult()
     if protected is None:
-        # The same two locations `ps` scans, so a state.json dropped either in the reports
-        # dir or beside history.jsonl still protects its run.
-        protected = protected_paths([reports_dir, reports_dir.parent])
+        protected = protected_paths(reports_dir)
     return _sweep(
         sorted(reports_dir.iterdir()),
         older_than_days=older_than_days,

@@ -55,7 +55,7 @@ the split is the safety argument:
   so it is safe to run unattended. `history.jsonl` becomes `history-<UTC ts>.jsonl` and every
   reader keeps working across rolls.
 - **Deletion** is explicit only: `prune` refuses without `--yes`, exactly like `gc --delete`.
-  Reports belonging to an in-flight pipeline run are protected regardless of age.
+  A pipeline run's reports are protected regardless of age while its worktree exists.
 
 ```sh
 uv run herdr-routines prune reports --dry-run   # list what is collectable, delete nothing

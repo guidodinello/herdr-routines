@@ -75,9 +75,9 @@ from herdr_routines.pipeline_flow import (
     _classify_pipeline_outcome,
     _launch_pipeline_run,
     _open_pipeline_run,
-    _pipeline_host_rebooted_mid_run,
     _pipeline_run_is_live,
     _pipeline_stage_independence_issue,
+    _waiting_for_watchdog_after_reboot,
     pipeline_report_path,
 )
 from herdr_routines.pipeline_watchdog import (
@@ -91,6 +91,7 @@ from herdr_routines.repos import (
 )
 from herdr_routines.retry import (
     RETRY_DROPPED_REASON,
+    dispatched_occurrence,
     pending_retry,
     retry_decision,
     retry_occurrence,
@@ -914,22 +915,34 @@ _SCHEDULABLE_TRIGGERS: Final = frozenset({TRIGGER_CRON, TRIGGER_EVENT})
 
 
 def _maybe_schedule_retry(job: Job, history_path: Path, occ: Occurrence) -> None:
+    """Write the marker for the next attempt if `occ` failed with a retryable reason.
+
+    The retry number comes from the occurrence, not from the failed record: only a routine
+    records it there, and on a gated record `attempt` counts fix attempts on a PR."""
     if job.retry_attempts <= 0 or job.retry_on is None:
         return
     trigger = occ.extra.get("trigger")
     if not isinstance(trigger, str) or trigger not in _SCHEDULABLE_TRIGGERS:
         return
     records = read_job(history_path, job.name)
-    failed = next((r for r in reversed(records) if r.state in TERMINAL_STATES), None)
-    if failed is None or failed.state != "failed" or failed.run_id is None:
+    # A `running` record on top means the run is still open (a pipeline launch), so an
+    # earlier failure is not this occurrence's.
+    failed = next(
+        (
+            r
+            for r in reversed(records)
+            if r.run_id is not None
+            and (r.state == "running" or r.state in TERMINAL_STATES)
+        ),
+        None,
+    )
+    if failed is None or failed.state != "failed":
         return
-    extra = failed.extra or {}
-    reason = extra.get("reason")
-    attempt = extra.get("attempt", 0)
+    reason = (failed.extra or {}).get("reason")
+    attempt = occ.extra.get("attempt", 0)
     if (
         not isinstance(reason, str)
         or reason not in job.retry_on
-        or not isinstance(attempt, int)
         or attempt >= job.retry_attempts
         or pending_retry(records) is not None
     ):
@@ -953,9 +966,19 @@ def _retry_pending_dispatch(
     if job.retry_attempts <= 0:
         return None
     pending = pending_retry(read_job(history_path, job.name))
-    if pending is None:
+    # A live agent is left to the caller's guard before anything is decided: its skip
+    # consumes the cron occurrence, which would otherwise look owed and drop the retry. The
+    # other kinds guard before reaching here; a pipeline guards after.
+    if pending is None or live_check(client, job):
         return None
-    decision = retry_decision(pending, cron=job.cron, timezone=job.timezone, now=now)
+    last = last_scheduled_terminal_run(history_path, job.name)
+    decision = retry_decision(
+        pending,
+        cron=job.cron,
+        timezone=job.timezone,
+        since=pending.failed_at if last is None else last.ts,
+        now=now,
+    )
     if decision == "wait":
         return f"{job.name}: retry pending", False
     if decision == "drop":
@@ -1479,7 +1502,9 @@ def _decide_pipeline_job(
             _maybe_schedule_retry(
                 job,
                 history_path,
-                Occurrence(open_run.run_id, HistoryExtra(trigger=TRIGGER_CRON)),
+                dispatched_occurrence(
+                    read_job(history_path, job.name), open_run.run_id
+                ),
             )
 
             # No run-level fallback_model relaunch, unlike the routine-job path: a quota
@@ -1501,37 +1526,16 @@ def _decide_pipeline_job(
         # window between systemd-run returning and the launcher script's `herdr agent
         # start` landing (workspace create + a settle sleep) looks identical from here —
         # a naive check would kill a perfectly healthy run's history record on the very
-        # next tick. Only a report (handled above), a host reboot (handled here), or a
-        # genuinely stale deadline (handled below) is allowed to close this run out.
-        if _pipeline_host_rebooted_mid_run(bare_run_id):
-            append(
-                history_path,
-                HistoryRecord.new(
-                    ts=now,
-                    job=job.name,
-                    state="failed",
-                    run_id=open_run.run_id,
-                    extra=HistoryExtra(
-                        reason="host_rebooted", pipeline_run_id=bare_run_id
-                    ),
-                ),
-            )
-            if _notify_gate(job, "failure"):
-                _notify(
-                    client,
-                    f"herdr-routines: {job.name} failed",
-                    body="host rebooted mid-run",
-                    sound="request",
-                )
-            return f"{job.name}: failed (host_rebooted)", True
-
+        # next tick. Only a report (handled above) or a genuinely stale deadline (handled
+        # below) is allowed to close this run out. After a reboot the watchdog decides
+        # (resume or report), so the deadline is held until it has had its chance.
         stale = find_stale_running(
             history_path,
             job.name,
             timeout_ms=(job.deadline_ms or 0) + PIPELINE_RECONCILE_GRACE_MS,
             now=now,
         )
-        if stale is None:
+        if stale is None or _waiting_for_watchdog_after_reboot(bare_run_id, now=now):
             return f"{job.name}: in flight ({open_run.run_id})", False
 
         append(

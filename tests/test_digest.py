@@ -2,15 +2,30 @@
 only, must show a never-run job rather than omitting it, and must show "no jobs" rather
 than crashing on an empty config."""
 
-from datetime import UTC, datetime
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
 from herdr_routines.cli import main
-from herdr_routines.config import load_config
+from herdr_routines.config import GateCheck, Job, RoutinesConfig, load_config
 from herdr_routines.digest import build_digest, digest_now, render_digest
-from herdr_routines.history import HistoryRecord, HistoryState, append
+from herdr_routines.history import (
+    STALE_MARGIN,
+    TERMINAL_STATES,
+    HistoryRecord,
+    HistoryState,
+    append,
+    read_job,
+)
+from herdr_routines.scheduled import run_limit_ms
+from herdr_routines.tick import run_tick
+from tests.dispatch_modules import patch_dispatch
+from tests.test_audit_dispatch import _job as _audit_job
+from tests.test_review_scan import _review_job
+from tests.test_scheduled import event_job_yaml
+from tests.test_tick import FakePipelineClient, make_job, make_pipeline_job
 
 
 def write_config(
@@ -617,3 +632,209 @@ def test_running_job_is_not_missed(tmp_path: Path) -> None:
     assert _missed_runs(config, history_path, now=now) == []
     text = digest_now(config, history_path, reports_dir, timezone="UTC", now=now)
     assert SECTION_HEADER not in text
+
+
+# --- issue 108: the digest answers like the tick ------------------------------------------
+
+_STARTED = datetime(2026, 9, 20, 3, 0, tzinfo=UTC)
+_DAILY_AT_START = "0 3 * * *"
+_HOUR_MS = 60 * 60 * 1000
+
+
+def _job_of_kind(tmp_path: Path, kind: str) -> Job:
+    """A daily job of `kind`. `catch_up_minutes=0` wherever it is free to set, so only the
+    run limit can keep a started run out of "missed runs"."""
+    match kind:
+        case "pipeline":
+            return make_pipeline_job(tmp_path, cron=_DAILY_AT_START)
+        case "audit":
+            return _audit_job(tmp_path, cron=_DAILY_AT_START, catch_up_minutes=0)
+        case "multi-target":
+            return _review_job(
+                tmp_path,
+                cron=_DAILY_AT_START,
+                catch_up_minutes=0,
+                timeout_ms=_HOUR_MS,
+            )
+    job = make_job(
+        tmp_path, cron=_DAILY_AT_START, catch_up_minutes=0, timeout_ms=_HOUR_MS
+    )
+    if kind == "routine":
+        return job
+    check = GateCheck(kind="command", command="true")
+    return replace(job, kind="gated", target="base", checks=(check,))
+
+
+@pytest.mark.parametrize("past_limit", [False, True], ids=["inside", "outside"])
+@pytest.mark.parametrize(
+    "kind", ["pipeline", "audit", "gated", "routine", "multi-target"]
+)
+def test_digest_uses_the_run_limit_of_the_tick(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, past_limit: bool
+) -> None:
+    """One minute inside the limit the run is neither missed nor closed; one minute past
+    it, the digest lists it and the tick closes it."""
+    # `/proc/stat` on a Linux host would date the seeded run before the last boot.
+    patch_dispatch(monkeypatch, "system_boot_epoch", lambda: None)
+    job = _job_of_kind(tmp_path, kind)
+    config = RoutinesConfig(jobs=(job,))
+    history_path = tmp_path / "state" / "history.jsonl"
+    run_id = f"{job.name}-20260920T030000Z"
+    registered = _STARTED - timedelta(hours=1)
+    append(history_path, HistoryRecord(ts=registered, job=job.name, state="registered"))
+    append(
+        history_path,
+        HistoryRecord(ts=_STARTED, job=job.name, state="running", run_id=run_id),
+    )
+    minute = timedelta(minutes=1)
+    limit = timedelta(milliseconds=run_limit_ms(job)) + STALE_MARGIN
+    now = _STARTED + limit + (minute if past_limit else -minute)
+
+    # The digest first: the tick writes records.
+    text = digest_now(
+        config, history_path, tmp_path / "reports", timezone="UTC", now=now
+    )
+    run_tick(config, history_path, client=FakePipelineClient(), now=now)  # type: ignore[arg-type]
+
+    closed = any(
+        r.run_id == run_id and r.state in TERMINAL_STATES
+        for r in read_job(history_path, job.name)
+    )
+    assert closed == past_limit
+    assert ("missed runs" in text) == past_limit
+
+
+def _digest_output(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], jobs_yaml: str
+) -> str:
+    config_path = tmp_path / "jobs.yaml"
+    config_path.write_text("version: 1\njobs:\n" + jobs_yaml)
+    assert main(["--config", str(config_path), "digest"]) == 0
+    return capsys.readouterr().out
+
+
+def _seed_registered_occurrence(
+    tmp_path: Path, job_name: str, *, hours_ago: int
+) -> tuple[datetime, str]:
+    """Register a job before an occurrence `hours_ago`; return that occurrence and the
+    daily cron that fired then."""
+    occurrence = (datetime.now(UTC) - timedelta(hours=hours_ago)).replace(
+        second=0, microsecond=0
+    )
+    append(
+        tmp_path / "state" / "history.jsonl",
+        HistoryRecord(
+            ts=occurrence - timedelta(hours=1), job=job_name, state="registered"
+        ),
+    )
+    return occurrence, f"{occurrence.minute} {occurrence.hour} * * *"
+
+
+def test_digest_does_not_list_a_pipeline_inside_its_deadline_as_missed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    started, cron = _seed_registered_occurrence(tmp_path, "nightly", hours_ago=5)
+    append(
+        tmp_path / "state" / "history.jsonl",
+        HistoryRecord(ts=started, job="nightly", state="running", run_id="nightly-1"),
+    )
+
+    out = _digest_output(
+        tmp_path,
+        capsys,
+        "  - name: nightly\n"
+        "    kind: pipeline\n"
+        f"    cron: '{cron}'\n"
+        f"    repo: {tmp_path}\n"
+        "    prompt_file: docs/pipeline/orchestrator-prompt.md\n"
+        "    deadline_ms: 25200000\n",
+    )
+
+    assert "missed runs" not in out
+
+
+def test_digest_does_not_list_an_event_job_as_missed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, cron = _seed_registered_occurrence(tmp_path, "on-label", hours_ago=5)
+
+    out = _digest_output(tmp_path, capsys, event_job_yaml("on-label", cron, tmp_path))
+
+    assert "on-label: never run" in out
+    assert "missed runs" not in out
+
+
+def test_digest_links_the_report_of_every_kind_of_run(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Each job's records are shaped as its flow appends them: the last one, the one the
+    digest shows, often carries no report path."""
+    history_path = tmp_path / "state" / "history.jsonl"
+    reports = tmp_path / "state" / "reports"
+    reports.mkdir(parents=True)
+    ts = datetime.now(UTC)
+
+    def record(job: str, state: HistoryState, **extra: object) -> None:
+        append(
+            history_path,
+            HistoryRecord(
+                ts=ts, job=job, state=state, run_id=f"{job}-1", extra=extra or None
+            ),
+        )
+
+    def report(name: str) -> str:
+        path = reports / name
+        path.write_text("# report\n")
+        return str(path)
+
+    pipeline = report("pipeline-20260920T020000Z.md")
+    record("pipeline", "running", report=pipeline)
+    record("pipeline", "done", report=pipeline)
+
+    rebooted = report("pipeline-20260921T020000Z.md")
+    record("rebooted", "running", report=rebooted)
+    record("rebooted", "failed", reason="host_rebooted")
+
+    record("multi", "running")
+    record("multi", "done", report_path=report("auto-review-multi-1-abc123.md"))
+    aggregate = report("review-multi-1.md")
+    record("multi", "done", dispatched=1)
+
+    record("event", "running")
+    event = report("auto-event-event-1-7.md")
+    record("event", "done", report_path=event)
+    record("event", "done", dispatched=1)
+
+    single = report("single-1.md")
+    record("single", "done", report=single)
+
+    old = report("old-1.md")
+    record("old", "done")
+
+    record("gone", "failed", report_path=str(reports / "gone-1.md"))
+
+    expected = {
+        "pipeline": pipeline,
+        "rebooted": rebooted,
+        "multi": aggregate,
+        "event": event,
+        "single": single,
+        "old": old,
+        "gone": None,
+    }
+    out = _digest_output(
+        tmp_path,
+        capsys,
+        "".join(
+            f"  - name: {name}\n    cron: '0 3 * * *'\n    repo: {tmp_path}\n"
+            for name in expected
+        ),
+    )
+
+    links: dict[str, str | None] = {}
+    for line in out.splitlines():
+        name = line.removeprefix("- ").split(":")[0]
+        if name in expected and name not in links:
+            _, separator, link = line.partition(" — ")
+            links[name] = link if separator else None
+    assert links == expected
