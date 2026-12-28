@@ -22,10 +22,12 @@ Contract notes for the implementer (deliberate, from the spec):
   `reason: gate_failed` plus `event_id`.
 """
 
+import json
 import re
 import subprocess as _sp
 from collections import defaultdict
-from dataclasses import replace
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
@@ -33,6 +35,7 @@ from typing import Any, cast
 import pytest
 import yaml
 
+from herdr_routines import cli
 from herdr_routines.auto_fix import (
     GithubEvent,
     build_event_fix_prompt,
@@ -40,7 +43,7 @@ from herdr_routines.auto_fix import (
     event_worktree_slug,
     poll_github_event,
 )
-from herdr_routines.config import GateCheck, Job, RoutinesConfig
+from herdr_routines.config import GateCheck, GithubEventMatch, Job, RoutinesConfig
 from herdr_routines.config_file import ConfigError
 from herdr_routines.dispatch_common import _WorkerFailed, _WorkerResult, _WorkerSettled
 from herdr_routines.gated_event_flow import _verify_event_worker
@@ -2525,3 +2528,289 @@ def test_a_failed_poll_does_not_make_the_same_quota_wall_news_again(
     assert len(client.prompts) == 2
     walls = [b for _, b, _ in client.notifications if "quota" in (b or "")]
     assert len(walls) == 1
+
+
+# -- issue 122: a watermark says how it was read ---------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class Read:
+    """How an event job is configured to read GitHub, and who `gh` is logged in as."""
+
+    query: str = "issues:opened"
+    repo: str = "test/repo"
+    match: GithubEventMatch = field(default_factory=GithubEventMatch)
+    trusted: tuple[str, ...] = ("alice",)
+    login: str = "testuser"
+
+    @property
+    def check(self) -> GateCheck:
+        return GateCheck(
+            kind="github_event", query=self.query, repo=self.repo, match=self.match
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class Item:
+    """One open issue or PR, whichever the query lists."""
+
+    number: int
+    author: str = "alice"
+    label: str = "go"
+
+
+READ = Read()
+OTHER_REPO = Read(repo="test/other")
+
+# Before, after, and an issue open all along that passes only after.
+CHANGED_READS = [
+    pytest.param(READ, OTHER_REPO, Item(3), id="repository"),
+    pytest.param(
+        Read(match={"label": "go"}),
+        Read(match={"label": "ready"}),
+        Item(3, label="ready"),
+        id="match_label",
+    ),
+    pytest.param(
+        Read(match={"author": "alice"}),
+        Read(match={"author": "Alice"}),
+        Item(3, author="Alice"),
+        id="match_author_letter_case",
+    ),
+    pytest.param(
+        READ, Read(trusted=("alice", "bob")), Item(3, author="bob"), id="trusted_author"
+    ),
+    pytest.param(READ, Read(login="bob"), Item(3, author="bob"), id="gh_login"),
+]
+SAME_READS = [
+    pytest.param(READ, Read(repo="Test/Repo"), id="repository_letter_case"),
+    pytest.param(
+        Read(trusted=("alice", "bob")),
+        Read(trusted=("Bob", "alice", "BOB")),
+        id="trusted_authors_spelled_differently",
+    ),
+]
+PR_QUERIES = ["prs:labels", "ci:failed"]
+# Before, after, and the PRs open before. The PRs #7 by alice and #8 by bob match after.
+PR_READS = [
+    pytest.param(
+        Read(match={"author": "alice"}),
+        READ,
+        [Item(7), Item(8, author="bob")],
+        id="match_author",
+    ),
+    pytest.param(READ, Read(trusted=("alice", "bob")), [Item(7)], id="trusted_authors"),
+]
+
+
+def before_the_facts(job_name: str, *event_ids: str) -> HistoryRecord:
+    """The row of an `issues:opened` poll as written before issue 122."""
+    return HistoryRecord(
+        ts=datetime(2026, 10, 13, 4, 0, tzinfo=UTC),
+        job=job_name,
+        state="done",
+        extra={
+            "trigger": "event",
+            "phase": "event_poll",
+            "query": "issues:opened",
+            "polled": len(event_ids),
+            "last_seen_event_ids": list(event_ids),
+        },
+    )
+
+
+def _reading_ticks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, client: RecordingHerdrClient
+) -> tuple[Path, Callable[..., list[int]]]:
+    """A registered job whose configuration may change from one tick to the next. The
+    returned call ticks once and answers the numbers it started a worker for."""
+    monkeypatch.setenv("HERDR_PLUGIN_STATE_DIR", str(tmp_path / "state"))
+    history_path = tmp_path / "state" / "history.jsonl"
+    gh = EventGhClient(events=False)
+    patch_dispatch(monkeypatch, "RealGhClient", lambda: gh)
+    patch_dispatch(monkeypatch, "ensure_repo", lambda job: job.repo)
+    patch_dispatch(monkeypatch, "subprocess", MockSubprocess())
+    patch_dispatch(monkeypatch, "_verify_event_worker", lambda *a, **k: ())
+    repo = _init_repo(tmp_path)
+    minute = 0
+
+    def tick(read: Read, items: Sequence[Item] = (), *, after: int = 1) -> list[int]:
+        nonlocal minute
+        minute += after
+        job = _make_event_job(
+            repo, checks=(read.check,), agent_kind="opencode", max_workers_per_tick=5
+        )
+        gh.login = read.login
+        gh.issues = [issue(i.number, author=i.author, labels=(i.label,)) for i in items]
+        gh.prs = [
+            pr(i.number, author=i.author, labels=(i.label,), checks=(check(),))
+            for i in items
+        ]
+        sent = len(_dispatched_numbers(client))
+        run_tick(
+            RoutinesConfig(jobs=(job,), trusted_review_authors=read.trusted),
+            history_path,
+            client=client,  # type: ignore[arg-type]
+            now=datetime(2026, 10, 13, 5, 0, tzinfo=UTC) + timedelta(minutes=minute),
+        )
+        return _dispatched_numbers(client)[sent:]
+
+    tick(READ)
+    return history_path, tick
+
+
+@pytest.mark.parametrize(("before", "after", "older"), CHANGED_READS)
+def test_issues_read_another_way_are_a_new_baseline(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    before: Read,
+    after: Read,
+    older: Item,
+) -> None:
+    _, tick = _reading_ticks(tmp_path, monkeypatch, RecordingHerdrClient())
+    # Another repository has other issues.
+    tick(before, [Item(1), older] if before.repo == after.repo else [Item(1)])
+
+    assert tick(after, [older]) == []
+    assert tick(after, [replace(older, number=9), older]) == [9]
+
+
+@pytest.mark.parametrize(
+    "between", [OTHER_REPO, Read(query="prs:labels")], ids=["repository", "query"]
+)
+def test_issues_opened_while_the_job_read_something_else_are_a_new_baseline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, between: Read
+) -> None:
+    _, tick = _reading_ticks(tmp_path, monkeypatch, RecordingHerdrClient())
+    tick(READ, [Item(1)])
+    tick(between)
+
+    assert tick(READ, [Item(1), Item(2)]) == []
+    assert tick(READ, [Item(1), Item(2), Item(3)]) == [3]
+
+
+def test_a_quiet_poll_says_once_how_an_older_watermark_was_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    history_path, tick = _reading_ticks(tmp_path, monkeypatch, RecordingHerdrClient())
+    append(history_path, before_the_facts("on-label-pr", "evt-issue-1"))
+    rows = len(read_job(history_path, "on-label-pr"))
+
+    assert tick(READ, [Item(1)]) == []
+    assert tick(READ, [Item(1)]) == []
+
+    [row] = read_job(history_path, "on-label-pr")[rows:]
+    assert _extra(row)["gate"] == "passed"
+    assert _extra(row)["last_seen_event_ids"] == ["evt-issue-1"]
+    assert _extra(row)["repo"] == "test/repo"
+    assert _extra(row)["match"] == {}
+    assert _extra(row)["trusted_authors"] == ["alice", "testuser"]
+    assert tick(OTHER_REPO, [Item(3)]) == []
+
+
+def test_only_the_latest_watermark_is_compared(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The older row does not say how it was read, so it would count for any read."""
+    history_path, tick = _reading_ticks(tmp_path, monkeypatch, RecordingHerdrClient())
+    append(history_path, before_the_facts("on-label-pr", "evt-issue-1"))
+
+    assert tick(READ, [Item(1), Item(2)]) == [2]
+    assert tick(OTHER_REPO, [Item(3)]) == []
+
+
+@pytest.mark.parametrize("query", PR_QUERIES)
+def test_the_same_pr_number_in_another_repository_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, query: str
+) -> None:
+    _, tick = _reading_ticks(tmp_path, monkeypatch, RecordingHerdrClient())
+    here, there = replace(READ, query=query), replace(OTHER_REPO, query=query)
+    assert tick(here, [Item(7)]) == [7]
+
+    assert tick(there, [Item(7)]) == [7]
+    assert tick(there, [Item(7)]) == []
+
+
+@pytest.mark.parametrize("query", PR_QUERIES)
+@pytest.mark.parametrize(("before", "after", "open_before"), PR_READS)
+def test_a_handled_pr_stays_handled_when_more_prs_match(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    query: str,
+    before: Read,
+    after: Read,
+    open_before: list[Item],
+) -> None:
+    _, tick = _reading_ticks(tmp_path, monkeypatch, RecordingHerdrClient())
+    assert tick(replace(before, query=query), open_before) == [7]
+
+    both = [Item(7), Item(8, author="bob")]
+    assert tick(replace(after, query=query), both) == [8]
+    assert tick(replace(after, query=query), both) == []
+
+
+@pytest.mark.parametrize(("before", "after"), SAME_READS)
+def test_the_same_read_spelled_differently_keeps_its_watermark(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, before: Read, after: Read
+) -> None:
+    _, tick = _reading_ticks(tmp_path, monkeypatch, RecordingHerdrClient())
+    tick(before, [Item(1)])
+
+    assert tick(after, [Item(1), Item(2)]) == [2]
+
+
+@pytest.mark.parametrize(
+    ("polls", "walled", "latest"),
+    [
+        ([[Item(1)], [Item(1), Item(2)]], False, {"gate": "passed", "dispatched": 1}),
+        ([[Item(1), Item(2)], [Item(1)]], False, {"gate": "passed", "polled": 1}),
+        (
+            [[Item(1)], [Item(1), Item(2)], [Item(2)]],
+            True,
+            {"reason": "quota_wait"},
+        ),
+    ],
+    ids=["final", "quiet", "quota_wait"],
+)
+def test_every_row_with_a_watermark_is_compared(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    polls: list[list[Item]],
+    walled: bool,
+    latest: dict[str, object],
+) -> None:
+    client = QuotaWallClient()
+    client.walled = walled
+    history_path, tick = _reading_ticks(tmp_path, monkeypatch, client)
+    for items in polls:
+        tick(Read(match={"label": "go"}), items)
+    row = _extra(read_job(history_path, "on-label-pr")[-1])
+    assert latest.items() <= row.items()
+    client.walled = False
+
+    after = Read(match={"label": "ready"})
+    assert tick(after, [Item(3, label="ready")], after=60) == []
+
+
+def test_history_json_shows_how_every_watermark_was_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    client = QuotaWallClient()
+    _, tick = _reading_ticks(tmp_path, monkeypatch, client)
+    tick(READ, [Item(1)])  # baseline
+    tick(READ, [Item(1), Item(2)])  # a worker
+    tick(READ, [Item(2)])  # quiet, #1 is closed
+    client.walled = True
+    tick(READ, [Item(2), Item(3)])  # the wall
+    tick(READ, [Item(3)])  # the wait, #2 is closed
+    capsys.readouterr()
+
+    assert cli.main(["history", "on-label-pr", "--json"]) == 0
+
+    rows = json.loads(capsys.readouterr().out)
+    read = [
+        (r.get("repo"), r.get("match"), r.get("trusted_authors"))
+        for r in rows
+        if "last_seen_event_ids" in r
+    ]
+    assert read == [("test/repo", {}, ["alice", "testuser"])] * 5

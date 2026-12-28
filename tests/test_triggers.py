@@ -5,7 +5,7 @@ Every test drives a real entry point (`run_tick` / `cli.main`); only the agent r
 """
 
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from itertools import count
@@ -36,7 +36,18 @@ from herdr_routines.runner import (
     RunOutcome,
 )
 from tests.dispatch_modules import patch_dispatch
-from tests.gh_wire import GhWire, newest_issues, wire_issue
+from tests.gh_wire import GhWire, newest_issues, wire_check, wire_issue, wire_pr
+from tests.test_github_event import (
+    CHANGED_READS,
+    OTHER_REPO,
+    PR_QUERIES,
+    PR_READS,
+    READ,
+    SAME_READS,
+    Item,
+    Read,
+    before_the_facts,
+)
 from tests.test_schedule import counted_from
 
 # 10:20 on a day when the hourly cron last fired at 10:00.
@@ -676,3 +687,144 @@ def test_trigger_event_rejected_where_it_cannot_run(tmp_path: Path) -> None:
     ):
         errors = _load_errors(tmp_path / kind, f"kind: {kind}\n{extra}{event}")
         assert f"'trigger.event' is not supported on kind: {kind}" in errors
+
+
+# -- issue 122: a watermark says how it was read, in the poll of the tick itself -------------
+
+
+@pytest.fixture
+def poll(
+    tmp_path: Path,
+    history: Path,
+    client: _Client,
+    runs: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> Callable[[Read, Sequence[Item]], list[object]]:
+    """A registered job whose configuration may change from one tick to the next. The
+    call ticks once and answers the numbers it started a run for."""
+    wire = GhWire(aggregate="FAILURE").install(monkeypatch)
+    minutes = count(start=0, step=5)
+    _register(history, _job(tmp_path), at=datetime(2026, 10, 12, tzinfo=UTC))
+
+    def started() -> list[object]:
+        return [
+            (r.extra or {}).get("event_number")
+            for r in read_job(history, "a")
+            if r.state == "running"
+        ]
+
+    def poll(read: Read, items: Sequence[Item]) -> list[object]:
+        wire.login = read.login
+        wire.issues = [
+            wire_issue(i.number, i.label)
+            | {"author": {"__typename": "User", "login": i.author}}
+            for i in items
+        ]
+        wire.prs = [
+            wire_pr(
+                i.number,
+                author={"login": i.author, "is_bot": False},
+                labels=[{"name": i.label}],
+                statusCheckRollup=[wire_check("ci", "FAILURE")],
+            )
+            for i in items
+        ]
+        before = len(started())
+        job = _job(tmp_path, cron=None, trigger_event=read.check)
+        tick.run_tick(
+            RoutinesConfig(jobs=(job,), trusted_review_authors=read.trusted),
+            history,
+            client=client,  # type: ignore[arg-type]
+            now=FROZEN_NOW + timedelta(minutes=next(minutes)),
+        )
+        return started()[before:]
+
+    return poll
+
+
+type _Poll = Callable[[Read, Sequence[Item]], list[object]]
+
+
+@pytest.mark.parametrize(("before", "after", "older"), CHANGED_READS)
+def test_the_tick_takes_a_new_baseline_of_issues_read_another_way(
+    poll: _Poll, before: Read, after: Read, older: Item
+) -> None:
+    # Another repository has other issues.
+    poll(before, [Item(1), older] if before.repo == after.repo else [Item(1)])
+
+    assert poll(after, [older]) == []
+    assert poll(after, [replace(older, number=9), older]) == [9]
+
+
+@pytest.mark.parametrize(
+    "between", [OTHER_REPO, Read(query="prs:labels")], ids=["repository", "query"]
+)
+def test_the_tick_takes_a_new_baseline_after_it_read_something_else(
+    poll: _Poll, between: Read
+) -> None:
+    poll(READ, [Item(1)])
+    poll(between, [])
+
+    assert poll(READ, [Item(2), Item(1)]) == []
+    assert poll(READ, [Item(3), Item(2), Item(1)]) == [3]
+
+
+def test_a_quiet_poll_of_the_tick_says_once_how_an_older_watermark_was_read(
+    poll: _Poll, history: Path
+) -> None:
+    append(history, before_the_facts("a", "evt-issue-1"))
+    rows = len(read_job(history, "a"))
+
+    assert poll(READ, [Item(1)]) == []
+    assert poll(READ, [Item(1)]) == []
+
+    [row] = read_job(history, "a")[rows:]
+    assert row.extra is not None
+    assert row.extra["reason"] == "event_poll"
+    assert row.extra["last_seen_event_ids"] == ["evt-issue-1"]
+    assert row.extra["repo"] == "test/repo"
+    assert row.extra["match"] == {}
+    assert row.extra["trusted_authors"] == ["alice", "testuser"]
+    assert poll(OTHER_REPO, [Item(3)]) == []
+
+
+def test_the_tick_compares_only_the_latest_watermark(
+    poll: _Poll, history: Path
+) -> None:
+    """The older row does not say how it was read, so it would count for any read."""
+    append(history, before_the_facts("a", "evt-issue-1"))
+
+    assert poll(READ, [Item(2), Item(1)]) == [2]
+    assert poll(OTHER_REPO, [Item(3)]) == []
+
+
+@pytest.mark.parametrize("query", PR_QUERIES)
+def test_the_tick_runs_the_same_pr_number_of_another_repository(
+    poll: _Poll, query: str
+) -> None:
+    here, there = replace(READ, query=query), replace(OTHER_REPO, query=query)
+    assert poll(here, [Item(7)]) == [7]
+
+    assert poll(there, [Item(7)]) == [7]
+    assert poll(there, [Item(7)]) == []
+
+
+@pytest.mark.parametrize("query", PR_QUERIES)
+@pytest.mark.parametrize(("before", "after", "open_before"), PR_READS)
+def test_the_tick_keeps_a_handled_pr_handled_when_more_prs_match(
+    poll: _Poll, query: str, before: Read, after: Read, open_before: list[Item]
+) -> None:
+    assert poll(replace(before, query=query), open_before) == [7]
+
+    both = [Item(7), Item(8, author="bob")]
+    assert poll(replace(after, query=query), both) == [8]
+    assert poll(replace(after, query=query), both) == []
+
+
+@pytest.mark.parametrize(("before", "after"), SAME_READS)
+def test_the_tick_keeps_its_watermark_when_the_same_read_is_spelled_differently(
+    poll: _Poll, before: Read, after: Read
+) -> None:
+    poll(before, [Item(1)])
+
+    assert poll(after, [Item(2), Item(1)]) == [2]

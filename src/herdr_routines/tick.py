@@ -4,7 +4,7 @@ lock, run each under its own job dispatch lock (issue 079), write history. This 
 
 import fcntl
 import os
-from collections.abc import Callable, Generator, Iterable
+from collections.abc import Callable, Collection, Generator, Iterable
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -47,8 +47,10 @@ from herdr_routines.gated_base_flow import (
 from herdr_routines.gated_event_flow import (
     _event_target,
     _last_seen_event_ids,
+    _poll_read,
     _process_event_target,
     _resolve_event_owner_repo,
+    _watermark_facts,
 )
 from herdr_routines.gated_pr_flow import (
     _process_pr_target,
@@ -754,31 +756,35 @@ def _poll_event_trigger(
     except Exception as e:  # noqa: BLE001
         return _poll_failed("repo_detection_failed", str(e))
     try:
+        gh = RealGhClient()
         events = poll_github_event(
-            RealGhClient(),
+            gh,
             owner=owner,
             repo=repo_name,
             check=check,
             trusted_review_authors=trusted_review_authors,
         )
+        read = _poll_read(
+            gh,
+            check,
+            owner=owner,
+            repo=repo_name,
+            trusted_review_authors=trusted_review_authors,
+        )
     except Exception as e:  # noqa: BLE001
         return _poll_failed("github_event_poll_failed", str(e))
 
-    last_seen = _last_seen_event_ids(history_path, job.name, check.query)
+    last_seen, on_record = _last_seen_event_ids(history_path, job.name, read)
 
     def _poll_facts(
-        watermark: list[str], reason: Reason, *, new: int, dispatched: int
+        done: Collection[str], reason: Reason, *, new: int, dispatched: int
     ) -> HistoryExtra:
-        return HistoryExtra(
+        return _watermark_facts(read, check, events, done) | HistoryExtra(
             trigger=TRIGGER_EVENT,
             phase=_EVENT_POLL_PHASE,
             reason=reason,
-            target=event_target,
-            query=check.query,
-            polled=len(events),
             new=new,
             dispatched=dispatched,
-            last_seen_event_ids=watermark,
         )
 
     def _poll_answered(facts: HistoryExtra, *, at: datetime = now) -> None:
@@ -788,7 +794,7 @@ def _poll_event_trigger(
         # Same first-poll rule as 014's gate: adopt the open issues as the baseline.
         _poll_answered(
             _poll_facts(
-                [e.event_id for e in events], "event_baseline", new=0, dispatched=0
+                {e.event_id for e in events}, "event_baseline", new=0, dispatched=0
             )
         )
         return f"{job.name}: baseline ({len(events)} open issues adopted)", False
@@ -796,16 +802,20 @@ def _poll_event_trigger(
     seen = set(last_seen or [])
     new_events = [e for e in events if e.event_id not in seen]
     fired = new_events[:1]
-    keep = seen | {e.event_id for e in fired}
-    watermark = [e.event_id for e in events if e.event_id in keep]
+    facts = _poll_facts(
+        seen | {e.event_id for e in fired},
+        "event_poll",
+        new=len(new_events),
+        dispatched=len(fired),
+    )
 
-    # A quiet poll writes nothing, so a */5 tick adds no history line; a changed watermark
-    # or the first poll after a failed one (which ends the outage) does.
+    # A quiet poll writes nothing, so a */5 tick adds no history line; a changed watermark,
+    # the first poll after a failed one (which ends the outage) or a latest row that does
+    # not say how it was read does.
     if not fired:
-        if watermark != (last_seen or []) or previously_failed:
-            _poll_answered(
-                _poll_facts(watermark, "event_poll", new=len(new_events), dispatched=0)
-            )
+        changed = facts["last_seen_event_ids"] != (last_seen or [])
+        if changed or previously_failed or not on_record:
+            _poll_answered(facts)
         return f"{job.name}: not due (no new events)", False
 
     # A firing poll's watermark lands only once the dispatch has won the job lock and
@@ -813,9 +823,6 @@ def _poll_event_trigger(
     # later poll fires it. It still lands before the run starts, so a crash mid-run never
     # re-fires it.
     event = fired[0]
-    firing = _poll_facts(
-        watermark, "event_poll", new=len(new_events), dispatched=len(fired)
-    )
     return _pending_occurrence(
         job,
         history_path,
@@ -830,7 +837,7 @@ def _poll_event_trigger(
         client=client,
         trusted_review_authors=trusted_review_authors,
         live_check=live_check,
-        before_dispatch=(lambda at: _poll_answered(firing, at=at),),
+        before_dispatch=(lambda at: _poll_answered(facts, at=at),),
     )
 
 

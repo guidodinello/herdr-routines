@@ -103,6 +103,9 @@ jobs:
   # prs:labels | issues:opened | ci:failed; `match` accepts label/branch/author.
   # The first successful `issues:opened` poll adopts the issues already open as a
   # baseline and dispatches nothing; prs:labels and ci:failed fire on the first poll.
+  # A job that then reads another repository, `match` or set of trusted authors takes a
+  # new baseline, and issues still waiting for a worker are adopted with it. prs:labels
+  # and ci:failed start afresh only for another repository or query.
   # prs:labels and ci:failed only fire for PRs whose branch lives in this repo (never a
   # fork). Without `match.author`, issues:opened only fires for issues opened by a
   # trusted author (`trusted_review_authors` plus the `gh` user); an explicit
