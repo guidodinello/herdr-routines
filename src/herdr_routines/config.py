@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Literal, TypedDict
 
 from herdr_routines.github import ReviewSelectMode
+from herdr_routines.state_dir import state_dir
 
 # Kinds documented by `herdr agent` --help on herdr 0.8.2 (see docs/plan-v1.md).
 VALID_AGENT_KINDS = frozenset(
@@ -661,15 +662,8 @@ class RoutinesConfig:
 
 
 def default_repos_dir() -> Path:
-    """Resolve the managed repos base dir, following the same
-    ``HERDR_PLUGIN_STATE_DIR`` pattern as ``history.default_history_path``."""
-    plugin_dir = os.environ.get("HERDR_PLUGIN_STATE_DIR")
-    base = (
-        Path(plugin_dir)
-        if plugin_dir
-        else Path.home() / ".local" / "state" / "herdr-routines"
-    )
-    return base / "repos"
+    """Resolve the managed repos base dir: ``repos`` in the state directory."""
+    return state_dir() / "repos"
 
 
 def default_config_path() -> Path:

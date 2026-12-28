@@ -10,7 +10,6 @@ read-only visibility commands."""
 import argparse
 import importlib.metadata
 import json
-import os
 import subprocess
 import sys
 from collections.abc import Callable
@@ -107,6 +106,7 @@ from herdr_routines.schedule import (
 )
 from herdr_routines.scheduled import build_scheduled_rows, render_scheduled
 from herdr_routines.self_update import default_state_path, run_self_update
+from herdr_routines.state_dir import state_dir
 from herdr_routines.table import render_table
 from herdr_routines.telegram_spawn import (
     alias_table,
@@ -138,17 +138,8 @@ def _default_runner_checkout() -> Path:
 
 
 def default_log_path() -> Path:
-    """$HERDR_PLUGIN_STATE_DIR/herdr-routines.log if set, else ~/.local/state/herdr-routines/.
-
-    Same convention as history.default_history_path and tick.default_lock_path.
-    """
-    plugin_dir = os.environ.get("HERDR_PLUGIN_STATE_DIR")
-    base = (
-        Path(plugin_dir)
-        if plugin_dir
-        else Path.home() / ".local" / "state" / "herdr-routines"
-    )
-    return base / "herdr-routines.log"
+    """`herdr-routines.log` in the state directory."""
+    return state_dir() / "herdr-routines.log"
 
 
 def main(argv: list[str] | None = None) -> int:
