@@ -282,8 +282,9 @@ def launch_queue[T](
 
     A launch that surely started no agent costs no fix attempt (`failed_to_launch`), so it
     has a limit of its own. After one the target waits `LAUNCH_WAIT`. After `LAUNCH_LIMIT`
-    in a row it is stopped. An agent that starts on the target begins the count again, and
-    so does a gap of more than `LAUNCH_MEMORY` before the limit.
+    in a row it is stopped. The count begins again with a row that says an agent started on
+    the target, or may have, and with a gap of more than `LAUNCH_MEMORY` before the limit.
+    A PR's worker that is killed with the tick writes no such row (issue 128).
 
     A run a person asked for (`on_demand`) holds nothing back, and the stopped targets are
     its `first`: only such a run tries them, and it is how a repair is tested."""
@@ -306,7 +307,7 @@ def launch_queue[T](
 
 # How long a quota wall is remembered. After it the wall is announced again, and the target
 # that hit it may go back to its place in the queue, once a target has had a turn without a
-# wall since (issue 105). A failed launch moves its target back for as long, by the same rule.
+# wall since (issue 105). A failed launch is remembered as long (`quota_queue`).
 QUOTA_WALL_MEMORY = timedelta(hours=24)
 # After this many walls in a row a target is tried once a day (issue 117). It is never
 # dropped: a long outage looks the same as a target whose own content matches.
@@ -336,14 +337,14 @@ def quota_queue[T](
     `targets` has them in order, each under what the history field `field` holds for it.
     The only place that orders them: those in `first`, then those without trouble as given,
     then the others by their latest trouble, the oldest first. Trouble is a wall, or a
-    launch that started no agent (`failed_to_launch`). So whichever trouble a target keeps
-    having, it does not go ahead of one that has waited longer.
+    launch that started no agent (`failed_to_launch`).
 
-    Trouble is forgotten here once it is older than `QUOTA_WALL_MEMORY`, but not before a
-    target has had a turn without a wall since, a failed launch included. So the others get
-    a run in between however far apart the runs are, and a target with trouble still comes
-    back, however many without any there are. An agent that may have started on the target
-    clears its failed launch at once, but not its wall.
+    Trouble older than `QUOTA_WALL_MEMORY` is forgotten here once a target has had a turn
+    since: for a wall, any turn that did not end on one; for a failed launch, one that was no
+    failed launch either, or targets that never start would take turns at the front. A later
+    row of the target itself clears its failed launch at once, but not its wall: its
+    `running` row, or its result. The PR flow writes no `running` row for a PR (issue 128),
+    so a PR's worker that is killed with the tick clears nothing.
 
     A wall is a text match on the agent's screen and costs no attempt (issue 105), so one
     more rule bounds a target that keeps matching. With `QUOTA_WALLS_IN_A_ROW` walls in a
@@ -373,10 +374,11 @@ def quota_queue[T](
             walls_in_a_row[target].append(record.ts)
             continue
         # A target had its turn without a wall: the trouble old enough by now goes.
-        for key, met in list(trouble.items()):
-            if now - met > QUOTA_WALL_MEMORY:
-                del trouble[key]
-        if failed_to_launch(record.state, reason):
+        launch_failed = failed_to_launch(record.state, reason)
+        for (name, kind), met in list(trouble.items()):
+            if now - met > QUOTA_WALL_MEMORY and (kind == "wall" or not launch_failed):
+                del trouble[name, kind]
+        if launch_failed:
             trouble[target, "launch"] = record.ts
         else:
             walls_in_a_row.pop(target, None)

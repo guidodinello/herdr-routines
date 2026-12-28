@@ -121,9 +121,8 @@ def _run_routine_targets(
     """One occurrence of a routine with a multi-target selector: select, run one agent per
     target (the selector's cap, `max_targets_per_run`), then write the aggregate report and
     terminal record. Dispatch order is by repo name, oldest first within a repo, with the
-    targets that hit a quota wall or whose last launch started no agent last, the oldest such
-    trouble first (`auto_fix.quota_queue`). A repo is looked up and checked out once however
-    many of its PRs are picked.
+    targets that `auto_fix.quota_queue` moves back last. A repo is looked up and checked out
+    once however many of its PRs are picked.
 
     Targets get exactly one attempt: no `fallback_model` and no `retry_attempts`, since a
     retry could post a second review."""
@@ -153,8 +152,8 @@ def _run_routine_targets(
 
     # Pre-dispatch rows come from the selector; post-dispatch dispositions are appended below.
     rows: list[tuple[Candidate, str]] = list(selected.rows)
-    # By repo name, oldest first within a repo, with those that met a wall or a failed launch
-    # moved back. The selector already left out the ones that wait a day, so this only orders.
+    # By repo name, oldest first within a repo, before `quota_queue` moves any back. The
+    # selector already left out the ones that wait a day, so this only orders.
     queue, _ = quota_queue(
         history_path,
         job.name,

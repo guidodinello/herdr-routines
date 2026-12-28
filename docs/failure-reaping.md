@@ -168,11 +168,10 @@ hold a false one:
 - A target that hit a wall goes to the back of the queue (`auto_fix.quota_queue`): PR
   and event flows, and multi-target routines, where the order applies before
   `max_targets_per_run`. The others get their turn on a later run. A target whose last launch
-  started no agent goes back too, and the oldest trouble, a wall or such a launch, is tried
-  first. Either is forgotten after `auto_fix.QUOTA_WALL_MEMORY` (24 hours), but not before a
-  target has had a turn without a wall since, a failed launch included. So a target that keeps
-  matching cannot hold the others back on every run, whatever the cron is, and a steady stream
-  of new targets cannot hold back one whose launch failed once.
+  started no agent (below) goes back too, and the oldest trouble, a wall or such a launch, is
+  tried first. Either is forgotten after `auto_fix.QUOTA_WALL_MEMORY` (24 hours), but not before
+  a target has had a turn since: for a wall, one without a wall; for a failed launch, one that was
+  no failed launch either.
 - A target that keeps hitting the wall is tried once a day (issue 117), in the same flows. It
   waits `auto_fix.QUOTA_DAILY_WAIT` (24 hours less one tick) after its last wall when it has
   `auto_fix.QUOTA_WALLS_IN_A_ROW` (8) or more in a row **and** they span more than
@@ -205,8 +204,10 @@ attempt, `agent_not_interactive` included, and so does a row that cannot tell. `
 - After `auto_fix.LAUNCH_LIMIT` (24) in a row, which takes at least 21 hours, the tick no longer
   launches it: one `launch_limit_reached` row and one message. A night without a working binary
   stays well under that.
-- An agent that starts on the target begins the count again. So does a gap of more than
-  `auto_fix.LAUNCH_MEMORY` (8 days) between two failed launches before the limit.
+- A row that says an agent started on the target, or may have, begins the count again: its result
+  or, where the flow writes one for each target, its `running` row. The PR flow writes none (issue
+  128), so a PR's worker that is killed with the tick clears nothing. A gap of more than
+  `auto_fix.LAUNCH_MEMORY` (8 days) between two failed launches before the limit begins it again too.
 - A run a person asked for ignores the wait and the stop, and has the stopped targets first. It is
   the way back: once an agent starts, the tick launches the target again too.
 - A run in which a launch failed and no agent started ends as `launch_failed`, told once and then

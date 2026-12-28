@@ -235,11 +235,8 @@ def cap_candidates(
 ) -> tuple[list[Candidate], list[Candidate]]:
     """Keep the first *max_workers* candidates; the rest are ``over_cap``.
 
-    Candidates arrive oldest-first, with those that hit a remembered quota wall or whose
-    last launch started no agent moved back, so the cap starves the newest, never the
-    backlog. Such a one comes back once its trouble is a day old and a target has had a turn
-    without a wall since (`auto_fix.quota_queue`). So it neither holds the others back on
-    every run nor is held back for good."""
+    Candidates arrive oldest-first, with those that `auto_fix.quota_queue` moved back after
+    a quota wall or a failed launch last, so the cap drops the newest and those."""
     kept = list(candidates[:max_workers])
     over = [replace(c, skip_reason="over_cap") for c in candidates[max_workers:]]
     return kept, over
@@ -283,9 +280,9 @@ def classify_review_candidates(
     The stage order is load-bearing and must stay: ``scan_review_targets`` (``None`` →
     ``None``, fail closed — an unknown search answer never reads as "nothing to
     review") → ``apply_attempt_budget`` (a local history read, the cheapest guard) →
-    ``quota_queue`` (a target that hit a quota wall or whose last launch started no agent
-    goes back, and one that keeps hitting the wall waits for its next day unless the run is
-    ``on_demand``, both before any cap) →
+    ``quota_queue`` (a target that hit a quota wall or whose last launch failed, by
+    ``failed_to_launch``, goes back, and one that keeps hitting the wall waits for its next
+    day unless the run is ``on_demand``, both before any cap) →
     ``apply_marker_guard`` (one ``gh pr view`` per check) → ``cap_candidates`` against
     ``job.max_targets_per_run``. The routine fan-out dispatches what comes back and
     ``review-scan`` only reports it — neither re-runs a stage.
