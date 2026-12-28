@@ -1,7 +1,7 @@
 ---
 id: "120"
 title: "One rule for the state directory"
-status: in-progress
+status: done
 priority: low
 area: runner
 ---
@@ -27,3 +27,5 @@ One function answers where the state directory is, and each caller adds its own 
   #351 put the pipeline agent's name in `pipeline_state`. Only the state directory is left.
 - **2026-12-28**: opened, the gate is in `main`.
 - **2026-12-28**: in progress, built by hand and not by the nightly pipeline.
+- **2026-12-28**: done. The rule lives in the leaf module `state_dir`. An empty variable means the
+  default, and a leading `~` is not expanded, as in all seven copies before.

@@ -30,19 +30,14 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+from herdr_routines.state_dir import state_dir
+
 log = logging.getLogger(__name__)
 
 
 def default_claims_path() -> Path:
-    """$HERDR_PLUGIN_STATE_DIR/pick-feature-claims.json if set, else
-    ~/.local/state/herdr-routines/. Same convention as history.default_history_path."""
-    plugin_dir = os.environ.get("HERDR_PLUGIN_STATE_DIR")
-    base = (
-        Path(plugin_dir)
-        if plugin_dir
-        else Path.home() / ".local" / "state" / "herdr-routines"
-    )
-    return base / "pick-feature-claims.json"
+    """`pick-feature-claims.json` in the state directory."""
+    return state_dir() / "pick-feature-claims.json"
 
 
 @dataclass(frozen=True, slots=True)

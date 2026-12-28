@@ -18,6 +18,8 @@ import time
 import uuid
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 LAUNCHER = REPO_ROOT / "scripts" / "pipeline-launch.sh"
 
@@ -130,7 +132,7 @@ def _run_launcher(
     poll_interval_s: float = 30,
     failure_markers: tuple[str, ...] = (),
     tail_sequence: list[str] | None = None,
-    wait_timeout_ms: str = "1000",
+    extra_flags: tuple[str, ...] = (),
     deadline_epoch: str | None = None,
     prepare_rc: int = 0,
     prepare_values: str = PREPARED_VALUES,
@@ -195,12 +197,7 @@ def _run_launcher(
         str(repo_parent),
         "--report",
         str(report_path),
-        "--agent-name",
-        "rt-nightly-pipeline",
-        "--prompt-file",
-        "prompt.md",
-        "--wait-timeout-ms",
-        wait_timeout_ms,
+        *extra_flags,
     ]
     for marker in failure_markers:
         argv += ["--failure-marker", marker]
@@ -367,7 +364,7 @@ def test_launcher_computes_deadline_when_tick_passes_none(tmp_path: Path) -> Non
     it still hands over a code-computed deadline when no --deadline-epoch arrives."""
     before = int(time.time())
     _, call_log = _run_launcher(
-        tmp_path, settle_status="idle", wait_timeout_ms="3600000"
+        tmp_path, settle_status="idle", extra_flags=("--wait-timeout-ms", "3600000")
     )
     after = int(time.time())
 
@@ -472,3 +469,69 @@ def test_launcher_resume_forwards_failure_markers_and_stub(tmp_path: Path) -> No
     report_text = report_path.read_text()
     assert "## Outcome: failed" in report_text
     assert "stub" in report_text.lower()
+
+
+# -- issue 123: five flags of the orchestrator agent that nobody passes any more -----------
+
+
+# The launcher can be a day newer than the tick or the watchdog that calls it, so it still
+# accepts what theirs passed before issue 123. Issue 127 drops them.
+_CALLERS = pytest.mark.parametrize(
+    "extra_flags",
+    [
+        (),
+        (
+            "--agent-name",
+            "rt-nightly-pipeline",
+            "--agent-kind",
+            "opencode",
+            "--prompt-file",
+            "prompt.md",
+            "--wait-timeout-ms",
+            "25200000",
+            "--model",
+            "opencode/big-pickle",
+        ),
+    ],
+    ids=["today", "older_caller"],
+)
+
+
+@_CALLERS
+def test_launcher_starts_a_run_for_a_tick(
+    tmp_path: Path, extra_flags: tuple[str, ...]
+) -> None:
+    report_path, call_log = _run_launcher(
+        tmp_path,
+        settle_status="idle",
+        extra_flags=extra_flags,
+        deadline_epoch="1790597715",
+        pipeline_run_writes_report=True,
+    )
+
+    prepare, run = call_log.read_text().splitlines()[:2]
+    assert "pipeline-prepare" in prepare
+    assert "--deadline-epoch 1790597715" in prepare
+    assert "pipeline-run" in run
+    assert report_path.read_text() == "## Outcome: ok\nreal report\n"
+
+
+@_CALLERS
+def test_launcher_resumes_a_run_for_a_watchdog(
+    tmp_path: Path, extra_flags: tuple[str, ...]
+) -> None:
+    state_json = _write_resume_state(tmp_path, tmp_path / "repo")
+
+    report_path, call_log = _run_launcher(
+        tmp_path,
+        settle_status="idle",
+        extra_flags=extra_flags,
+        deadline_epoch="1790597715",
+        resume_state_json=state_json,
+        pipeline_run_writes_report=True,
+    )
+
+    (run,) = call_log.read_text().splitlines()
+    assert "pipeline-run" in run
+    assert f"--state-json {state_json}" in run
+    assert report_path.read_text() == "## Outcome: ok\nreal report\n"
