@@ -19,6 +19,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, TypeIs, get_args
 
+from herdr_routines.state_dir import state_dir
+
 Severity = Literal["low", "medium", "high"]
 VALID_SEVERITIES: frozenset[Severity] = frozenset(get_args(Severity))
 SEVERITY_RANK: dict[Severity, int] = {"low": 0, "medium": 1, "high": 2}
@@ -382,17 +384,11 @@ def _parse_epoch(value: str) -> float | None:
 
 
 def default_findings_dir() -> Path:
-    """``$HERDR_PLUGIN_STATE_DIR/findings`` else ``~/.local/state/herdr-routines/findings``.
+    """``findings`` in the state directory.
 
     Deliberately not under ``reports_dir``: ``reports_prune.prune_reports`` deletes
     by mtime and would eat the ledger, taking the whole regression signal with it."""
-    plugin_dir = os.environ.get("HERDR_PLUGIN_STATE_DIR")
-    base = (
-        Path(plugin_dir)
-        if plugin_dir
-        else Path.home() / ".local" / "state" / "herdr-routines"
-    )
-    return base / "findings"
+    return state_dir() / "findings"
 
 
 def ledger_path(job_name: str) -> Path:
