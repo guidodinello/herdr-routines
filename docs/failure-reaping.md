@@ -167,10 +167,11 @@ hold a false one:
 
 - A target that hit a wall goes to the back of the queue (`auto_fix.quota_queue`): PR
   and event flows, and multi-target routines, where the order applies before
-  `max_targets_per_run`. The others get their turn on a later run. A wall is forgotten
-  after `auto_fix.QUOTA_WALL_MEMORY` (24 hours), but not before a target has finished
-  without a wall since, so a target that keeps matching cannot hold the others back on
-  every run, whatever the cron is.
+  `max_targets_per_run`. The others get their turn on a later run. A target whose last launch
+  started no agent goes back too, and the oldest trouble, a wall or such a launch, is tried
+  first. A wall is forgotten after `auto_fix.QUOTA_WALL_MEMORY` (24 hours), but not before a
+  target has had a turn without a wall since, a failed launch included, so a target that keeps
+  matching cannot hold the others back on every run, whatever the cron is.
 - A target that keeps hitting the wall is tried once a day (issue 117), in the same flows. It
   waits `auto_fix.QUOTA_DAILY_WAIT` (24 hours less one tick) after its last wall when it has
   `auto_fix.QUOTA_WALLS_IN_A_ROW` (8) or more in a row **and** they span more than

@@ -11,7 +11,7 @@ import re
 import shlex
 import textwrap
 from collections import defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -218,8 +218,10 @@ class FailedLaunches:
 class LaunchQueue[T]:
     """What `launch_queue` makes of a run's targets."""
 
-    # In order, each under its history key: what `quota_queue` takes.
+    # Each under its history key, in the order given: what `quota_queue` takes and sorts.
     ready: dict[object, T]
+    # The keys in `ready` that go before all others.
+    first: frozenset[object]
     waiting: list[T]
     stopped: list[tuple[T, FailedLaunches]]
 
@@ -275,25 +277,21 @@ def launch_queue[T](
     on_demand: bool,
 ) -> LaunchQueue[T]:
     """The targets a worker may start on now, those that wait after a failed launch, and
-    those the tick no longer launches (issue 121). `targets` is what `quota_queue` takes,
-    and this runs just before it.
+    those the tick no longer launches (issue 121). `targets` is what `quota_queue` takes.
+    This runs just before it and leaves the order to it.
 
     A launch that surely started no agent costs no fix attempt (`failed_to_launch`), so it
-    has a limit of its own. After one the target waits `LAUNCH_WAIT` and goes to the back of
-    the queue. After `LAUNCH_LIMIT` in a row it is stopped. An agent that starts on the
-    target begins the count again, and so does a gap of more than `LAUNCH_MEMORY` before
-    the limit.
+    has a limit of its own. After one the target waits `LAUNCH_WAIT`. After `LAUNCH_LIMIT`
+    in a row it is stopped. An agent that starts on the target begins the count again, and
+    so does a gap of more than `LAUNCH_MEMORY` before the limit.
 
-    A run a person asked for (`on_demand`) holds nothing back and has the stopped targets
-    first: only such a run tries them, and it is how a repair is tested."""
+    A run a person asked for (`on_demand`) holds nothing back, and the stopped targets are
+    its `first`: only such a run tries them, and it is how a repair is tested."""
     streaks = _failed_launches(history_path, job_name, field)
-
-    def place(name: object) -> tuple[bool, datetime]:
-        streak = streaks.get(name)
-        return (True, _NEVER) if streak is None else (not streak.over, streak.last)
-
-    queue = LaunchQueue[T](ready={}, waiting=[], stopped=[])
-    for name in sorted(targets, key=place):
+    over = frozenset(name for name, streak in streaks.items() if streak.over)
+    first: frozenset[object] = over if on_demand else frozenset()
+    queue = LaunchQueue[T](ready={}, first=first, waiting=[], stopped=[])
+    for name in targets:
         streak = streaks.get(name)
         if on_demand or streak is None:
             queue.ready[name] = targets[name]
@@ -332,41 +330,49 @@ def quota_queue[T](
     field: Literal["pr_number", "event_id", "target_key"],
     now: datetime,
     on_demand: bool,
+    first: Collection[object] = frozenset(),
 ) -> tuple[list[T], list[T]]:
     """The targets a worker may start on now, and those that wait for their next day.
     `targets` has them in order, each under what the history field `field` holds for it.
+    The only place that orders them: those in `first`, then those without trouble as given,
+    then the others by their latest trouble, the oldest first. Trouble is a wall, or a
+    launch that started no agent (`failed_to_launch`), and an agent that ends on the target
+    without a wall clears the launch. So whichever trouble a target keeps having, it does
+    not go ahead of one that has waited longer.
 
     A wall is a text match on the agent's screen and costs no attempt (issue 105), so two
     rules bound a target that keeps matching:
 
-    - The first list has the walled targets last, the latest wall at the end, and keeps the
-      given order otherwise. A wall is forgotten here once it is older than
-      `QUOTA_WALL_MEMORY`, but not before a target has finished without a wall since. So the
-      others get a run in between however far apart the runs are, and a walled target still
-      comes back.
+    - A walled target goes to the back. Its wall is forgotten here once it is older than
+      `QUOTA_WALL_MEMORY`, but not before a target has had a turn without a wall since, a
+      failed launch included. So the others get a run in between however far apart the runs
+      are, and a walled target still comes back.
     - A target with `QUOTA_WALLS_IN_A_ROW` walls in a row, over more than
       `QUOTA_USAGE_WINDOW`, waits `QUOTA_DAILY_WAIT` after each (issue 117). These walls are
       never forgotten by age: only a worker that ends on that target without one starts the
       count again. A run a person asked for (`on_demand`) holds nothing back.
 
-    A launch that started no agent (`failed_to_launch`) is no such ending. It costs no
-    attempt either, so a target that met walls and failed launches in turn would be tried
-    every hour without end (issue 121)."""
-    last_wall: defaultdict[object, datetime] = defaultdict(lambda: _NEVER)
+    A failed launch does not start that count again. It costs no attempt either, so a target
+    that met walls and failed launches in turn would be tried every hour without end
+    (issue 121)."""
+    last_wall: dict[object, datetime] = {}
+    last_failed_launch: dict[object, datetime] = {}
     walls_in_a_row: defaultdict[object, list[datetime]] = defaultdict(list)
     for record in read_job(history_path, job_name):
         extra = record.extra or {}
         # Any other row is no ending of a worker on a target.
         if record.state not in ("done", "failed") or field not in extra:
             continue
-        target = extra.get(field)
-        if failed_to_launch(record.state, extra.get("reason")):
-            continue
-        if extra.get("reason") == "quota_exhausted":
-            last_wall[target] = record.ts
-            walls_in_a_row[target].append(record.ts)
-            continue
-        walls_in_a_row.pop(target, None)
+        target, reason = extra.get(field), extra.get("reason")
+        if failed_to_launch(record.state, reason):
+            last_failed_launch[target] = record.ts
+        else:
+            last_failed_launch.pop(target, None)
+            if reason == "quota_exhausted":
+                last_wall[target] = record.ts
+                walls_in_a_row[target].append(record.ts)
+                continue
+            walls_in_a_row.pop(target, None)
         # A target had its turn without a wall: the walls old enough by now go.
         for walled, hit in list(last_wall.items()):
             if now - hit > QUOTA_WALL_MEMORY:
@@ -381,9 +387,13 @@ def quota_queue[T](
             and now - walls[-1] < QUOTA_DAILY_WAIT
         )
 
+    def place(name: object) -> tuple[bool, datetime]:
+        trouble = (seen.get(name, _NEVER) for seen in (last_wall, last_failed_launch))
+        return name not in first, max(trouble)
+
     ready: list[T] = []
     waiting: list[T] = []
-    for name in sorted(targets, key=lambda name: last_wall[name]):
+    for name in sorted(targets, key=place):
         (waiting if waits(name) else ready).append(targets[name])
     return ready, waiting
 

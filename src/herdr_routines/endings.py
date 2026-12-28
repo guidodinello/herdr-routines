@@ -155,9 +155,10 @@ def _told_recently(
     """Whether an earlier run already told of the failure run `run_id` met.
 
     Runs that met it, one finished run after another, are one streak: skips, waits and
-    event polls do not break it, any other finished run does. Its first run tells, then the
-    first one in each following `_REMIND_AFTER`. A run a person asked for always
-    tells, and the quiet time starts again from it."""
+    event polls do not break it, any other finished run does. For launches that start no
+    agent, a finished run that started no worker does not break it either. Its first run
+    tells, then the first one in each following `_REMIND_AFTER`. A run a person asked for
+    always tells, and the quiet time starts again from it."""
     asked = {
         r.run_id
         for r in records
@@ -165,8 +166,10 @@ def _told_recently(
     }
     if run_id in asked:
         return False
-    # What a run told is in the row that ended it. Its message also names the wall one of
-    # its workers hit, but no other reason of a single PR or event.
+    # What a run told is in the row that ended it. Its message also names two reasons of a
+    # single PR or event: the wall one of its workers hit, which counts here from that
+    # worker's row, and the last launch that failed, which counts only when it is what the
+    # run ended with.
     met = {
         r.run_id
         for r in records

@@ -235,10 +235,11 @@ def cap_candidates(
 ) -> tuple[list[Candidate], list[Candidate]]:
     """Keep the first *max_workers* candidates; the rest are ``over_cap``.
 
-    Candidates arrive oldest-first, with those that hit a remembered quota wall moved
-    back, so the cap starves the newest, never the backlog. A walled one comes back once
-    its wall is a day old and a target has finished without one since
-    (`auto_fix.quota_queue`), so it cannot hold the others back on every run."""
+    Candidates arrive oldest-first, with those that hit a remembered quota wall or whose
+    last launch started no agent moved back, so the cap starves the newest, never the
+    backlog. A walled one comes back once its wall is a day old and a target has had a turn
+    without one since (`auto_fix.quota_queue`), so it cannot hold the others back on every
+    run."""
     kept = list(candidates[:max_workers])
     over = [replace(c, skip_reason="over_cap") for c in candidates[max_workers:]]
     return kept, over

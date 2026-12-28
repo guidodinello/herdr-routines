@@ -1983,3 +1983,41 @@ def test_an_agent_that_started_and_took_no_input_costs_an_attempt(
     assert client.launches == [PR_NUMBER] * 3
     assert len(world.rows("agent_not_interactive")) == 3
     assert len(world.rows("max_attempts_exceeded")) == 1
+
+
+def test_a_pr_that_never_gets_a_worktree_does_not_hold_back_a_walled_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world, client = _launch_world(
+        tmp_path, monkeypatch, agent_kind="opencode", max_workers_per_tick=1
+    )
+    _git("branch", "-D", _branch_of(201), cwd=world.repo)
+    client.ending = "quota_settled"
+    world.tick(60)
+    client.ending = "idle"
+    world.gh.numbers = (201, PR_NUMBER)
+
+    _hourly(world, 2)
+
+    assert _extra_of(world.last_pr_record(201))["reason"] == "worktree_creation_failed"
+    assert client.launches == [PR_NUMBER, PR_NUMBER]
+
+
+def test_a_persons_run_has_a_stopped_pr_first_although_it_met_a_wall_that_day(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world, client = _launch_world(
+        tmp_path, monkeypatch, agent_kind="opencode", max_workers_per_tick=1
+    )
+    client.ending = "quota_settled"
+    world.tick()
+    client.broken = True
+    for _ in range(24):  # 22 hours, so the wall is still remembered
+        world.tick(55)
+    assert len(client.launches) == 25
+    client.broken, client.ending = False, "idle"
+    world.gh.numbers = (201, PR_NUMBER)
+
+    world.manual_run(world.t0 + timedelta(minutes=world.minutes + 5))
+
+    assert client.launches[25:] == [PR_NUMBER]

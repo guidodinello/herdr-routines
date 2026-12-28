@@ -426,8 +426,9 @@ def _process_event_target(
             ),
         )
 
-    # A walled event goes to the back, so a false match cannot hold back the others. One
-    # that keeps hitting the wall is tried once a day: until then it stays unhandled.
+    # A walled event goes to the back, so a false match cannot hold back the others, and so
+    # does one whose launch failed. One that keeps hitting the wall is tried once a day: until
+    # then it stays unhandled.
     candidates, waiting = quota_queue(
         history_path,
         job.name,
@@ -435,6 +436,7 @@ def _process_event_target(
         field="event_id",
         now=now,
         on_demand=on_demand,
+        first=launches.first,
     )
     skipped_count += len(waiting) + len(launches.waiting) + len(launches.stopped)
 

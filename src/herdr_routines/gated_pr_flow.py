@@ -204,8 +204,9 @@ def _process_pr_target(
         )
     looked_at.extend(elig_pr for elig_pr, _ in launches.waiting)
 
-    # A walled PR goes to the back, so a false match cannot hold back the others. One that
-    # keeps hitting the wall is tried once a day, and takes no slot until then.
+    # A walled PR goes to the back, so a false match cannot hold back the others, and so
+    # does one whose launch failed. One that keeps hitting the wall is tried once a day, and
+    # takes no slot until then.
     unspent, waiting = quota_queue(
         history_path,
         job.name,
@@ -213,6 +214,7 @@ def _process_pr_target(
         field="pr_number",
         now=now,
         on_demand=on_demand,
+        first=launches.first,
     )
     looked_at.extend(elig_pr for elig_pr, _ in waiting)
 
