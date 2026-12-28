@@ -358,7 +358,9 @@ def _process_event_target(
     # instead of re-scanning the whole file once per event (issue 078).
     exhausted_reported: set[str] = set()
     # Event id -> the tree its latest record said was left with uncommitted changes. A
-    # worker that ran since started on a clean tree, so finding it dirty again is news.
+    # worker that ran since started on a clean tree, so finding it dirty again is news. Its
+    # `running` row says so. The ending of a killed run says nothing about the tree: it
+    # only copies the event of the last worker started, which may have had its result.
     told_of_edits: dict[str, str | None] = {}
     for record in read_job(history_path, job.name):
         extra = record.extra
@@ -367,7 +369,8 @@ def _process_event_target(
             continue
         if extra.get("reason") == "max_attempts_exceeded":
             exhausted_reported.add(event_id)
-        told_of_edits[event_id] = edits_left_in(record)
+        if record.state != "interrupted_unknown":
+            told_of_edits[event_id] = edits_left_in(record)
     candidates: list[GithubEvent] = []
     for event in new_events:
         attempt = attempts[event.event_id]

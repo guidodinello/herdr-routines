@@ -3084,6 +3084,38 @@ def test_a_kill_between_two_workers_costs_the_second_event_nothing(
     assert _out_of_attempts(history_path, job) == []
 
 
+def test_a_kill_after_a_worker_left_edits_does_not_tell_of_them_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _init_repo(tmp_path)
+    for number in (7, 8):
+        _git("branch", f"feature-{number}", cwd=repo)
+    job = _make_event_job(repo, max_workers_per_tick=2)
+    client = _DirtyWorktreeClient(repo, fails=True)
+    patch_dispatch(monkeypatch, "system_boot_epoch", lambda: None)
+    history_path, tick = _gated_ticks(
+        job, tmp_path, monkeypatch, ScriptedEventGh([7, 8]), client
+    )
+    _raise_on_sync(monkeypatch, 3, _TickKilled())
+
+    with pytest.raises(_TickKilled):
+        tick(1)
+    for minute in (30, 31):
+        tick(minute)
+
+    # The later polls ran: event 8 got its worker, and each tree is told of once.
+    assert _dispatched_numbers(client) == [7, 8]
+    [ending] = [
+        r for r in read_job(history_path, job.name) if r.state == "interrupted_unknown"
+    ]
+    assert _extra(ending)["event_number"] == 7
+    blocked = [t for t, _, _ in client.notifications if t.endswith("blocked")]
+    assert blocked == [
+        f"herdr-routines: {job.name} event evt-pr-{n}-{EVENT_LABEL} blocked"
+        for n in (7, 8)
+    ]
+
+
 def test_a_checkout_that_gets_busy_between_two_workers_closes_the_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
