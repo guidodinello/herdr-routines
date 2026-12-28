@@ -183,9 +183,10 @@ class FakeGitHub:
         if not isinstance(found, Mapping):
             return cast(T, found)
         key = f"{owner}/{repo}#{number}"
+        by_pr = cast(Mapping[str | int, T], found)
         for known in (key, number):
-            if known in found:
-                return found[known]
+            if known in by_pr:
+                return by_pr[known]
         if isinstance(found, defaultdict):
             return found[key]
         raise AssertionError(f"FakeGitHub has no answer for {method} of {key}")
