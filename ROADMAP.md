@@ -394,6 +394,8 @@ considered met). One-liner index; full detail in the issue file.
   [`143`](docs/process/issues/143-pr-without-a-head-is-never-told.md)
 - **A run by hand and a PR out of attempts** — the run does not say why it left the PR alone. →
   [`144`](docs/process/issues/144-manual-run-is-silent-about-a-spent-pr.md)
+- **An event job on opened issues** — it starts with the newest, so an old one can wait for good. →
+  [`145`](docs/process/issues/145-event-job-starts-with-the-newest-issue.md)
 
 ## Later
 
