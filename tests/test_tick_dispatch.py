@@ -28,10 +28,11 @@ from herdr_routines.auto_fix import (
 )
 from herdr_routines.config import GateCheck, Job, RoutinesConfig
 from herdr_routines.findings import ledger_path, load_ledger
-from herdr_routines.github import GitHubError
+from herdr_routines.github import GitHubError, ReviewSearch
 from herdr_routines.herdr import HerdrCliError, PromptWatchdogKilled
 from herdr_routines.history import (
     STALE_MARGIN,
+    HistoryExtra,
     HistoryRecord,
     append,
     default_reports_dir,
@@ -1674,3 +1675,136 @@ def test_the_fix_pr_is_looked_for_once_for_each_agent(
 
     record, _extra = _last_audit(history)
     assert (record.state, len(asked)) == ("done", 1)
+
+
+# -- a review target that keeps hitting the quota wall (issue 117) ----------------------
+
+
+def _tick_reviews(env: ReviewEnv, *, minutes: int) -> None:
+    tick.run_tick(
+        RoutinesConfig(jobs=(env.job,)),
+        env.history,
+        client=env.client,  # type: ignore[arg-type]
+        now=NOW + timedelta(minutes=minutes),
+    )
+
+
+def _wall() -> PromptWatchdogKilled:
+    return PromptWatchdogKilled(
+        "failure marker matched",
+        marker="Free usage exceeded",
+        screen_text="Error: Free usage exceeded",
+    )
+
+
+def test_one_five_hour_quota_window_never_puts_a_review_off_by_a_day(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A review job has no wait after a wall, so its cron alone sets how many it meets."""
+    walled = {"now": True}
+
+    def on_prompt(text: str) -> None:
+        if walled["now"]:
+            raise _wall()
+        _mark_posted(env.gh)(text)
+
+    env = _review_env(
+        tmp_path,
+        monkeypatch,
+        prs=(_pr(1),),
+        client=lambda _gh: ReviewHerdrClient(on_prompt=on_prompt),
+        cron="*/20 * * * *",
+    )
+    for minutes in range(0, 301, 20):
+        _tick_reviews(env, minutes=minutes)
+    assert len(env.client.started) == 16
+
+    walled["now"] = False
+    _tick_reviews(env, minutes=320)
+
+    assert len(env.client.started) == 17
+    assert env.target_records()[-1].state == "done"
+
+
+def test_a_review_target_that_always_matches_is_tried_once_a_day_after_eight_walls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def on_prompt(text: str) -> None:
+        if "acme/widgets#1" in text:
+            raise _wall()
+        _mark_posted(env.gh)(text)
+
+    env = _review_env(
+        tmp_path,
+        monkeypatch,
+        prs=(_pr(1),),
+        client=lambda _gh: ReviewHerdrClient(on_prompt=on_prompt),
+        max_workers_per_tick=1,
+        cron="0 * * * *",
+    )
+    for hour in range(8):
+        _tick_reviews(env, minutes=60 * hour)
+    # A new target whose own wall is later than the waiting one's, so it sorts behind it.
+    env.gh.search = ReviewSearch(
+        prs=(_pr(1), _pr(2, created_at="2026-10-02T00:00:00Z"))
+    )
+    append(
+        env.history,
+        HistoryRecord(
+            ts=NOW + timedelta(hours=7, minutes=30),
+            job=env.job.name,
+            state="failed",
+            run_id="earlier",
+            extra={"target_key": "acme/widgets#2", "reason": "quota_exhausted"},
+        ),
+    )
+
+    _tick_reviews(env, minutes=60 * 8)
+
+    second = env.target_records()[-1]
+    assert second.extra is not None
+    assert (second.state, second.extra["target_key"]) == ("done", "acme/widgets#2")
+    report = (default_reports_dir() / f"review-{env.run_id()}.md").read_text()
+    assert "- acme/widgets#1: quota_wait" in report
+    assert "- **Failed**: 0" in report
+
+    for hour in range(13, 8 + 2 * 24, 6):
+        _tick_reviews(env, minutes=60 * hour)
+    tried_at = [
+        (r.ts - NOW) // timedelta(hours=1)
+        for r in env.target_records()
+        if r.extra and r.extra["target_key"] == "acme/widgets#1"
+    ]
+    assert tried_at == [*range(8), 31, 55]
+
+
+@pytest.mark.parametrize("trigger", ["request", "manual"])
+def test_a_run_a_person_asked_for_tries_a_waiting_review_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trigger: str
+) -> None:
+    def on_prompt(_text: str) -> None:
+        raise _wall()
+
+    env = _review_env(
+        tmp_path,
+        monkeypatch,
+        prs=(_pr(1),),
+        client=lambda _gh: ReviewHerdrClient(on_prompt=on_prompt),
+        cron="0 * * * *",
+    )
+    for hour in range(9):
+        _tick_reviews(env, minutes=60 * hour)
+    assert len(env.client.started) == 8
+
+    at = NOW + timedelta(hours=8, minutes=5)
+    tick.dispatch_manual_occurrence(
+        env.job,
+        env.history,
+        dispatch_common.Occurrence(
+            runner.make_run_id(env.job.name, at), HistoryExtra(trigger=trigger)
+        ),
+        client=env.client,  # type: ignore[arg-type]
+        now=at,
+    )
+
+    assert len(env.client.started) == 9

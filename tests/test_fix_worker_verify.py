@@ -93,6 +93,8 @@ class FakeGh:
         self.head = SHA_BEFORE
         self.numbers = numbers
         self.pushed: set[int] = set()
+        # The head of a PR that moves on its own, instead of `head`.
+        self.heads: dict[int, str] = {}
         self.unknown_head: set[int] = set()
         self.threads: dict[str, list[dict[str, Any]]] = {
             tid: [_comment("testuser", "please fix", "2026-10-21T04:00:00Z")]
@@ -138,7 +140,7 @@ class FakeGh:
         )
 
     def _head_of(self, number: int) -> str:
-        return SHA_AFTER if number in self.pushed else self.head
+        return SHA_AFTER if number in self.pushed else self.heads.get(number, self.head)
 
     def _open_prs(self) -> tuple[PullRequestDetail, ...]:
         return tuple(
@@ -680,7 +682,7 @@ def test_only_the_first_quota_wall_in_a_row_notifies(
 
     (first,) = world.wall_notifications()
     until = (walled_at + timedelta(minutes=55)).isoformat()
-    assert f"next worker after {until}" in (first[1] or "")
+    assert f"no worker before {until}" in (first[1] or "")
 
     world.client.ending = "idle"
     world.tick(56)  # a finished run: the outage is over
@@ -885,7 +887,8 @@ def test_two_prs_that_always_match_do_not_starve_the_third(
 def test_a_quota_streak_notifies_again_once_a_day(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    world = _opencode_world(tmp_path, monkeypatch)
+    # Four PRs that take turns, so none has enough walls to wait a day (issue 117).
+    world = _opencode_world(tmp_path, monkeypatch, numbers=(201, 202, 203, 204))
     world.client.ending = "quota_settled"
 
     for _ in range(25):  # hours 0 to 24
@@ -895,7 +898,7 @@ def test_a_quota_streak_notifies_again_once_a_day(
     bodies = [body or "" for _, body, _ in world.wall_notifications()]
     assert len(bodies) == 2
     for body in bodies:
-        assert f"PR #{PR_NUMBER}: failure marker matched: 'Free usage exceeded'" in body
+        assert "PR #201: failure marker matched: 'Free usage exceeded'" in body
 
 
 @pytest.mark.parametrize("trigger", ["request", "manual"])
@@ -1515,3 +1518,148 @@ def test_a_busy_checkout_after_a_skipped_pr_leaves_the_occurrence_owed(
 
     (worker,) = world.client.started
     assert "-pr202-" in worker
+
+
+# -- issue 117: a target that keeps hitting the quota wall is tried once a day ------------
+
+
+def _eight_walls(world: World) -> None:
+    """The lone PR hits the wall on 8 hourly runs."""
+    world.client.ending = "quota_settled"
+    for _ in range(8):
+        world.tick(60)
+    assert world.client.prompts == 8
+
+
+def test_a_pr_that_always_matches_is_tried_hourly_eight_times_then_once_a_day(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Beside a PR that finishes on every run, so the queue forgets each day-old wall."""
+    world = _opencode_world(
+        tmp_path, monkeypatch, numbers=(201, PR_NUMBER), max_attempts_per_target=100
+    )
+    world.client.marker_on = {201}
+
+    def push(cwd: str) -> None:
+        if cwd == str(world.retained):
+            world.gh.heads[PR_NUMBER] = f"sha-{world.client.prompts}"
+
+    world.client.on_prompt = push
+    tried_at: list[int] = []
+    for minutes in [60] * 8 + [6 * 60] * 28:  # 8 hours, then a week
+        before = _pr_numbers(world.client).count(201)
+        world.tick(minutes)
+        if _pr_numbers(world.client).count(201) > before:
+            tried_at.append(world.minutes // 60)
+
+    assert tried_at == [*range(1, 9), *range(32, 8 + 7 * 24 + 1, 24)]
+    assert {r.state for r in world.pr_records(PR_NUMBER)} == {"done"}
+    # Every run but the first, where PR 201 went first and its wall held the other back.
+    assert len(world.pr_records(PR_NUMBER)) == 35
+    bodies = [body or "" for _, body, _ in world.wall_notifications()]
+    assert len(bodies) == 1 + 7  # the first, then one for each daily try
+    assert all("PR #201: failure marker matched" in body for body in bodies)
+
+
+def test_a_waiting_pr_takes_no_slot_and_the_report_counts_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _opencode_world(tmp_path, monkeypatch, max_workers_per_tick=1)
+    _eight_walls(world)
+    world.gh.numbers = (201, PR_NUMBER)
+    # A later wall sorts PR 201 behind the waiting one.
+    append(
+        world.history_path,
+        HistoryRecord(
+            ts=world.t0 + timedelta(minutes=world.minutes + 1),
+            job=world.job.name,
+            state="failed",
+            run_id="earlier",
+            extra=HistoryExtra(pr_number=201, reason="quota_exhausted", attempt=0),
+        ),
+    )
+    world.client.ending = "idle"
+
+    world.tick(60)
+
+    assert _pr_numbers(world.client)[8:] == [201]
+    assert "dispatched=1, skipped=1" in world.summary
+    report = world.tick_report(world.last_pr_record(201))
+    assert "- **Waiting a day (quota)**: 1" in report
+    assert f"- PR #{PR_NUMBER}: ci_failure" in report
+
+
+def test_a_worker_that_ends_without_a_wall_brings_back_the_hourly_tries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _opencode_world(tmp_path, monkeypatch)
+    _eight_walls(world)
+    world.tick(60)
+    assert world.client.prompts == 8
+
+    world.client.ending = "idle"  # pushes nothing: failed, for another reason
+    world.tick(23 * 60)
+    assert world.client.prompts == 9
+    world.client.ending = "quota_settled"
+    for _ in range(3):
+        world.tick(60)
+
+    assert world.client.prompts == 12
+
+
+def test_rows_that_end_no_worker_neither_count_as_a_wall_nor_reset_the_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _opencode_world(tmp_path, monkeypatch, max_attempts_per_target=100)
+    world.client.ending = "quota_settled"
+    for _ in range(4):
+        world.tick(60)
+    row = partial(
+        HistoryRecord,
+        ts=world.t0 + timedelta(minutes=world.minutes + 1),
+        job=world.job.name,
+        run_id="killed",
+    )
+    about_pr = HistoryExtra(pr_number=PR_NUMBER)
+    append(world.history_path, row(state="running", extra=about_pr))
+    append(world.history_path, row(state="skipped", extra=about_pr))
+    append(world.history_path, row(state="interrupted_unknown", extra=about_pr))
+    append(world.history_path, row(state="interrupted_unknown"))  # ends that run
+
+    for _ in range(4):
+        world.tick(60)
+    assert world.client.prompts == 8
+    for _ in range(4):
+        world.tick(60)
+
+    assert world.client.prompts == 8
+
+
+@pytest.mark.parametrize("trigger", ["request", "manual"])
+def test_a_run_a_person_asked_for_tries_a_waiting_pr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trigger: str
+) -> None:
+    world = _opencode_world(tmp_path, monkeypatch)
+    _eight_walls(world)
+    now = world.tick(60)
+    assert world.client.prompts == 8
+
+    world.manual_run(now + timedelta(minutes=5), trigger=trigger)
+
+    assert world.client.prompts == 9
+
+
+def test_every_pr_is_tried_within_a_day_of_the_end_of_a_long_outage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _opencode_world(tmp_path, monkeypatch, numbers=(201, 202, 203))
+    world.client.ending = "quota_settled"
+    for _ in range(3 * 24):
+        world.tick(60)
+    during = world.client.prompts
+
+    world.client.ending = "idle"
+    for _ in range(24):
+        world.tick(60)
+
+    assert set(_pr_numbers(world.client)[during:]) == {201, 202, 203}
