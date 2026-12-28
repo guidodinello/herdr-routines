@@ -396,6 +396,24 @@ considered met). One-liner index; full detail in the issue file.
   [`144`](docs/process/issues/144-manual-run-is-silent-about-a-spent-pr.md)
 - **An event job on opened issues** — it starts with the newest, so an old one can wait for good. →
   [`145`](docs/process/issues/145-event-job-starts-with-the-newest-issue.md)
+- **A base gate or audit that kills the tick** — it is started again without end. →
+  [`146`](docs/process/issues/146-killed-base-gate-or-audit-costs-nothing.md)
+- **The checks for a live worker** — one on PR 70 also holds back PR 7, and an idle one holds back nothing. →
+  [`147`](docs/process/issues/147-live-worker-checks-match-too-much-and-too-little.md)
+- **Review agents after a reboot** — they are not closed and keep their memory. →
+  [`148`](docs/process/issues/148-review-agents-stay-after-a-reboot.md)
+- **A cron with `R`** — its time is drawn again at every read. →
+  [`149`](docs/process/issues/149-random-cron-is-drawn-at-every-read.md)
+- **One broken job file** — `status` lists no job and the digest is not sent. →
+  [`150`](docs/process/issues/150-one-broken-job-file-hides-the-others.md)
+- **A review that failed in a run that was killed later** — nobody is told. →
+  [`151`](docs/process/issues/151-failed-review-is-lost-when-the-run-is-killed.md)
+- **`run --run-id` after a kill** — a launch that fails early gives the attempt back. →
+  [`152`](docs/process/issues/152-run-id-after-a-kill-gives-an-attempt-back.md)
+- **Edits of a killed event worker** — the message names the event but not the folder. →
+  [`153`](docs/process/issues/153-edits-of-a-killed-event-worker-are-not-named.md)
+- **A PR or review given up too early** — its agent may still be working on it. →
+  [`154`](docs/process/issues/154-target-given-up-while-its-agent-still-works.md)
 
 ## Later
 
