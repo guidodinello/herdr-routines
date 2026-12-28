@@ -225,7 +225,7 @@ def test_cmd_run_pipeline_dry_run_prints_systemd_argv(
     assert "systemd-run" in out
     argv = out.split()
     assert argv[argv.index("--repo-parent") + 1] == str(repo)
-    # Nothing in the launcher reads these any more (issue 123).
+    # Left from the orchestrator agent: no caller passes these (issue 123).
     assert not {
         "--agent-name",
         "--agent-kind",

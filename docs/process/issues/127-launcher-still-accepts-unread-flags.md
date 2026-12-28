@@ -20,6 +20,9 @@ know.
 Drop the five flags from the launcher, from its usage text and from the comment above it.
 `--deadline-epoch` becomes required: its default comes from `--wait-timeout-ms`.
 
+`Job.prompt_file` goes too, once the job file on the Pi no longer sets it: a key the loader does not know
+is an error.
+
 ## Acceptance
 
 - The launcher refuses each of the five flags, and a launch without `--deadline-epoch`.
@@ -28,3 +31,4 @@ Drop the five flags from the launcher, from its usage text and from the comment 
 ## Log
 
 - **2026-12-28**: split off from issue 123, as its last step.
+- **2026-12-28**: added `Job.prompt_file`, which only keeps old job files loading.
