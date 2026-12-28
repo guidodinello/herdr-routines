@@ -32,7 +32,7 @@ from itertools import takewhile
 from typing import Literal, TypedDict
 from zoneinfo import ZoneInfo
 
-from croniter import croniter
+from croniter import CroniterBadDateError, croniter
 
 from herdr_routines.config import MULTI_TARGET_SELECTORS, GateCheck, Job
 from herdr_routines.history import (
@@ -53,9 +53,15 @@ PIPELINE_RECONCILE_GRACE_MS = 60 * 60 * 1000  # 1h
 # Worktree add/remove and pr_health polling, on top of a run's own agents and checks.
 GATE_SLOP_MS = 60_000
 
-# Upper bound for next-fire search; a valid crontab fires at least once a year except
-# for leap-day-only expressions ("0 0 29 2 *"), which legitimately render as "never".
+# Upper bound for next-fire search. A cron with no fire within it renders as "never": one
+# for the leap day only ("0 0 29 2 *") can be years away, and some have no fire left at all.
 NEXT_FIRE_HORIZON = timedelta(days=366)
+
+# Where `ever_fires` looks: croniter's year field runs from 1970 to 2099, and it searches
+# strictly after its start. Both are fixed, so that the answer for a cron never changes with
+# the day it is asked.
+_YEAR_FIELD_START = datetime(1969, 12, 31, tzinfo=UTC)
+_YEAR_FIELD_SPAN = 130
 
 
 class Decision(Enum):
@@ -111,20 +117,41 @@ ScheduleResult = NotScheduled | NotDue | Due
 
 def _occurrences_after(cron: str, tz_name: str, after: datetime) -> Iterator[datetime]:
     """Every occurrence strictly after `after` (tz-aware), in order, as datetimes in tz_name.
+    Ends when croniter finds no further date, which it looks for up to 50 years ahead.
 
     When the clocks go back, an hour of local times comes twice. As in Debian's cron, a cron
     at a set time runs at the first of the two only, and one whose minute or hour field starts
     with `*` runs at both. The rule looks at the occurrence alone, not at what else was asked
-    for in the same call: a tick asks again every few minutes (issue 116)."""
+    for in the same call: a tick asks again every few minutes (issue 116). croniter itself
+    leaves out the second pass for some wildcard crons limited to certain dates: in
+    Europe/Madrid `*/5 2 25 10 *` gives 12 runs in 2026, and `*/5 2 * * *` gives 24 that
+    day."""
     it = croniter(cron, after.astimezone(ZoneInfo(tz_name)))
     # The fields as written, with `@hourly` and the like spelled out.
     minute, hour = it.expressions[:2]
     at_set_time = not minute.startswith("*") and not hour.startswith("*")
     while True:
-        occurrence = it.get_next(datetime)
+        # Ended here and not in the callers: one that reads past a cron's last date would
+        # lose that date too.
+        try:
+            occurrence = it.get_next(datetime)
+        except CroniterBadDateError:
+            return
         # `fold` is 1 only on the second pass over a repeated local time.
         if not (at_set_time and occurrence.fold):
             yield occurrence
+
+
+def ever_fires(cron: str) -> bool:
+    """Whether any date matches `cron`, past ones included: `0 0 30 2 *` has none."""
+    dates = croniter(
+        cron, _YEAR_FIELD_START, max_years_between_matches=_YEAR_FIELD_SPAN
+    )
+    try:
+        dates.get_next(datetime)
+    except CroniterBadDateError:
+        return False
+    return True
 
 
 def occurrences_since(
@@ -137,9 +164,10 @@ def occurrences_since(
     )
 
 
-def next_occurrence_after(cron: str, tz_name: str, after: datetime) -> datetime:
-    """The next cron occurrence strictly after `after`, for `next_fire`."""
-    return next(_occurrences_after(cron, tz_name, after))
+def next_occurrence_after(cron: str, tz_name: str, after: datetime) -> datetime | None:
+    """The next cron occurrence strictly after `after`, for `next_fire`, or None if no date
+    is left."""
+    return next(_occurrences_after(cron, tz_name, after), None)
 
 
 def effective_cron(job: Job) -> str | None:
@@ -173,7 +201,9 @@ def next_fire(job: Job, *, now: datetime) -> datetime | None:
     if cron is None:
         return None
     fire = next_occurrence_after(cron, job.timezone, now)
-    return fire if fire <= now.astimezone(UTC) + NEXT_FIRE_HORIZON else None
+    if fire is None or fire > now.astimezone(UTC) + NEXT_FIRE_HORIZON:
+        return None
+    return fire
 
 
 def _is_off_schedule(record: HistoryRecord) -> bool:
