@@ -46,7 +46,12 @@ from herdr_routines.auto_fix import (
 )
 from herdr_routines.config import GateCheck, GithubEventMatch, Job, RoutinesConfig
 from herdr_routines.config_file import ConfigError
-from herdr_routines.dispatch_common import _WorkerFailed, _WorkerResult, _WorkerSettled
+from herdr_routines.dispatch_common import (
+    Occurrence,
+    _WorkerFailed,
+    _WorkerResult,
+    _WorkerSettled,
+)
 from herdr_routines.gated_event_flow import _verify_event_worker
 from herdr_routines.github import (
     AuthoredText,
@@ -56,9 +61,10 @@ from herdr_routines.github import (
     ReviewSearch,
 )
 from herdr_routines.herdr import HerdrCliError, PromptWatchdogKilled
-from herdr_routines.history import HistoryRecord, append, read_job
+from herdr_routines.history import HistoryExtra, HistoryRecord, append, read_job
 from herdr_routines.repos import CheckoutBusy
-from herdr_routines.tick import run_tick
+from herdr_routines.runner import make_run_id
+from herdr_routines.tick import dispatch_manual_occurrence, run_tick
 from tests.dispatch_modules import patch_dispatch
 from tests.fake_github import FakeGitHub, check, feedback, issue, pr
 from tests.gh_wire import GhWire, Json, read_wire, wire_check
@@ -1373,8 +1379,8 @@ def test_head_ref_check_that_cannot_run_is_a_retried_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """When the branch-name check itself cannot run, the event is neither dispatched nor
-    written off as invalid: it is a failed attempt, retried on later ticks within the
-    event's budget."""
+    written off as invalid: it is a failed launch, retried after a wait, and costs
+    none of the event's attempts (issue 121)."""
     repo = _init_repo(tmp_path)
     job = _make_event_job(repo, max_attempts_per_target=2)
     gh = _PrPollGh([_poll_pr(7, isCrossRepository=False)])
@@ -1390,7 +1396,7 @@ def test_head_ref_check_that_cannot_run_is_a_retried_failure(
     git = _NoGit()
     patch_dispatch(monkeypatch, "subprocess", git)
 
-    for minute in (1, 2, 3):
+    for minute in (1, 2, 56, 111):
         tick(minute)
 
     assert git.worktree_adds() == []
@@ -1399,9 +1405,9 @@ def test_head_ref_check_that_cannot_run_is_a_retried_failure(
     reasons = [
         r.extra.get("reason") for r in read_job(history_path, job.name) if r.extra
     ]
-    assert reasons.count("head_ref_check_failed") == 2, "retried up to the budget"
+    assert reasons.count("head_ref_check_failed") == 3, "retried after each wait"
     assert "invalid_head_ref" not in reasons
-    assert "max_attempts_exceeded" in reasons
+    assert "max_attempts_exceeded" not in reasons
 
 
 # -- issue 070 AC 2: a dirty retained worktree is refused, not retried into the budget ----
@@ -1723,7 +1729,7 @@ def test_event_worker_failure_reason_preserved(
             worktree_path=str(repo),
         ),
     )
-    tick(2)
+    tick(57)  # after the wait that follows a failed launch
     [record] = _gate_attempt_records(history_path, job.name)[1:]
     assert record.state == "failed"
     assert record.extra is not None
@@ -3174,3 +3180,210 @@ def test_a_poll_that_cannot_make_the_worktree_writes_no_running_row(
     assert _extra(attempt)["reason"] == "worktree_creation_failed"
     states = [r.state for r in read_job(history_path, job.name)]
     assert states == ["registered", "failed", "failed"]
+
+
+# -- issue 121: a launch that starts no agent costs no attempt, and has its own limit ------
+
+# What herdr 0.9.5 answers for a binary that does not exist, or that exits at once.
+START_TIMEOUT = (
+    'herdr server error running agent start: {"code":"timeout",'
+    '"message":"timed out waiting for agent startup"}'
+)
+
+
+class _LaunchClient(_PerEventClient):
+    """`_PerEventClient` for which no agent starts while `broken`."""
+
+    def __init__(
+        self, *, kills: tuple[int, ...] = (), fails: tuple[int, ...] = ()
+    ) -> None:
+        super().__init__(kills=kills, fails=fails)
+        self.broken = True
+        self.launches = 0
+
+    def agent_start(self, **kwargs: Any) -> None:
+        self.launches += 1
+        if self.broken:
+            raise HerdrCliError(START_TIMEOUT, exit_code=1)
+        super().agent_start(**kwargs)
+
+
+def _every_5_minutes(
+    tick: Callable[[int], None], *, hours: tuple[float, float]
+) -> None:
+    start, end = hours
+    for minute in range(int(start * 60) + 5, int(end * 60) + 1, 5):
+        tick(minute)
+
+
+def _by_hand(
+    job: Job, history_path: Path, client: RecordingHerdrClient, *, hour: float
+) -> None:
+    """What `herdr-routines run` does, `hour` hours after the job was registered."""
+    at = datetime(2026, 10, 13, 5, 0, tzinfo=UTC) + timedelta(hours=hour)
+    dispatch_manual_occurrence(
+        job,
+        history_path,
+        Occurrence(make_run_id(job.name, at), HistoryExtra(trigger="manual")),
+        client=client,  # type: ignore[arg-type]
+        now=at,
+    )
+
+
+def _started_attempts(history_path: Path, job: Job) -> list[int]:
+    """The `attempt` of each worker whose agent started."""
+    return [
+        _extra(r)["attempt"]
+        for r in _gate_attempt_records(history_path, job.name)
+        if _extra(r).get("reason") != "agent_start_failed"
+    ]
+
+
+def _given_up(history_path: Path, job: Job) -> list[HistoryRecord]:
+    return [
+        r
+        for r in read_job(history_path, job.name)
+        if _extra(r).get("reason") == "launch_limit_reached"
+    ]
+
+
+def test_an_event_whose_launches_failed_keeps_all_its_attempts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job = _make_event_job(_init_repo(tmp_path))
+    client = _LaunchClient(fails=(7,))
+    history_path, tick = _polled(job, tmp_path, monkeypatch, client, events=[7])
+    _every_5_minutes(tick, hours=(0, 20.5))
+    assert client.launches == 23
+
+    client.broken = False
+    _every_5_minutes(tick, hours=(20.5, 22))
+
+    assert _started_attempts(history_path, job) == [0, 1, 2]
+    assert _out_of_attempts(history_path, job) == [7]
+    assert _given_up(history_path, job) == []
+
+
+def test_an_event_whose_launches_keep_failing_is_stopped_with_one_row_and_one_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job = _make_event_job(_init_repo(tmp_path))
+    client = _LaunchClient()
+    history_path, tick = _polled(job, tmp_path, monkeypatch, client, events=[7])
+    _every_5_minutes(tick, hours=(0, 22.5))
+    rows, told = read_job(history_path, job.name), list(client.notifications)
+
+    _every_5_minutes(tick, hours=(22.5, 30))
+
+    assert client.launches == 24
+    [row] = _given_up(history_path, job)
+    assert (row.state, _extra(row)["event_number"]) == ("skipped", 7)
+    assert _extra(row)["error"] == f"agent_start_failed: {START_TIMEOUT}"
+    [body] = [b or "" for t, b, _ in client.notifications if t.endswith("given up")]
+    assert "24 launches in a row started no agent" in body
+    assert "last: agent_start_failed" in body
+    assert f"`herdr-routines run {job.name}`" in body
+    # The polls after the stop leave no trace at all.
+    assert read_job(history_path, job.name) == rows
+    assert client.notifications == told
+
+
+def test_a_fault_of_12_hours_costs_an_event_nothing_and_is_told_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job = _make_event_job(_init_repo(tmp_path))
+    client = _LaunchClient()
+    history_path, tick = _polled(job, tmp_path, monkeypatch, client, events=[7])
+    _every_5_minutes(tick, hours=(0, 12))
+    assert client.launches == 14
+    [(title, body, _)] = client.notifications
+    assert title == f"herdr-routines: {job.name} failed"
+    event = f"evt-pr-7-{EVENT_LABEL}"
+    assert f"event {event}: agent_start_failed, no agent started" in (body or "")
+
+    client.broken = False
+    _every_5_minutes(tick, hours=(12, 13))
+
+    assert _started_attempts(history_path, job) == [0]
+    assert _given_up(history_path, job) == []
+
+
+def test_a_run_a_person_asked_for_brings_back_a_stopped_event(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It finds the event only because a stopped one stays out of the watermark."""
+    job = _make_event_job(_init_repo(tmp_path))
+    client = _LaunchClient(fails=(7,))
+    history_path, tick = _polled(job, tmp_path, monkeypatch, client, events=[7])
+    _every_5_minutes(tick, hours=(0, 24))
+    assert client.launches == 24
+    sent = len(client.notifications)
+
+    _by_hand(job, history_path, client, hour=24.01)
+    assert client.launches == 25
+    assert len(client.notifications) == sent + 1
+    _every_5_minutes(tick, hours=(24.1, 26))
+    assert client.launches == 25
+    assert len(client.notifications) == sent + 1
+    assert len(_given_up(history_path, job)) == 1
+
+    client.broken = False
+    _by_hand(job, history_path, client, hour=26.01)
+    assert _started_attempts(history_path, job) == [0]
+    tick(26 * 60 + 5)
+
+    assert _started_attempts(history_path, job) == [0, 1]
+
+
+def test_an_event_that_failed_launches_had_spent_comes_back_and_is_reported_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The rows on disk from before failed launches stopped counting."""
+    job = _make_event_job(_init_repo(tmp_path))
+    client = _LaunchClient(fails=(7,))
+    client.broken = False
+    history_path, tick = _polled(job, tmp_path, monkeypatch, client, events=[7])
+    for hour, state, reason in (
+        (1, "failed", "agent_start_failed"),
+        (2, "failed", "agent_start_failed"),
+        (3, "failed", "agent_start_failed"),
+        (4, "skipped", "max_attempts_exceeded"),
+    ):
+        append(
+            history_path,
+            HistoryRecord(
+                ts=datetime(2026, 10, 13, hour, tzinfo=UTC),
+                job=job.name,
+                state=cast(Any, state),
+                run_id=f"old-{hour}",
+                extra=HistoryExtra(
+                    event_id=f"evt-pr-7-{EVENT_LABEL}",
+                    event_number=7,
+                    reason=cast(Any, reason),
+                ),
+            ),
+        )
+
+    _every_5_minutes(tick, hours=(0, 1))
+
+    assert _dispatched_numbers(client) == [7, 7, 7]
+    assert _out_of_attempts(history_path, job) == [7, 7]  # the old one, and one new
+    told = [b for _, b, _ in client.notifications if "max_attempts" in (b or "")]
+    assert len(told) == 1
+
+
+def test_a_killed_worker_costs_an_attempt_after_a_launch_that_cost_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job = _make_event_job(_init_repo(tmp_path), max_attempts_per_target=1)
+    client = _LaunchClient(kills=(7,))
+    history_path, tick = _polled(job, tmp_path, monkeypatch, client, events=[7])
+    tick(5)
+    assert client.launches == 1
+
+    client.broken = False
+    _every_5_minutes(tick, hours=(0.1, 4))
+
+    assert client.launches == 2
+    assert _dispatched_numbers(client) == [7]
+    assert _out_of_attempts(history_path, job) == [7]

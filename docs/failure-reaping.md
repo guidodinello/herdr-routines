@@ -176,8 +176,9 @@ hold a false one:
   `auto_fix.QUOTA_WALLS_IN_A_ROW` (8) or more in a row **and** they span more than
   `auto_fix.QUOTA_USAGE_WINDOW` (5 hours), so one usage window never puts a target off by a
   day. Only a worker that ends on that target without a wall (`done`, or `failed` for another
-  reason) starts the count again; it is never forgotten by age. A waiting target takes no
-  slot and gets no history row. A run a person asked for tries it anyway.
+  reason) starts the count again; it is never forgotten by age. A launch that started no agent
+  (below) does not. A waiting target takes no slot and gets no history row. A run a person
+  asked for tries it anyway.
 - A gated job (PR, event and base) tells the first wall of a streak, then once every
   `auto_fix.QUOTA_WALL_MEMORY` (24 hours) less one tick, so that a timer that fires a few
   seconds early does not skip a day, naming the target and the marker that matched
@@ -187,6 +188,31 @@ hold a false one:
   `repo_sync_failed`, `repo_detection_failed`, `pr_list_failed`, `gh_auth_missing`) is told by
   the same rule, and so is what keeps raising. Multi-target routines and audits tell every failed
   run.
+
+**A launch that starts no agent** (issue 121) uses up no fix attempt of its PR or event. The
+criterion is what herdr said: `herdr agent start` returns once it detected the agent's process, so
+a launch is free when that call failed or was never made (`clone_failed`, `repo_sync_failed`,
+`report_dir_creation_failed`, `worktree_creation_failed`, `head_ref_check_failed`,
+`pane_creation_failed`, `agent_start_failed`). From the moment herdr reported the agent it costs an
+attempt, `agent_not_interactive` included, and so does a row that cannot tell. `Rule.spends` in
+`reasons.py` says it for each reason. Failed launches have a limit of their own
+(`auto_fix.launch_queue`):
+
+- After one, that target waits `auto_fix.LAUNCH_WAIT` (55 minutes) and goes to the back of the
+  queue. The wait turns the count into time, whatever the cadence.
+- After `auto_fix.LAUNCH_LIMIT` (24) in a row, which takes at least 21 hours, the tick no longer
+  launches it: one `launch_limit_reached` row and one message. A night without a working binary
+  stays well under that.
+- An agent that starts on the target begins the count again. So does a gap of more than
+  `auto_fix.LAUNCH_MEMORY` (8 days) between two failed launches before the limit.
+- A run a person asked for ignores the wait and the stop, and has the stopped targets first. It is
+  the way back: once an agent starts, the tick launches the target again too.
+- A run in which a launch failed and no agent started ends as `launch_failed`, told once and then
+  once a day. A run in between whose targets only wait does not end that quiet time.
+
+A fault of more than about a day stops every open PR or event it touches, with one message each.
+A person's run then brings back at most `max_workers_per_tick` of them, so it may have to be
+repeated.
 
 ### 3.3 Visible-screen reader + failure tails (G3)
 

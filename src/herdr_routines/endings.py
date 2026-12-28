@@ -4,9 +4,10 @@ An ending is the one history row that closes a run, followed by at most one mess
 row first: a row records what happened, not that a message arrived. No error from sending a
 message leaves this module.
 
-A failure that lasts is told once while it lasts: the quota wall of a gated job, and its
-repository or GitHub out of reach, are told by the first run that meets one, then once a
-day, until another run of the job finishes. So is what keeps raising in one, and an event
+A failure that lasts is told once while it lasts: the quota wall of a gated job, its
+repository or GitHub out of reach, and launches that start no agent, are told by the first
+run that meets one, then once a day, until another run of the job finishes (for the
+launches, one that started a worker). So is what keeps raising in one, and an event
 poll's outage, until a poll that answered is recorded. A run a person asked for always
 tells.
 
@@ -93,6 +94,8 @@ _LASTING: Final[tuple[frozenset[Reason | ReasonText], ...]] = (
             "gh_auth_missing",
         }
     ),
+    # A launch failed and no agent started in the whole run (issue 121).
+    frozenset({"launch_failed"}),
 )
 
 
@@ -179,6 +182,14 @@ def _told_recently(
                 record.state not in ("done", "failed")
                 or record.run_id in (None, run_id)
                 or is_progress(record)
+            ):
+                continue
+            # A run between two launches starts nothing, because its targets wait, so it
+            # does not show that launches work again.
+            if (
+                "launch_failed" in group
+                and record.run_id not in met
+                and not (record.extra or {}).get("dispatched")
             ):
                 continue
             # A person was told whatever the streak, so it starts again from there.

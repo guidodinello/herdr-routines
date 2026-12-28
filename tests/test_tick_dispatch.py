@@ -1808,3 +1808,37 @@ def test_a_run_a_person_asked_for_tries_a_waiting_review_target(
     )
 
     assert len(env.client.started) == 9
+
+
+# -- issue 121: a failed launch does not start a review target's count of walls again -----
+
+
+def test_a_review_that_meets_walls_and_failed_launches_in_turn_is_tried_once_a_day(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class OtherLaunchFails(ReviewHerdrClient):
+        def agent_start(self, **kwargs: Any) -> None:
+            super().agent_start(**kwargs)
+            if len(self.started) % 2 == 0:
+                raise HerdrCliError("timed out waiting for agent startup", exit_code=1)
+
+    def on_prompt(_text: str) -> None:
+        raise _wall()
+
+    env = _review_env(
+        tmp_path,
+        monkeypatch,
+        prs=(_pr(1),),
+        client=lambda _gh: OtherLaunchFails(on_prompt=on_prompt),
+        cron="0 * * * *",
+    )
+    launched_at: list[int] = []
+    for hour in range(48):
+        before = len(env.client.started)
+        _tick_reviews(env, minutes=60 * hour)
+        if len(env.client.started) > before:
+            launched_at.append(hour)
+
+    # Walls at the even hours, the 8th at hour 14. A day later the launch fails, so it is
+    # tried again an hour after, and that wall starts the next wait.
+    assert launched_at == [*range(15), 38, 39]

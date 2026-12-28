@@ -22,6 +22,7 @@ from herdr_routines.auto_fix import (
     enrich_event_detail,
     event_title,
     event_worktree_slug,
+    launch_queue,
     poll_github_event,
     quota_queue,
     trusted_openers,
@@ -46,6 +47,8 @@ from herdr_routines.dispatch_common import (
     _WorkerFailed,
     _WorkerResult,
     _WorkerSettled,
+    launch_limit_error,
+    launch_limit_note,
     quota_note,
     quota_wait_summary,
     quota_wait_until,
@@ -74,7 +77,7 @@ from herdr_routines.history import (
     default_reports_dir,
     read_job,
 )
-from herdr_routines.reasons import Reason, ReasonText
+from herdr_routines.reasons import Reason, ReasonText, failed_to_launch
 from herdr_routines.repos import (
     CheckoutBusy,
     ensure_repo,
@@ -318,7 +321,9 @@ def _process_event_target(
     # The watermark is the polled events that need nothing more: already seen, or
     # handled this tick (worker done, or a branch name that is not valid). An over-cap
     # event or one whose worker failed stays out of it, so the next tick retries it until
-    # the per-event budget taps out. An exhausted event stays out of it too.
+    # the per-event budget taps out. An exhausted event stays out of it too, and so does
+    # one that waits after a failed launch or is stopped (issue 121): in the watermark it
+    # would no longer be new, and a person's run would not find it.
     handled: set[str] = set()
 
     def _watermark() -> HistoryExtra:
@@ -355,7 +360,9 @@ def _process_event_target(
         for e in new_events
     }
     # One pass over the job's history for what was already reported about each event,
-    # instead of re-scanning the whole file once per event (issue 078).
+    # instead of re-scanning the whole file once per event (issue 078). A worker since the
+    # exhaustion makes the next one news: launches that no longer count (issue 121) had
+    # spent the event.
     exhausted_reported: set[str] = set()
     # Event id -> the tree its latest record said was left with uncommitted changes. A
     # worker that ran since started on a clean tree, so finding it dirty again is news. Its
@@ -369,6 +376,8 @@ def _process_event_target(
             continue
         if extra.get("reason") == "max_attempts_exceeded":
             exhausted_reported.add(event_id)
+        elif record.state in ("done", "failed", "running"):
+            exhausted_reported.discard(event_id)
         if record.state != "interrupted_unknown":
             told_of_edits[event_id] = edits_left_in(record)
     candidates: list[GithubEvent] = []
@@ -393,9 +402,8 @@ def _process_event_target(
             continue
         candidates.append(event)
 
-    # A walled event goes to the back, so a false match cannot hold back the others. One
-    # that keeps hitting the wall is tried once a day: until then it stays unhandled.
-    candidates, waiting = quota_queue(
+    # A launch that started no agent costs no attempt, so it has a limit of its own.
+    launches = launch_queue(
         history_path,
         job.name,
         {event.event_id: event for event in candidates},
@@ -403,7 +411,32 @@ def _process_event_target(
         now=now,
         on_demand=on_demand,
     )
-    skipped_count += len(waiting)
+    for event, failed_launches in launches.stopped:
+        if failed_launches.told:
+            continue
+        run.progress(
+            EventRef(event.event_id, event.number),
+            "skipped",
+            "launch_limit_reached",
+            error=launch_limit_error(failed_launches),
+            facts=HistoryExtra(attempt=attempts[event.event_id], target=event_target),
+            notice=Notice(
+                headline=f"event {event.event_id} given up",
+                body=launch_limit_note(job, failed_launches),
+            ),
+        )
+
+    # A walled event goes to the back, so a false match cannot hold back the others. One
+    # that keeps hitting the wall is tried once a day: until then it stays unhandled.
+    candidates, waiting = quota_queue(
+        history_path,
+        job.name,
+        launches.ready,
+        field="event_id",
+        now=now,
+        on_demand=on_demand,
+    )
+    skipped_count += len(waiting) + len(launches.waiting) + len(launches.stopped)
 
     # The wait keeps the tick from hammering a walled model. Somebody asking for a run is a
     # reason to try it again.
@@ -428,6 +461,9 @@ def _process_event_target(
     skipped_over_cap = 0
     # The event and marker of the quota wall that ended the dispatching.
     wall: str | None = None
+    # The event and reason of the last launch that started no agent, and whether any did.
+    launch_failure: str | None = None
+    agent_started = False
 
     # The cap counts workers started: an event refused before one starts takes no slot.
     for position, event in enumerate(candidates):
@@ -444,7 +480,7 @@ def _process_event_target(
         # worktree lookup key, so it must be a well-formed branch name first. Checked
         # after enrichment, which may replace it. A malformed name stays malformed, so
         # the event is skipped and marked seen rather than retried every tick; a check
-        # that could not run is a failed attempt, retried within the event's budget.
+        # that could not run is a failed launch, retried until `LAUNCH_LIMIT`.
         head_ref = detailed.head_ref
         ref_ok = _is_valid_branch_name(head_ref) if head_ref else True
         if ref_ok is None:
@@ -454,6 +490,7 @@ def _process_event_target(
                 "head_ref_check_failed",
                 facts=HistoryExtra(attempt=attempt, target=event_target),
             )
+            launch_failure = f"event {event.event_id}: head_ref_check_failed"
             failed_count += 1
             continue
         # head_ref is necessarily truthy when ref_ok is False; the extra check exists
@@ -626,6 +663,10 @@ def _process_event_target(
             failed_count += 1
         if outcome_reason == "quota_exhausted":
             wall = f"event {event.event_id}: {outcome_error}"
+        if failed_to_launch(outcome_state, outcome_reason):
+            launch_failure = f"event {event.event_id}: {outcome_reason}"
+        else:
+            agent_started = True
         dispatched_count += 1
 
     state: EndState = "failed" if failed_count else "done"
@@ -650,6 +691,8 @@ def _process_event_target(
         body = f"{dispatched_count} dispatched, {skipped_count} skipped"
         if wall is not None:
             body += f"; {wall}; {quota_note(now)}"
+        if launch_failure is not None:
+            body += f"; {launch_failure}, no agent started"
         # A wall is the run's only quota failure, since it ends the dispatching.
         walled_only = wall is not None and failed_count == 1
         notice = Notice(body=body, cause="quota_exhausted" if walled_only else None)
@@ -660,8 +703,11 @@ def _process_event_target(
         )
     # One event's report speaks for the run; with several, each row names its own.
     only_report = reports[0] if len(reports) == 1 else None
+    # Told once a day while it lasts, so not when an agent started: that is news.
+    launches_only = launch_failure is not None and not agent_started
     return run.end(
         state,
+        "launch_failed" if launches_only else None,
         report=None if only_report is None else Path(only_report),
         facts=facts,
         notice=notice,

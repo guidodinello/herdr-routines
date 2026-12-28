@@ -33,7 +33,11 @@ from herdr_routines.github import (
     TrustedAuthors,
 )
 from herdr_routines.history import read_job
-from herdr_routines.reasons import uses_fix_attempt, uses_review_attempt
+from herdr_routines.reasons import (
+    failed_to_launch,
+    uses_fix_attempt,
+    uses_review_attempt,
+)
 from herdr_routines.runner_seam import BoundedRunner as Runner
 
 log = logging.getLogger(__name__)
@@ -177,7 +181,131 @@ def is_eligible(
     return None
 
 
-_NEVER_WALLED = datetime.min.replace(tzinfo=UTC)
+_NEVER = datetime.min.replace(tzinfo=UTC)
+# After this many launches in a row that started no agent, the tick stops launching the
+# target (issue 121). With `LAUNCH_WAIT` between them they take at least 21 hours, whatever
+# the cadence, so a night without a working binary, and the working day after it, costs no
+# target its place.
+LAUNCH_LIMIT = 24
+# The wait of a target after such a launch. It turns the count into time: without it a poll
+# every 5 minutes would reach the limit in two hours. Under an hour for the reason given at
+# `dispatch_common.QUOTA_WAIT`.
+LAUNCH_WAIT = timedelta(minutes=55)
+# Failed launches further apart than this are separate faults and do not add up. More than
+# a week, so that a weekly job can still reach the limit.
+LAUNCH_MEMORY = timedelta(days=8)
+
+
+@dataclass(frozen=True, slots=True)
+class FailedLaunches:
+    """The launches of one target in a row that started no agent."""
+
+    count: int
+    since: datetime
+    last: datetime
+    # Of the last one.
+    reason: str
+    error: str | None
+    # A row already said that the limit was reached.
+    told: bool = False
+
+    @property
+    def over(self) -> bool:
+        return self.count >= LAUNCH_LIMIT
+
+
+@dataclass(frozen=True, slots=True)
+class LaunchQueue[T]:
+    """What `launch_queue` makes of a run's targets."""
+
+    # In order, each under its history key: what `quota_queue` takes.
+    ready: dict[object, T]
+    waiting: list[T]
+    stopped: list[tuple[T, FailedLaunches]]
+
+
+def _failed_launches(
+    history_path: Path, job_name: str, field: Literal["pr_number", "event_id"]
+) -> dict[object, FailedLaunches]:
+    """The current streak of failed launches of each target that has one."""
+    streaks: dict[object, FailedLaunches] = {}
+    # A target whose `running` row has no result yet: its run, and its streak until then.
+    # An agent may have started, so without a result that streak is over.
+    started: dict[object, tuple[str | None, FailedLaunches | None]] = {}
+    for record in read_job(history_path, job_name):
+        extra = record.extra or {}
+        if field not in extra:
+            continue
+        target = extra.get(field)
+        reason = extra.get("reason")
+        if record.state == "running":
+            started[target] = (record.run_id, streaks.pop(target, None))
+        elif record.state in ("done", "failed"):
+            run_id, before = started.pop(target, (None, None))
+            if not failed_to_launch(record.state, reason):
+                streaks.pop(target, None)
+                continue
+            if before is not None and run_id == record.run_id:
+                streaks[target] = before
+            streak = streaks.get(target)
+            if streak is None or (
+                record.ts - streak.last > LAUNCH_MEMORY and not streak.over
+            ):
+                streak = FailedLaunches(0, record.ts, record.ts, "", None)
+            error = extra.get("error")
+            streaks[target] = replace(
+                streak,
+                count=streak.count + 1,
+                last=record.ts,
+                reason=str(reason),
+                error=error if isinstance(error, str) else None,
+            )
+        elif reason == "launch_limit_reached" and target in streaks:
+            streaks[target] = replace(streaks[target], told=True)
+    return streaks
+
+
+def launch_queue[T](
+    history_path: Path,
+    job_name: str,
+    targets: Mapping[object, T],
+    *,
+    field: Literal["pr_number", "event_id"],
+    now: datetime,
+    on_demand: bool,
+) -> LaunchQueue[T]:
+    """The targets a worker may start on now, those that wait after a failed launch, and
+    those the tick no longer launches (issue 121). `targets` is what `quota_queue` takes,
+    and this runs just before it.
+
+    A launch that surely started no agent costs no fix attempt (`failed_to_launch`), so it
+    has a limit of its own. After one the target waits `LAUNCH_WAIT` and goes to the back of
+    the queue. After `LAUNCH_LIMIT` in a row it is stopped. An agent that starts on the
+    target begins the count again, and so does a gap of more than `LAUNCH_MEMORY` before
+    the limit.
+
+    A run a person asked for (`on_demand`) holds nothing back and has the stopped targets
+    first: only such a run tries them, and it is how a repair is tested."""
+    streaks = _failed_launches(history_path, job_name, field)
+
+    def place(name: object) -> tuple[bool, datetime]:
+        streak = streaks.get(name)
+        return (True, _NEVER) if streak is None else (not streak.over, streak.last)
+
+    queue = LaunchQueue[T](ready={}, waiting=[], stopped=[])
+    for name in sorted(targets, key=place):
+        streak = streaks.get(name)
+        if on_demand or streak is None:
+            queue.ready[name] = targets[name]
+        elif streak.over:
+            queue.stopped.append((targets[name], streak))
+        elif now - streak.last < LAUNCH_WAIT:
+            queue.waiting.append(targets[name])
+        else:
+            queue.ready[name] = targets[name]
+    return queue
+
+
 # How long a quota wall is remembered. After it the wall is announced again, and the target
 # that hit it may go back to its place in the queue, once a target has finished without a
 # wall since (issue 105).
@@ -219,8 +347,12 @@ def quota_queue[T](
     - A target with `QUOTA_WALLS_IN_A_ROW` walls in a row, over more than
       `QUOTA_USAGE_WINDOW`, waits `QUOTA_DAILY_WAIT` after each (issue 117). These walls are
       never forgotten by age: only a worker that ends on that target without one starts the
-      count again. A run a person asked for (`on_demand`) holds nothing back."""
-    last_wall: defaultdict[object, datetime] = defaultdict(lambda: _NEVER_WALLED)
+      count again. A run a person asked for (`on_demand`) holds nothing back.
+
+    A launch that started no agent (`failed_to_launch`) is no such ending. It costs no
+    attempt either, so a target that met walls and failed launches in turn would be tried
+    every hour without end (issue 121)."""
+    last_wall: defaultdict[object, datetime] = defaultdict(lambda: _NEVER)
     walls_in_a_row: defaultdict[object, list[datetime]] = defaultdict(list)
     for record in read_job(history_path, job_name):
         extra = record.extra or {}
@@ -228,6 +360,8 @@ def quota_queue[T](
         if record.state not in ("done", "failed") or field not in extra:
             continue
         target = extra.get(field)
+        if failed_to_launch(record.state, extra.get("reason")):
+            continue
         if extra.get("reason") == "quota_exhausted":
             last_wall[target] = record.ts
             walls_in_a_row[target].append(record.ts)

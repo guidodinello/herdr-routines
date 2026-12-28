@@ -21,6 +21,7 @@ from herdr_routines.auto_fix import (
     fetch_failing_checks,
     fetch_fix_worker_threads,
     is_eligible,
+    launch_queue,
     list_open_prs,
     quota_queue,
 )
@@ -40,6 +41,8 @@ from herdr_routines.dispatch_common import (
     _WorkerFailed,
     _WorkerResult,
     _WorkerSettled,
+    launch_limit_error,
+    launch_limit_note,
     quota_note,
 )
 from herdr_routines.endings import (
@@ -68,7 +71,7 @@ from herdr_routines.history import (
     read_job,
 )
 from herdr_routines.pipeline_state import branch_in_flight
-from herdr_routines.reasons import Reason, ReasonText
+from herdr_routines.reasons import Reason, ReasonText, failed_to_launch
 from herdr_routines.repos import (
     CheckoutBusy,
     ensure_repo,
@@ -145,14 +148,15 @@ def _process_pr_target(
 
     eligible.sort(key=lambda e: e.pr.number)
     # PRs out of attempts are reported once and take no worker slot. Rows without a
-    # run_id predate that report (issue 105) and were never announced.
-    reported_spent = {
-        r.extra.get("pr_number")
-        for r in read_job(history_path, job.name)
-        if r.run_id is not None
-        and r.extra
-        and r.extra.get("reason") == "max_attempts_exceeded"
-    }
+    # run_id predate that report (issue 105) and were never announced. A worker since
+    # makes the next one news: launches that no longer count (issue 121) had spent the PR.
+    reported_spent: set[object] = set()
+    for r in read_job(history_path, job.name):
+        extra = r.extra or {}
+        if extra.get("reason") == "max_attempts_exceeded" and r.run_id is not None:
+            reported_spent.add(extra.get("pr_number"))
+        elif r.state in ("done", "failed", "running"):
+            reported_spent.discard(extra.get("pr_number"))
     unspent: list[tuple[EligiblePR, int]] = []
     looked_at: list[EligiblePR] = []
     spent_count = 0
@@ -173,15 +177,42 @@ def _process_pr_target(
             notice=Notice(headline=f"PR #{elig_pr.pr.number} skipped"),
         )
 
-    # A walled PR goes to the back, so a false match cannot hold back the others. One that
-    # keeps hitting the wall is tried once a day, and takes no slot until then.
-    unspent, waiting = quota_queue(
+    on_demand = occurrence.extra.get("trigger") in PERSON_TRIGGERS
+    # A launch that started no agent costs no attempt, so it has a limit of its own.
+    launches = launch_queue(
         history_path,
         job.name,
         {item[0].pr.number: item for item in unspent},
         field="pr_number",
         now=now,
-        on_demand=occurrence.extra.get("trigger") in PERSON_TRIGGERS,
+        on_demand=on_demand,
+    )
+    for (elig_pr, attempt), failed_launches in launches.stopped:
+        looked_at.append(elig_pr)
+        if failed_launches.told:
+            continue
+        run.progress(
+            PrRef(elig_pr.pr.number),
+            "skipped",
+            "launch_limit_reached",
+            error=launch_limit_error(failed_launches),
+            facts=HistoryExtra(attempt=attempt, target="pr"),
+            notice=Notice(
+                headline=f"PR #{elig_pr.pr.number} given up",
+                body=launch_limit_note(job, failed_launches),
+            ),
+        )
+    looked_at.extend(elig_pr for elig_pr, _ in launches.waiting)
+
+    # A walled PR goes to the back, so a false match cannot hold back the others. One that
+    # keeps hitting the wall is tried once a day, and takes no slot until then.
+    unspent, waiting = quota_queue(
+        history_path,
+        job.name,
+        launches.ready,
+        field="pr_number",
+        now=now,
+        on_demand=on_demand,
     )
     looked_at.extend(elig_pr for elig_pr, _ in waiting)
 
@@ -193,6 +224,9 @@ def _process_pr_target(
     held_back = 0
     # The PR and marker of the quota wall that ended the dispatching.
     wall: str | None = None
+    # The PR and reason of the last launch that started no agent, and whether any did.
+    launch_failure: str | None = None
+    agent_started = False
     # Skips that are neither the cap, the attempt budget nor the wall (issue 070): a PR
     # whose head could not be read, or whose worktree a human has to clean.
     skipped_other = 0
@@ -382,10 +416,20 @@ def _process_pr_target(
             failed_count += 1
         if outcome_reason == "quota_exhausted":
             wall = f"PR #{elig_pr.pr.number}: {outcome_error}"
+        if failed_to_launch(outcome_state, outcome_reason):
+            launch_failure = f"PR #{elig_pr.pr.number}: {outcome_reason}"
+        else:
+            agent_started = True
         dispatched_count += 1
 
     skipped_count = (
-        spent_count + skipped_other + skipped_over_cap + held_back + len(waiting)
+        spent_count
+        + skipped_other
+        + skipped_over_cap
+        + held_back
+        + len(waiting)
+        + len(launches.waiting)
+        + len(launches.stopped)
     )
     state: EndState = "failed" if failed_count else "done"
 
@@ -408,6 +452,8 @@ def _process_pr_target(
             f"- **Skipped (attempts)**: {spent_count}",
             f"- **Held back (quota)**: {held_back}",
             f"- **Waiting a day (quota)**: {len(waiting)}",
+            f"- **Waiting after a failed launch**: {len(launches.waiting)}",
+            f"- **Stopped (launches)**: {len(launches.stopped)}",
             "",
         ]
         for elig_pr in sorted(looked_at, key=lambda e: e.pr.number):
@@ -435,6 +481,8 @@ def _process_pr_target(
         body = f"{dispatched_count} dispatched, {skipped_count} skipped"
         if wall is not None:
             body += f"; {wall}; {quota_note(now)}"
+        if launch_failure is not None:
+            body += f"; {launch_failure}, no agent started"
         # A wall is the run's only quota failure, since it ends the dispatching.
         walled_only = wall is not None and failed_count == 1
         notice = Notice(body=body, cause="quota_exhausted" if walled_only else None)
@@ -448,8 +496,11 @@ def _process_pr_target(
             kind="finding" if dispatched_count > 0 else None,
             body=_fallback_note(job) if used_fallback else None,
         )
+    # Told once a day while it lasts, so not when an agent started: that is news.
+    launches_only = launch_failure is not None and not agent_started
     return run.end(
         state,
+        "launch_failed" if launches_only else None,
         report=report,
         facts=HistoryExtra(
             gate="failed" if failed_count else "passed",
