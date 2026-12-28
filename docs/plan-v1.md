@@ -99,8 +99,8 @@ Checked directly against `herdr 0.8.2` on this machine, not from memory:
   `ruff format --check` + `ruff check` only — **no test job** (the workflow comment saying "no
   test suite yet" is now stale). Reuse the CI/pre-commit/dependabot layer; do not re-create it.
 - TZ is `America/Montevideo`. Uruguay has had **no DST since 2015**, so the DST fall-back
-  double-fire is not reachable on this host — but the design below makes it structurally
-  impossible anyway, at no cost.
+  double-fire is not reachable on this host. §4 has the rule for a zone that does change its
+  clocks.
 
 ---
 
@@ -361,15 +361,23 @@ grace window from (a) makes a 03:00 job that was missed by a 03:40 reboot still 
 "latest occurrence only" from (b) prevents a boot-time thundering herd of backfilled runs. Either
 alone is worse. `catch_up_minutes: 0` gives option (c) for jobs where a late run is pointless.
 
-**DST fall-back needs one explicit dedup step, not none — this was verified empirically, not
-assumed.** The original draft of this plan claimed the half-open `(last, now]` interval made DST
-a non-issue "by construction." That turned out to be wrong: a repeated local wall-clock hour
-genuinely produces two distinct UTC instants that both match the same cron time, and croniter
-correctly enumerates both — so a naive implementation *does* fire twice. The fix, confirmed by
-`test_dst_fallback_fires_exactly_once` (run against `Europe/Madrid`, since Montevideo has had no
-DST since 2015 and can't exercise this): occurrences are deduplicated by their **naive local
-wall-clock time**, keeping only the chronologically first (pre-fallback) instant for any local
-time that repeats. One `set` and a few lines in `schedule._occurrences_since`, not zero lines.
+**DST fall-back needs an explicit rule, not none.** The original draft of this plan claimed the
+half-open `(last, now]` interval made DST a non-issue "by construction." That turned out to be
+wrong: a repeated local wall-clock hour genuinely produces two distinct UTC instants that both
+match the same cron time, and croniter correctly enumerates both. The first version then compared
+local times inside one call and kept the first of each. That was not enough either: the tick asks
+again every five minutes, so the first run is already recorded when the second instant arrives,
+and a `30 2 * * *` job ran twice (issue 116).
+
+The rule is Debian's cron's, and it looks at the occurrence alone. A cron whose minute and hour
+fields do not start with `*` runs at a set time: once at each local time, at the first of the two
+instants. Any other cron (`*/5 * * * *`, `*/30 2 * * *`) runs at every occurrence, so a frequent
+job does not stop for an hour. `schedule._occurrences_after` holds the rule, and everything that
+asks for the owed or the next occurrence reads from it. `tests/test_schedule.py` ticks through the
+repeated hour minute by minute, and `test_dst_fallback_fires_exactly_once` covers a single late
+tick; both run against `Europe/Madrid`, since Montevideo has had no DST since 2015 and can't
+exercise this. When the clocks go forward, a set time that is skipped runs at the first minute
+after the gap.
 
 **Concurrency and wedged runs — two failure modes worth naming:**
 
@@ -675,9 +683,9 @@ kept for anyone picking this up later.
 4. `schedule.py` + tier-1 tests — done, 9 tests. One real bug caught and fixed here: the plan's
    original claim that DST fall-back was a non-issue "by construction" was **empirically false**
    — croniter correctly emits two distinct UTC instants for the repeated local hour, so a naive
-   implementation double-fires. Fixed with an explicit dedup-by-naive-local-time step; see the
-   correction in §4 above. This is the one place in the plan that turned out to need more code
-   than promised, caught by writing the test before trusting the claim.
+   implementation double-fires. Fixed with an explicit dedup-by-naive-local-time step, which
+   issue 116 later replaced; see §4 above. This is the one place in the plan that turned out to
+   need more code than promised, caught by writing the test before trusting the claim.
 5. Empirical settle-state observation — done, against the live Herdr session (not a fake): a
    never-focused pane settled to `agent_status: idle`, **not** `done` as SKILL.md's seen/unseen
    distinction predicted. See the correction in the "Verified facts" section above. Confirmed the

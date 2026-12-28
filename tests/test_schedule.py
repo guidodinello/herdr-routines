@@ -6,8 +6,15 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from herdr_routines.config import AuditSpec, GateCheck, Job
-from herdr_routines.history import STALE_MARGIN, HistoryRecord, HistoryState, read_job
+from herdr_routines.config import AuditSpec, GateCheck, Job, RoutinesConfig
+from herdr_routines.digest import digest_now
+from herdr_routines.history import (
+    STALE_MARGIN,
+    HistoryRecord,
+    HistoryState,
+    append,
+    read_job,
+)
 from herdr_routines.retry import pending_retry
 from herdr_routines.schedule import (
     Decision,
@@ -20,6 +27,10 @@ from herdr_routines.schedule import (
     run_limit_ms,
     tick_budget_ms,
 )
+from herdr_routines.scheduled import build_scheduled_rows
+from herdr_routines.tick import run_tick
+from tests.dispatch_modules import patch_dispatch
+from tests.test_tick import FakeClient, make_job
 
 
 def counted_from(job: Job, history: Path) -> HistoryRecord | None:
@@ -487,3 +498,154 @@ def test_run_limit_and_tick_budget_per_kind(
 ) -> None:
     assert run_limit_ms(job) == limit_ms
     assert tick_budget_ms(job) == budget_ms
+
+
+# -- the day the clocks go back (issue 116) --------------------------------------------
+#
+# Europe/Madrid, 2026-10-25: at 01:00Z the clocks go from 03:00 back to 02:00, so 02:00 to
+# 02:59 comes twice, first at 00:00Z (+02:00) and again at 01:00Z (+01:00). Times are given
+# and compared in UTC: `==` between two Madrid datetimes ignores which pass they are in.
+
+
+def _utc(hour: int, minute: int, *, day: int = 25) -> datetime:
+    return datetime(2026, 10, day, hour, minute, tzinfo=UTC)
+
+
+def _madrid_job(tmp_path: Path, cron: str, **overrides: Any) -> Job:
+    return make_job(tmp_path, cron=cron, timezone="Europe/Madrid", **overrides)
+
+
+def _patch_ensure_repo(
+    monkeypatch: pytest.MonkeyPatch, *failures: Exception | None
+) -> None:
+    """Each call takes the next of `failures`; with none left, the repo is ready."""
+    pending = iter(failures)
+
+    def ensure(job: Job) -> Path:
+        failure = next(pending, None)
+        if failure is not None:
+            raise failure
+        return job.repo
+
+    patch_dispatch(monkeypatch, "ensure_repo", ensure)
+    monkeypatch.setattr("herdr_routines.runner.ensure_repo", ensure)
+
+
+def _tick_at(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, job: Job, *times: datetime
+) -> list[HistoryRecord]:
+    """The job's history after a tick at each of `times`. The first one registers it."""
+    monkeypatch.setenv("HERDR_PLUGIN_STATE_DIR", str(tmp_path / "state"))
+    history = tmp_path / "state" / "history.jsonl"
+    client = FakeClient()
+    for now in times:
+        run_tick(RoutinesConfig(jobs=(job,)), history, client=client, now=now)  # type: ignore[arg-type]
+    return read_job(history, job.name)
+
+
+def _extras_of_runs(records: list[HistoryRecord]) -> list[dict[str, Any]]:
+    return [dict(r.extra or {}) for r in records if r.state == "running"]
+
+
+@pytest.mark.parametrize(
+    ("cron", "runs_at"),
+    [
+        ("30 2 * * *", ["00:30"]),
+        # A range is a set time too, even one that covers the whole hour.
+        ("0-59/30 2 * * *", ["00:00", "00:30"]),
+        (
+            "*/5 * * * *",
+            [f"{hour:02}:{minute:02}" for hour in (0, 1) for minute in range(0, 60, 5)],
+        ),
+        ("*/30 2 * * *", ["00:00", "00:30", "01:00", "01:30"]),
+    ],
+    ids=["set-time", "range", "wildcard", "wildcard-minute-at-a-set-hour"],
+)
+def test_ticks_over_the_repeated_hour_run_a_set_time_once_and_a_wildcard_every_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cron: str, runs_at: list[str]
+) -> None:
+    _patch_ensure_repo(monkeypatch)
+    every_minute = [_utc(23, 59, day=24) + timedelta(minutes=m) for m in range(121)]
+
+    records = _tick_at(
+        monkeypatch, tmp_path, _madrid_job(tmp_path, cron), *every_minute
+    )
+
+    scheduled_for = [
+        datetime.fromisoformat(extra["scheduled_for"]).astimezone(UTC)
+        for extra in _extras_of_runs(records)
+    ]
+    assert [at.strftime("%H:%M") for at in scheduled_for] == runs_at
+
+
+def test_an_hourly_job_back_from_an_outage_runs_the_second_pass_of_the_hour(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _patch_ensure_repo(monkeypatch)
+    job = _madrid_job(tmp_path, "0 * * * *", catch_up_minutes=10)
+
+    records = _tick_at(
+        monkeypatch,
+        tmp_path,
+        job,
+        _utc(22, 59, day=24),
+        _utc(23, 0, day=24),
+        _utc(1, 2),
+    )
+
+    assert [extra["scheduled_for"] for extra in _extras_of_runs(records)] == [
+        "2026-10-25T01:00:00+02:00",
+        "2026-10-25T02:00:00+01:00",
+    ]
+    (passed_over,) = (r.extra or {} for r in records if r.state == "missed")
+    assert passed_over.get("reason") == "collapsed_earlier_occurrences"
+    assert passed_over.get("skipped_occurrences") == 1
+
+
+def test_a_retry_is_not_dropped_for_the_second_pass_of_a_set_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _patch_ensure_repo(monkeypatch, RuntimeError("transient dns failure"))
+    job = _madrid_job(
+        tmp_path,
+        "30 2 * * *",
+        retry_attempts=2,
+        retry_on=("clone_failed", "repo_sync_failed"),
+    )
+
+    records = _tick_at(
+        monkeypatch, tmp_path, job, _utc(0, 29), _utc(0, 30), _utc(1, 31)
+    )
+
+    assert "failed" in [r.state for r in records]
+    assert "retry_dropped" not in [(r.extra or {}).get("reason") for r in records]
+    assert _extras_of_runs(records)[-1]["attempt"] == 1
+    assert records[-1].state == "done"
+
+
+def test_the_digest_does_not_miss_the_second_pass_of_a_set_time(tmp_path: Path) -> None:
+    job = _madrid_job(tmp_path, "30 2 * * *", catch_up_minutes=10)
+    history = tmp_path / "history.jsonl"
+    append(history, HistoryRecord(ts=_utc(0, 32), job=job.name, state="done"))
+
+    text = digest_now(
+        RoutinesConfig(jobs=(job,)),
+        history,
+        tmp_path / "reports",
+        timezone="UTC",
+        now=_utc(2, 0),
+    )
+
+    assert "a: done at 2026-10-25 00:32 UTC" in text
+    assert "missed runs" not in text
+
+
+def test_scheduled_names_the_next_day_after_the_first_pass_of_a_set_time(
+    tmp_path: Path,
+) -> None:
+    config = RoutinesConfig(jobs=(_madrid_job(tmp_path, "30 2 * * *"),))
+
+    (row,) = build_scheduled_rows(config, tmp_path / "history.jsonl", now=_utc(0, 45))
+
+    assert row.next_fire is not None
+    assert row.next_fire.isoformat() == "2026-10-26T02:30:00+01:00"
