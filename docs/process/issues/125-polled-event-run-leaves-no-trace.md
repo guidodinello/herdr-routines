@@ -1,7 +1,7 @@
 ---
 id: "125"
 title: "An event run started by a poll leaves no trace until its worker ends"
-status: open
+status: in-progress
 priority: medium
 area: runner
 ---
@@ -50,3 +50,4 @@ The docstring of `schedule.open_run` states today's behaviour and changes with t
 - **2026-12-28**: opened. The design left open whether a killed run uses up an attempt of its event.
   It does: the third acceptance line needs it. Added that history names the event before each worker,
   since a run can start several.
+- **2026-12-28**: in progress, built by hand and not by the nightly pipeline.

@@ -1,7 +1,7 @@
 ---
 id: "117"
 title: "A target that keeps showing a quota marker is retried without end"
-status: open
+status: in-progress
 priority: low
 area: reliability
 ---
@@ -35,3 +35,4 @@ once a day until a worker finishes on it without a wall.
 - **2026-12-24**: an automated security review of the change for issue 105 pointed at the missing limit.
 - **2026-12-28**: opened. The line about an outage said that the first run after it works on all
   targets, which a target in its once-a-day wait cannot do.
+- **2026-12-28**: in progress, built by hand and not by the nightly pipeline.

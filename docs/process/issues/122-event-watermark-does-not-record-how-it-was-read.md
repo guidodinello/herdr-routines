@@ -1,7 +1,7 @@
 ---
 id: "122"
 title: "An event watermark does not record what it was read with"
-status: open
+status: in-progress
 priority: low
 area: reliability
 ---
@@ -41,3 +41,4 @@ adopted with the rest and never run.
   [110](110-github-facts-module.md) (the repository) and by the third (`match` and the trusted
   authors).
 - **2026-12-28**: opened, the gate is in `main`.
+- **2026-12-28**: in progress, built by hand and not by the nightly pipeline.
