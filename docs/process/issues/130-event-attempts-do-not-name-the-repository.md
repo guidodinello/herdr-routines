@@ -17,8 +17,9 @@ says nothing if the old one was already reported. Issue
 
 ## Design
 
-The rows of an event also say which repository it is from, and the three counts read only the rows of
-the repository polled now. A row that does not say counts, as today.
+The rows of an event also say which repository it is from, and the counts read only the rows of the
+repository polled now: those three, and the failed launches of issue
+[121](121-attempts-that-never-started-an-agent.md). A row that does not say counts, as today.
 
 ## Acceptance
 
@@ -29,3 +30,4 @@ the repository polled now. A row that does not say counts, as today.
 ## Log
 
 - **2026-12-28**: found by the planner and the review of issue 122. Read from the code.
+- **2026-12-28**: issue 121 added a count of failed launches, which is kept the same way.
