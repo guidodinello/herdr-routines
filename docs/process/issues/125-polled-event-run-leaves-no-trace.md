@@ -1,10 +1,9 @@
 ---
 id: "125"
 title: "An event run started by a poll leaves no trace until its worker ends"
-status: blocked
+status: open
 priority: medium
 area: runner
-gate: "the second PR of issue 113 is in main: it rewrites the event flow"
 ---
 
 ## Description
@@ -25,8 +24,8 @@ polled on every tick, and a quiet poll writes nothing (issue
 [115](115-event-gated-job-runs-and-polls.md)).
 
 After a kill the open run then holds back the job's polls until it is stale, as it does for the
-other gated jobs, and its ending tells somebody. To decide: whether that run uses up an attempt of
-its event. Without it the loop above only gets slower.
+other gated jobs, and its ending tells somebody. That run uses up an attempt of the event whose
+worker was running. Without it the loop above only gets slower.
 
 The docstring of `schedule.open_run` states today's behaviour and changes with this.
 
@@ -42,3 +41,5 @@ The docstring of `schedule.open_run` states today's behaviour and changes with t
 
 - **2026-12-24**: issue [112](112-due-and-run-limits-module.md) left this as it was. Filed while
   doing issue [113](113-run-endings-module.md).
+- **2026-12-28**: opened. The design left open whether a killed run uses up an attempt of its event.
+  It does: the third acceptance line needs it.

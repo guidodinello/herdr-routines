@@ -1,10 +1,9 @@
 ---
 id: "120"
 title: "One rule for the state directory"
-status: blocked
+status: open
 priority: low
 area: runner
-gate: "the refactorings of 2026-12-24 (109, 113, 114) are merged"
 ---
 
 ## Description
@@ -26,3 +25,4 @@ One function answers where the state directory is, and each caller adds its own 
 - **2026-12-24**: found while doing issue [111](111-pipeline-run-state-module.md).
 - **2026-12-24**: two of its three parts are done: #354 gave `reports` one owner in `history`, and
   #351 put the pipeline agent's name in `pipeline_state`. Only the state directory is left.
+- **2026-12-28**: opened, the gate is in `main`.

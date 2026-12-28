@@ -354,6 +354,9 @@ considered met). One-liner index; full detail in the issue file.
 - **The pipeline's own check and CI's hooks** — the check skips them, so a line a hook rewrites
   fails CI once the PR is open. →
   [`126`](docs/process/issues/126-pipeline-check-skips-ci-hooks.md)
+- **Launcher flags nobody passes** — kept for one deploy after 123, because the launcher can be a day
+  newer than the tick. →
+  [`127`](docs/process/issues/127-launcher-still-accepts-unread-flags.md)
 
 ## Later
 
