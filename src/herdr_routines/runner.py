@@ -259,6 +259,7 @@ def execute_run(
     trusted_review_authors: tuple[str, ...] = DEFAULT_TRUSTED_REVIEW_AUTHORS,
     target: VerifyTarget | None = None,
     placement: TargetPlacement | None = None,
+    deadline: float | None = None,
 ) -> RunOutcome:
     """Runs one job to completion (or failure) against a real or faked HerdrClient. Never
     raises — every failure mode is captured in the returned RunOutcome so `tick.py` can always
@@ -268,7 +269,10 @@ def execute_run(
 
     `placement` (issue 076) is a multi-target run's one target: the caller has already made
     the worktree, so this skips the repo sync and the branch, runs the agent in
-    `placement.workdir` under `placement.agent_name`, and always closes the pane after."""
+    `placement.workdir` under `placement.agent_name`, and always closes the pane after.
+
+    A second attempt that shares the first one's time limit passes its `deadline`, on
+    `time.monotonic()` (issue 118)."""
     started_at = datetime.now(UTC)
     report_path = (
         placement.report_path
@@ -389,6 +393,7 @@ def execute_run(
             proof_path=report_path,
             tail_id=run_id,
             timeout_ms=job.timeout_ms,
+            deadline=deadline,
             nudge=True,
             # A root-mode job's tab sits in the ambient workspace, so a finished run's
             # pane is never closed by code.
