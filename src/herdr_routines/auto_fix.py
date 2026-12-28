@@ -970,18 +970,29 @@ def event_title(
 
 def attempt_count_for_event(history_path: Path, job_name: str, event_id: str) -> int:
     """Prior real fix-attempt count for one `event_id` (issue 014 retry budget keyed
-    per event, mirroring the pr-number key of pr-target mode). Terminal states only —
-    skipped/max_attempts records must not increment the budget, same rule as
-    attempt_count_for_pr."""
-    records = read_job(history_path, job_name)
+    per event, mirroring the pr-number key of pr-target mode). A skip does not count, same
+    rule as attempt_count_for_pr.
+
+    A worker's `running` row counts until the worker's result, a `done` or `failed` row of
+    the same run, takes its place. One that never got a result was killed or raised, and
+    stays counted: otherwise an event whose worker kills the tick is started without end
+    (issue 125)."""
     count = 0
-    for r in records:
-        if (
-            r.extra
-            and r.extra.get("event_id") == event_id
-            and uses_fix_attempt(r.state, r.extra.get("reason"))
-        ):
+    # The run of the event's last started worker, while it has no result.
+    started: str | None = None
+    for r in read_job(history_path, job_name):
+        extra = r.extra or {}
+        if extra.get("event_id") != event_id:
+            continue
+        if r.state == "running":
             count += 1
+            started = r.run_id
+        elif r.state in ("done", "failed"):
+            if started is not None and r.run_id == started:
+                count -= 1
+                started = None
+            if uses_fix_attempt(r.state, extra.get("reason")):
+                count += 1
     return count
 
 

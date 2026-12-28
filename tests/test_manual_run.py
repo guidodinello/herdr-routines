@@ -545,6 +545,22 @@ def test_manual_run_of_an_event_gated_job_polls_its_events(
     assert (records[-1].state, records[-1].run_id) == ("done", "manual-1")
 
 
+def test_asked_for_run_opens_once_and_then_names_the_event_of_its_worker(
+    tmp_path: Path, history: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job, _ = _event_gated_run(tmp_path, monkeypatch, labelled=[7])
+
+    assert _run_cli(monkeypatch, job, "--run-id", "m") == 0
+
+    running = [
+        r.extra or {} for r in read_job(history, job.name) if r.state == "running"
+    ]
+    assert [(e.get("trigger"), e.get("event_id")) for e in running] == [
+        ("manual", None),
+        ("manual", f"evt-pr-7-{EVENT_LABEL}"),
+    ]
+
+
 @pytest.mark.parametrize("trigger", ["manual", "request"])
 def test_asked_for_run_with_no_new_event_still_answers(
     tmp_path: Path, history: Path, monkeypatch: pytest.MonkeyPatch, trigger: str

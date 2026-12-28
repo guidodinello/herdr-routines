@@ -4,7 +4,7 @@ the verify gates on that worker's result.
 Split out of `tick.py` (issue 060).
 """
 
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Mapping
 from datetime import datetime
 from functools import partial
 from pathlib import Path
@@ -35,12 +35,14 @@ from herdr_routines.config import (
 from herdr_routines.dispatch_common import (
     QUOTA_WAIT_REASON,
     Occurrence,
+    _append_running,
     _fallback_note,
     _is_valid_branch_name,
     _prepare_worktree,
     _quota_verdict,
     _run_fix_worker,
     _VerifyWorker,
+    _with_trigger,
     _WorkerFailed,
     _WorkerResult,
     _WorkerSettled,
@@ -216,6 +218,10 @@ def _process_event_target(
     `/job`) always does both: it has a `running` row to close and a person waiting for the
     answer.
 
+    Just before each worker starts, a `running` row names its event. In a polled run the
+    first one opens the run, so a poll that starts no worker writes none. A kill then
+    leaves an open run, and uses up an attempt of that event (`attempt_count_for_event`).
+
     ``trusted_review_authors`` scopes an `issues:opened` poll without `match.author`
     to issues from trusted authors (`poll_github_event`)."""
     run = Run(job, history_path, client, now, occurrence)
@@ -352,7 +358,9 @@ def _process_event_target(
     # instead of re-scanning the whole file once per event (issue 078).
     exhausted_reported: set[str] = set()
     # Event id -> the tree its latest record said was left with uncommitted changes. A
-    # worker that ran since started on a clean tree, so finding it dirty again is news.
+    # worker that ran since started on a clean tree, so finding it dirty again is news. Its
+    # `running` row says so. The ending of a killed run says nothing about the tree: it
+    # only copies the event of the last worker started, which may have had its result.
     told_of_edits: dict[str, str | None] = {}
     for record in read_job(history_path, job.name):
         extra = record.extra
@@ -361,7 +369,8 @@ def _process_event_target(
             continue
         if extra.get("reason") == "max_attempts_exceeded":
             exhausted_reported.add(event_id)
-        told_of_edits[event_id] = edits_left_in(record)
+        if record.state != "interrupted_unknown":
+            told_of_edits[event_id] = edits_left_in(record)
     candidates: list[GithubEvent] = []
     for event in new_events:
         attempt = attempts[event.event_id]
@@ -474,6 +483,23 @@ def _process_event_target(
             event=detailed,
             trusted_review_authors=trusted_review_authors,
         )
+        starting = partial(
+            _append_running,
+            job,
+            history_path,
+            Occurrence(
+                run_id,
+                _with_trigger(
+                    occurrence,
+                    HistoryExtra(
+                        event_id=event.event_id,
+                        event_number=event.number,
+                        target=event_target,
+                    ),
+                ),
+            ),
+            now=now,
+        )
         worker_outcome = _dispatch_event_worker(
             job=job,
             event=detailed,
@@ -484,6 +510,7 @@ def _process_event_target(
             gh=gh,
             match_author=(check.match or {}).get("author"),
             trusted_review_authors=trusted_review_authors,
+            starting=starting,
             verify_worker=verify_worker,
         )
 
@@ -572,7 +599,12 @@ def _process_event_target(
             ]
         if worker_outcome.worktree_path:
             extra_record["worktree_path"] = worker_outcome.worktree_path
-        if outcome_state == "failed":
+        if outcome_state == "done":
+            # Said here and not only when the run ends: a run killed during a later worker
+            # never gets there, and this event would be new again.
+            handled.add(event.event_id)
+            extra_record.update(_watermark())
+        else:
             log.warning(
                 "%s: event %s dispatch failed: reason=%s error=%s",
                 job.name,
@@ -592,8 +624,6 @@ def _process_event_target(
 
         if outcome_state == "failed":
             failed_count += 1
-        else:
-            handled.add(event.event_id)
         if outcome_reason == "quota_exhausted":
             wall = f"event {event.event_id}: {outcome_error}"
         dispatched_count += 1
@@ -657,12 +687,14 @@ def _dispatch_event_worker(
     gh: GhClient,
     match_author: str | None,
     trusted_review_authors: tuple[str, ...],
+    starting: Callable[[], None],
     verify_worker: _VerifyWorker | None = None,
 ) -> _WorkerResult:
     """Dispatch one fix worker for a new GitHub event. Mirrors `_dispatch_fix_worker`
     but seeds `build_event_fix_prompt` from the event payload instead of PR CI/threads.
     The worker checks out the event's head branch when the event carries one (a PR
-    event), else a detached base checkout."""
+    event), else a detached base checkout. `starting` is called once, right before the
+    agent starts, and not at all when there is no worktree to start it in."""
     from herdr_routines.runner import (
         substitute_prompt,
     )
@@ -696,17 +728,19 @@ def _dispatch_event_worker(
         prompt_text, report_path=report_path, job_name=job.name, run_id=event_run_id
     )
 
+    task = AgentTask(
+        job=job,
+        name=agent_name,
+        place=NewTab(wt_path, agent_name),
+        prompt=prompt_text,
+        proof_path=report_path,
+        tail_id=event_run_id,
+        timeout_ms=job.timeout_ms,
+    )
+    starting()
     return _run_fix_worker(
         client,
-        AgentTask(
-            job=job,
-            name=agent_name,
-            place=NewTab(wt_path, agent_name),
-            prompt=prompt_text,
-            proof_path=report_path,
-            tail_id=event_run_id,
-            timeout_ms=job.timeout_ms,
-        ),
+        task,
         wt_path=wt_path,
         verify_worker=verify_worker,
         dispatch_head_sha=event.head_sha,

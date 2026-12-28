@@ -109,10 +109,16 @@ def pending_retry(records: list[HistoryRecord]) -> PendingRetry | None:
 def dispatched_occurrence(records: list[HistoryRecord], run_id: str) -> Occurrence:
     """Rebuild, from its history, the occurrence a later tick is reconciling.
 
-    The launch is the latest `running` record of the run that has a `trigger`, since `run
+    It is read from the latest `running` record of the run that has a `trigger`, since `run
     --run-id` can reuse the `run_id` of an older run. A watchdog resume appends one too,
     which copies `trigger` and `attempt` only from issue 107 on. A run with no `trigger` at
-    all predates issue 075 and was started by cron."""
+    all predates issue 075 and was started by cron.
+
+    That record is the launch, except in a run of a gated event job: there it is the row of
+    the last worker started (issue 125), with the same `trigger`. So the ending of a killed
+    run can name an event that already has its result, or one that the launch of a run
+    somebody asked for did not name. That is harmless: `attempt_count_for_event` never
+    reads that ending, so it costs the event no attempt."""
     launches = [
         r.extra or {} for r in records if r.state == "running" and r.run_id == run_id
     ]

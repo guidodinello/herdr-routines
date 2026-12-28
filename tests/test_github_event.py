@@ -27,6 +27,7 @@ import re
 import subprocess as _sp
 from collections import defaultdict
 from collections.abc import Callable, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -56,6 +57,7 @@ from herdr_routines.github import (
 )
 from herdr_routines.herdr import HerdrCliError, PromptWatchdogKilled
 from herdr_routines.history import HistoryRecord, append, read_job
+from herdr_routines.repos import CheckoutBusy
 from herdr_routines.tick import run_tick
 from tests.dispatch_modules import patch_dispatch
 from tests.fake_github import FakeGitHub, check, feedback, issue, pr
@@ -434,7 +436,7 @@ _EVENT_RECORD_KEYS = [
                 "report_written": True,
                 "final_agent_status": "idle",
             },
-            [],
+            ["query", "repo", "match", "polled", "last_seen_event_ids"],
             id="settled",
         ),
     ],
@@ -2035,9 +2037,11 @@ def test_event_quota_wall_is_not_an_attempt_and_the_event_fires_after_the_wait(
     tick(1)
     rows = read_job(history_path, job.name)
     sent = len(client.notifications)
-    assert [_extra(r).get("reason") for r in rows if "event_id" in _extra(r)] == [
-        "quota_exhausted"
-    ]
+    assert [
+        _extra(r).get("reason")
+        for r in rows
+        if "event_id" in _extra(r) and r.state != "running"
+    ] == ["quota_exhausted"]
 
     for minute in (2, 3, 4):
         assert "quota_wait" in tick(minute)
@@ -2798,7 +2802,7 @@ def test_history_json_shows_how_every_watermark_was_read(
     client = QuotaWallClient()
     _, tick = _reading_ticks(tmp_path, monkeypatch, client)
     tick(READ, [Item(1)])  # baseline
-    tick(READ, [Item(1), Item(2)])  # a worker
+    tick(READ, [Item(1), Item(2)])  # a worker: its own row and the run's
     tick(READ, [Item(2)])  # quiet, #1 is closed
     client.walled = True
     tick(READ, [Item(2), Item(3)])  # the wall
@@ -2813,7 +2817,7 @@ def test_history_json_shows_how_every_watermark_was_read(
         for r in rows
         if "last_seen_event_ids" in r
     ]
-    assert read == [("test/repo", {}, ["alice", "testuser"])] * 5
+    assert read == [("test/repo", {}, ["alice", "testuser"])] * 6
 
 
 # -- issue 117: an event that keeps hitting the quota wall is tried once a day -------------
@@ -2869,3 +2873,304 @@ def test_an_event_in_its_daily_wait_lets_a_new_one_run_and_still_fires_later(
 
     tick(1 + 60 * 31)
     assert _dispatched_numbers(client) == [7] * 8 + [8, 7]
+
+
+# -- issue 125: a polled run is in history while its workers run ------------------------
+
+
+class _TickKilled(BaseException):
+    """The tick's process dies: no `except Exception` runs, and its locks are released."""
+
+
+class _PerEventClient(RecordingHerdrClient):
+    """The worker of an event in `kills` gets the tick killed, one of an event in `fails`
+    fails, and any other is done."""
+
+    def __init__(
+        self, *, kills: tuple[int, ...] = (), fails: tuple[int, ...] = ()
+    ) -> None:
+        super().__init__()
+        self.kills = kills
+        self.fails = fails
+
+    def agent_prompt_wait_with_watchdog(
+        self,
+        *,
+        target: str,
+        text: str,
+        timeout_ms: int,
+        poll_interval_s: float = 30.0,
+        on_poll: Any = None,
+    ) -> str:
+        self.prompts.append(text)
+        number = _dispatched_numbers(self)[-1]
+        if number in self.kills:
+            raise _TickKilled
+        return "failed" if number in self.fails else "idle"
+
+
+def _polled(
+    job: Job,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    client: RecordingHerdrClient,
+    *,
+    events: list[int],
+) -> tuple[Path, Callable[[int], None]]:
+    """`_event_ticks` whose `tick(minute)` survives a killed tick, as the timer does."""
+    # The fake client lists no agents to reap after a reboot.
+    patch_dispatch(monkeypatch, "system_boot_epoch", lambda: None)
+    run = _event_ticks(job, tmp_path, monkeypatch, ScriptedEventGh(events), client)
+
+    def tick(minute: int) -> None:
+        with suppress(_TickKilled):
+            run(minute)
+
+    return tmp_path / "state" / "history.jsonl", tick
+
+
+def _raise_on_sync(
+    monkeypatch: pytest.MonkeyPatch, nth: int, error: BaseException
+) -> None:
+    """The `nth` sync of the checkout raises. A poll syncs once, then once per worker."""
+    syncs: list[Job] = []
+
+    def ensure_repo(job: Job) -> Path:
+        syncs.append(job)
+        if len(syncs) == nth:
+            raise error
+        return job.repo
+
+    patch_dispatch(monkeypatch, "ensure_repo", ensure_repo)
+
+
+def _out_of_attempts(history_path: Path, job: Job) -> list[int]:
+    return [
+        _extra(r)["event_number"]
+        for r in read_job(history_path, job.name)
+        if _extra(r).get("reason") == "max_attempts_exceeded"
+    ]
+
+
+def test_status_says_running_while_the_workers_of_a_poll_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    job = _make_event_job(_init_repo(tmp_path), max_workers_per_tick=2)
+    config = RoutinesConfig(jobs=(job,))
+    monkeypatch.setattr(cli, "_load_config_or_exit", lambda args: config)
+
+    def status() -> str:
+        capsys.readouterr()
+        assert cli.main(["status"]) == 0
+        return capsys.readouterr().out.strip()
+
+    seen: list[str] = []
+
+    class LookingClient(RecordingHerdrClient):
+        def agent_prompt_wait_with_watchdog(self, **kwargs: Any) -> str:
+            seen.append(status())
+            return super().agent_prompt_wait_with_watchdog(**kwargs)
+
+    client = LookingClient()
+    history_path, _ = _polled(job, tmp_path, monkeypatch, client, events=[7, 8])
+    # Ticked at the real time, the clock `status` reads.
+    now = datetime.now(UTC)
+    run_tick(config, history_path, client=client, now=now)  # type: ignore[arg-type]
+
+    assert _dispatched_numbers(client) == [7, 8]
+    assert [line.endswith("; running") for line in seen] == [True, True], seen
+    assert not status().endswith("; running")
+
+
+def test_a_poll_killed_during_a_worker_is_closed_and_told_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job = _make_event_job(_init_repo(tmp_path))
+    client = _PerEventClient(kills=(7,))
+    history_path, tick = _polled(job, tmp_path, monkeypatch, client, events=[7])
+
+    tick(1)
+    killed = read_job(history_path, job.name)
+    tick(10)  # within the 10 minutes of the worker and the margin of 5
+    assert read_job(history_path, job.name) == killed
+    assert _dispatched_numbers(client) == [7]
+
+    client.kills = ()
+    for minute in (20, 25, 30):
+        tick(minute)
+
+    [ending] = [
+        r
+        for r in read_job(history_path, job.name)
+        if _extra(r).get("reason") == "stale_running_record"
+    ]
+    assert ending.state == "interrupted_unknown"
+    assert ending.run_id == killed[-1].run_id
+    assert _extra(ending)["trigger"] == "event"
+    assert _failure_notifications(client) == ["stale_running_record"]
+
+
+def test_an_event_whose_worker_always_kills_the_tick_stops_being_started(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job = _make_event_job(_init_repo(tmp_path), max_attempts_per_target=2)
+    client = _PerEventClient(kills=(7,))
+    history_path, tick = _polled(job, tmp_path, monkeypatch, client, events=[7])
+
+    for minute in (1, 20, 40, 60, 80):
+        tick(minute)
+
+    assert _dispatched_numbers(client) == [7, 7]
+    assert _out_of_attempts(history_path, job) == [7]
+    told = [b for _, b, _ in client.notifications if "max_attempts" in (b or "")]
+    assert len(told) == 1
+
+
+@pytest.mark.parametrize(("budget", "workers"), [(1, [7, 8]), (2, [7, 8, 8])])
+def test_a_kill_during_the_second_worker_costs_only_the_second_event(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, budget: int, workers: list[int]
+) -> None:
+    job = _make_event_job(
+        _init_repo(tmp_path), max_workers_per_tick=2, max_attempts_per_target=budget
+    )
+    client = _PerEventClient(kills=(8,))
+    history_path, tick = _polled(job, tmp_path, monkeypatch, client, events=[7, 8])
+
+    for minute in (1, 30, 60, 90):
+        tick(minute)
+
+    assert _dispatched_numbers(client) == workers
+    assert _out_of_attempts(history_path, job) == [8]
+    [first] = [
+        r
+        for r in _gate_attempt_records(history_path, job.name)
+        if _extra(r)["event_number"] == 7
+    ]
+    assert first.state == "done"
+
+
+def test_a_failed_worker_and_a_killed_one_each_cost_their_own_event_one_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job = _make_event_job(
+        _init_repo(tmp_path), max_workers_per_tick=2, max_attempts_per_target=2
+    )
+    client = _PerEventClient(fails=(7,), kills=(8,))
+    history_path, tick = _polled(job, tmp_path, monkeypatch, client, events=[7, 8])
+
+    for minute in (1, 30, 60, 90):
+        tick(minute)
+
+    assert _dispatched_numbers(client) == [7, 8, 7, 8]
+    assert _out_of_attempts(history_path, job) == [7, 8]
+
+
+def test_a_kill_between_two_workers_costs_the_second_event_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job = _make_event_job(
+        _init_repo(tmp_path), max_workers_per_tick=2, max_attempts_per_target=1
+    )
+    client = RecordingHerdrClient()
+    history_path, tick = _polled(job, tmp_path, monkeypatch, client, events=[7, 8])
+    _raise_on_sync(monkeypatch, 3, _TickKilled())
+
+    tick(1)
+    assert _dispatched_numbers(client) == [7]
+    for minute in (30, 60):
+        tick(minute)
+
+    assert _dispatched_numbers(client) == [7, 8]
+    assert _out_of_attempts(history_path, job) == []
+
+
+def test_a_kill_after_a_worker_left_edits_does_not_tell_of_them_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _init_repo(tmp_path)
+    for number in (7, 8):
+        _git("branch", f"feature-{number}", cwd=repo)
+    job = _make_event_job(repo, max_workers_per_tick=2)
+    client = _DirtyWorktreeClient(repo, fails=True)
+    patch_dispatch(monkeypatch, "system_boot_epoch", lambda: None)
+    history_path, tick = _gated_ticks(
+        job, tmp_path, monkeypatch, ScriptedEventGh([7, 8]), client
+    )
+    _raise_on_sync(monkeypatch, 3, _TickKilled())
+
+    with pytest.raises(_TickKilled):
+        tick(1)
+    for minute in (30, 31):
+        tick(minute)
+
+    # The later polls ran: event 8 got its worker, and each tree is told of once.
+    assert _dispatched_numbers(client) == [7, 8]
+    [ending] = [
+        r for r in read_job(history_path, job.name) if r.state == "interrupted_unknown"
+    ]
+    assert _extra(ending)["event_number"] == 7
+    blocked = [t for t, _, _ in client.notifications if t.endswith("blocked")]
+    assert blocked == [
+        f"herdr-routines: {job.name} event evt-pr-{n}-{EVENT_LABEL} blocked"
+        for n in (7, 8)
+    ]
+
+
+def test_a_checkout_that_gets_busy_between_two_workers_closes_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job = _make_event_job(_init_repo(tmp_path), max_workers_per_tick=2)
+    client = RecordingHerdrClient()
+    history_path, tick = _polled(job, tmp_path, monkeypatch, client, events=[7, 8])
+    _raise_on_sync(monkeypatch, 3, CheckoutBusy("held by another job"))
+
+    tick(1)
+    last = read_job(history_path, job.name)[-1]
+    assert (last.state, _extra(last)["reason"]) == ("skipped", "checkout_busy")
+    # The next tick is not held back by an open run, and the first event is done.
+    tick(2)
+
+    assert _dispatched_numbers(client) == [7, 8]
+
+
+def test_a_worker_whose_start_raises_uses_up_an_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class NoTabClient(RecordingHerdrClient):
+        def tab_create(self, *, cwd: Any, label: Any = None) -> str:
+            super().tab_create(cwd=cwd, label=label)
+            raise ValueError("no tab")
+
+    job = _make_event_job(_init_repo(tmp_path), max_attempts_per_target=1)
+    client = NoTabClient()
+    history_path, tick = _polled(job, tmp_path, monkeypatch, client, events=[7])
+
+    for minute in (1, 2, 3):
+        tick(minute)
+
+    assert len(client.tab_creates) == 1
+    endings = [
+        _extra(r)["reason"]
+        for r in read_job(history_path, job.name)
+        if r.state == "failed"
+    ]
+    assert endings == ["unexpected_error"]
+    assert _out_of_attempts(history_path, job) == [7]
+
+
+def test_a_poll_that_cannot_make_the_worktree_writes_no_running_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The repository has no branch EVENT_BRANCH, so `git worktree add` fails.
+    job = _make_event_job(_init_repo(tmp_path))
+    client = RecordingHerdrClient()
+    history_path, tick = _gated_ticks(
+        job, tmp_path, monkeypatch, EventGhClient(), client
+    )
+
+    tick(1)
+
+    [attempt] = _gate_attempt_records(history_path, job.name)
+    assert _extra(attempt)["reason"] == "worktree_creation_failed"
+    states = [r.state for r in read_job(history_path, job.name)]
+    assert states == ["registered", "failed", "failed"]
