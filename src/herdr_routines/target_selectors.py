@@ -52,6 +52,8 @@ class SelectorContext:
     history_path: Path | None = None
     # The dispatch's clock, for the age of a quota wall; None is the current time.
     now: datetime | None = None
+    # A run a person asked for tries a target in its daily quota wait too.
+    on_demand: bool = False
 
 
 # The closed set of `reason` values a failed selector run may record.
@@ -191,6 +193,7 @@ def my_open_prs(ctx: SelectorContext) -> Classification:
             ctx.trusted_review_authors, viewer_login=login
         ),
         now=ctx.now,
+        on_demand=ctx.on_demand,
     )
     if classification is None:
         raise SelectorError("search_failed", "the PR search failed")

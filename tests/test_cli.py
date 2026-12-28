@@ -684,6 +684,7 @@ _SCAN_DISPOSITIONS = frozenset(
         "fork_pr",
         "max_attempts_exceeded",
         "review_already_posted",
+        "quota_wait",
         "over_cap",
     }
 )
@@ -1204,3 +1205,34 @@ def test_status_owes_a_disabled_job_no_run(
     )
 
     assert line == f"job [disabled]: last=never run; {expected}"
+
+
+# -- a review target in its once-a-day quota wait (issue 117) -----------------------------
+
+
+def test_review_scan_shows_a_target_that_waits_a_day_after_eight_quota_walls(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    prs = (_pr(1, repo="acme/alpha"), _pr(2, repo="acme/alpha"))
+    config_path = _review_scan_setup(tmp_path, monkeypatch, gh=ReviewGh(prs=prs))
+    history = tmp_path / "state" / "history.jsonl"
+    history.parent.mkdir(parents=True, exist_ok=True)
+    for hours_ago in range(8, 0, -1):
+        append(
+            history,
+            HistoryRecord(
+                ts=datetime.now(UTC) - timedelta(hours=hours_ago),
+                job="review-my-prs",
+                state="failed",
+                run_id=f"walled-{hours_ago}",
+                extra={"target_key": "acme/alpha#1", "reason": "quota_exhausted"},
+            ),
+        )
+
+    assert _code(lambda: cli.main(_scan_argv(config_path))) == 0
+
+    out = capsys.readouterr().out
+    assert "acme/alpha#1  select_mode=author  disposition=quota_wait" in out
+    assert "acme/alpha#2  select_mode=author  disposition=would_dispatch" in out

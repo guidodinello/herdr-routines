@@ -11,7 +11,7 @@ import re
 import shlex
 import textwrap
 from collections import defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -182,35 +182,76 @@ _NEVER_WALLED = datetime.min.replace(tzinfo=UTC)
 # that hit it may go back to its place in the queue, once a target has finished without a
 # wall since (issue 105).
 QUOTA_WALL_MEMORY = timedelta(hours=24)
+# After this many walls in a row a target is tried once a day (issue 117). It is never
+# dropped: a long outage looks the same as a target whose own content matches.
+QUOTA_WALLS_IN_A_ROW = 8
+# The walls in a row must also span more than one usage window of the model, which must never
+# put a target off by a day. The number alone does not ensure it: a review job has no wait
+# after a wall, so its cron can fit more than eight into one window.
+QUOTA_USAGE_WINDOW = timedelta(hours=5)
+# The wait of a target that is tried once a day. One tick short of a day, so that a timer
+# that fires a few seconds early does not skip one. `retry.TICK_INTERVAL_SECONDS` is that
+# tick, but importing it here would be a cycle. `endings._REMIND_AFTER` must not be longer,
+# or the wall of some daily tries would go untold.
+QUOTA_DAILY_WAIT = QUOTA_WALL_MEMORY - timedelta(minutes=5)
 
 
-def last_quota_walls(
+def quota_queue[T](
     history_path: Path,
     job_name: str,
+    targets: Mapping[object, T],
     *,
     field: Literal["pr_number", "event_id", "target_key"],
     now: datetime,
-) -> defaultdict[object, datetime]:
-    """When each target last hit a model quota wall, keyed by the history field naming it;
-    a target with no remembered wall reads as the earliest datetime. Sorting a queue on
-    this puts the walled targets last, the latest wall at the end.
+    on_demand: bool,
+) -> tuple[list[T], list[T]]:
+    """The targets a worker may start on now, and those that wait for their next day.
+    `targets` has them in order, each under what the history field `field` holds for it.
 
-    A wall is a text match on the agent's screen and costs no attempt (issue 105), so
-    without that order a target that keeps matching would hold back the others for good.
-    A wall is forgotten once it is older than `QUOTA_WALL_MEMORY`, but not before a target
-    has finished without a wall since. So the others get a run in between however far
-    apart the runs are, and a walled target still comes back."""
-    walls: defaultdict[object, datetime] = defaultdict(lambda: _NEVER_WALLED)
+    A wall is a text match on the agent's screen and costs no attempt (issue 105), so two
+    rules bound a target that keeps matching:
+
+    - The first list has the walled targets last, the latest wall at the end, and keeps the
+      given order otherwise. A wall is forgotten here once it is older than
+      `QUOTA_WALL_MEMORY`, but not before a target has finished without a wall since. So the
+      others get a run in between however far apart the runs are, and a walled target still
+      comes back.
+    - A target with `QUOTA_WALLS_IN_A_ROW` walls in a row, over more than
+      `QUOTA_USAGE_WINDOW`, waits `QUOTA_DAILY_WAIT` after each (issue 117). These walls are
+      never forgotten by age: only a worker that ends on that target without one starts the
+      count again. A run a person asked for (`on_demand`) holds nothing back."""
+    last_wall: defaultdict[object, datetime] = defaultdict(lambda: _NEVER_WALLED)
+    walls_in_a_row: defaultdict[object, list[datetime]] = defaultdict(list)
     for record in read_job(history_path, job_name):
         extra = record.extra or {}
+        # Any other row is no ending of a worker on a target.
+        if record.state not in ("done", "failed") or field not in extra:
+            continue
+        target = extra.get(field)
         if extra.get("reason") == "quota_exhausted":
-            walls[extra.get(field)] = record.ts
-        elif record.state in ("done", "failed") and field in extra:
-            # A target had its turn without a wall: the walls old enough by now go.
-            for target, hit in list(walls.items()):
-                if now - hit > QUOTA_WALL_MEMORY:
-                    del walls[target]
-    return walls
+            last_wall[target] = record.ts
+            walls_in_a_row[target].append(record.ts)
+            continue
+        walls_in_a_row.pop(target, None)
+        # A target had its turn without a wall: the walls old enough by now go.
+        for walled, hit in list(last_wall.items()):
+            if now - hit > QUOTA_WALL_MEMORY:
+                del last_wall[walled]
+
+    def waits(name: object) -> bool:
+        walls = walls_in_a_row.get(name, [])
+        return (
+            not on_demand
+            and len(walls) >= QUOTA_WALLS_IN_A_ROW
+            and walls[-1] - walls[0] > QUOTA_USAGE_WINDOW
+            and now - walls[-1] < QUOTA_DAILY_WAIT
+        )
+
+    ready: list[T] = []
+    waiting: list[T] = []
+    for name in sorted(targets, key=lambda name: last_wall[name]):
+        (waiting if waits(name) else ready).append(targets[name])
+    return ready, waiting
 
 
 def attempt_count_for_pr(history_path: Path, job_name: str, pr_number: int) -> int:

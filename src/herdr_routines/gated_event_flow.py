@@ -22,8 +22,8 @@ from herdr_routines.auto_fix import (
     enrich_event_detail,
     event_title,
     event_worktree_slug,
-    last_quota_walls,
     poll_github_event,
+    quota_queue,
     trusted_openers,
 )
 from herdr_routines.config import (
@@ -390,9 +390,17 @@ def _process_event_target(
             continue
         candidates.append(event)
 
-    # A walled event goes to the back, so a false match cannot hold back the others.
-    walls = last_quota_walls(history_path, job.name, field="event_id", now=now)
-    candidates.sort(key=lambda event: walls[event.event_id])
+    # A walled event goes to the back, so a false match cannot hold back the others. One
+    # that keeps hitting the wall is tried once a day: until then it stays unhandled.
+    candidates, waiting = quota_queue(
+        history_path,
+        job.name,
+        {event.event_id: event for event in candidates},
+        field="event_id",
+        now=now,
+        on_demand=on_demand,
+    )
+    skipped_count += len(waiting)
 
     # The wait keeps the tick from hammering a walled model. Somebody asking for a run is a
     # reason to try it again.

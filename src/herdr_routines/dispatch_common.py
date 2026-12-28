@@ -220,7 +220,7 @@ def quota_wait_until(
 def quota_note(now: datetime) -> str:
     """What a failure notification adds when this run hit a quota wall."""
     until = (now + QUOTA_WAIT).isoformat()
-    return f"model quota exhausted, next worker after {until}"
+    return f"model quota exhausted, no worker before {until}"
 
 
 def quota_wait_summary(job_name: str, until: datetime) -> str:

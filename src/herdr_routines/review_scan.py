@@ -19,7 +19,7 @@ from logger import get_logger
 from herdr_routines import verify
 from herdr_routines.auto_fix import (
     attempt_count_for_target,
-    last_quota_walls,
+    quota_queue,
 )
 from herdr_routines.config import Job
 from herdr_routines.github import (
@@ -50,6 +50,7 @@ SKIP_DISPOSITIONS = frozenset(
         "over_cap",
         "agent_live",
         "quota_held_back",
+        "quota_wait",
         "skipped",
     }
 )
@@ -237,7 +238,7 @@ def cap_candidates(
     Candidates arrive oldest-first, with those that hit a remembered quota wall moved
     back, so the cap starves the newest, never the backlog. A walled one comes back once
     its wall is a day old and a target has finished without one since
-    (`auto_fix.last_quota_walls`), so it cannot hold the others back on every run."""
+    (`auto_fix.quota_queue`), so it cannot hold the others back on every run."""
     kept = list(candidates[:max_workers])
     over = [replace(c, skip_reason="over_cap") for c in candidates[max_workers:]]
     return kept, over
@@ -249,8 +250,8 @@ class Classification:
     read-only ``review-scan`` CLI (issue 066).
 
     ``rows`` is the tick's pre-dispatch row contract in tick order — scan skips, attempt
-    budget skips, marker skips, ``over_cap`` — each carrying the stage's fallback
-    disposition, so both callers report exactly the same dispositions for the same
+    budget skips, ``quota_wait``, marker skips, ``over_cap`` — each carrying the stage's
+    fallback disposition, so both callers report exactly the same dispositions for the same
     inputs. ``dispatchable`` is what survived every stage *and* the cap; the tick appends
     the post-dispatch dispositions to ``rows`` itself. ``enumerated`` and
     ``candidate_count`` are the post-scan, pre-budget numbers the tick writes as
@@ -274,13 +275,15 @@ def classify_review_candidates(
     trusted_authors: TrustedAuthors,
     limit: int = REVIEW_SEARCH_MAX_RESULTS,
     now: datetime | None = None,
+    on_demand: bool = False,
 ) -> Classification | None:
     """Run the whole selector pipeline once and return its pre-dispatch verdicts.
 
     The stage order is load-bearing and must stay: ``scan_review_targets`` (``None`` →
     ``None``, fail closed — an unknown search answer never reads as "nothing to
     review") → ``apply_attempt_budget`` (a local history read, the cheapest guard) →
-    ``last_quota_walls`` order (a target that hit a quota wall goes back, before any cap) →
+    ``quota_queue`` (a target that hit a quota wall goes back, and one that keeps hitting it
+    waits for its next day unless the run is ``on_demand``, both before any cap) →
     ``apply_marker_guard`` (one ``gh pr view`` per check) → ``cap_candidates`` against
     ``job.max_targets_per_run``. The routine fan-out dispatches what comes back and
     ``review-scan`` only reports it — neither re-runs a stage.
@@ -309,10 +312,15 @@ def classify_review_candidates(
         (cand, cand.skip_reason or "max_attempts_exceeded") for cand in budget_skipped
     )
 
-    walls = last_quota_walls(
-        history_path, job.name, field="target_key", now=now or datetime.now(UTC)
+    budgeted, waiting = quota_queue(
+        history_path,
+        job.name,
+        {cand.target_key: cand for cand in budgeted},
+        field="target_key",
+        now=now or datetime.now(UTC),
+        on_demand=on_demand,
     )
-    budgeted = sorted(budgeted, key=lambda c: walls[c.target_key])
+    rows.extend((cand, "quota_wait") for cand in waiting)
 
     window = budgeted[: job.max_targets_per_run]
     checked, marker_skipped = apply_marker_guard(
