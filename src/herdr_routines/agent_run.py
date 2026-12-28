@@ -395,7 +395,8 @@ def run_agent_with_fallback(
     worker may have pushed without writing its report.
 
     Returns the second agent's end once it was prompted. Otherwise the first one stands, with
-    why the second never got there added to its error."""
+    why the second failed to start added to its error. With too little time left it is not
+    started at all, and only the log says so."""
     deadline = time.monotonic() + task.timeout_ms / 1000
     first = _settled_if_done(run_agent(client, task), already_done)
     if first.kind != "quota" or not has_fallback(task.job):

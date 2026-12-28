@@ -48,4 +48,4 @@ The other way, `tick_budget_ms` counting two for a routine that has a `fallback_
   the unit on the Pi, which was the gate.
 - **2026-12-28**: done. The fallback runs until a deadline set at the dispatch, its start included,
   and gated and audit fallbacks use the same rule. A wall with too little time left starts no
-  fallback, and the row's `error` says so.
+  fallback. A routine's row says so in its `error`; for a gated or audit job only the log does.
