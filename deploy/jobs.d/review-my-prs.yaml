@@ -8,7 +8,9 @@
 #
 # Re-review is bounded by two guards: a content marker inside each posted review
 # (skip `review_already_posted`) and a per-target attempt budget
-# (`max_attempts_per_target` defaults to 1 for this kind).
+# (`max_attempts_per_target` defaults to 1 for this kind). A review that is killed with the
+# tick, by a reboot for example, uses up an attempt too: with 1 that PR is not tried again
+# and you get one message. Set 2 for a second try.
 #
 # Reviews run sequentially inside one tick and the tick waits for each, so every other
 # job's schedule waits too: worst case is
