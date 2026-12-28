@@ -13,7 +13,7 @@ from herdr_routines.config import (
 )
 from herdr_routines.issue_refinement import job_is_opencode_only
 from herdr_routines.repos import is_repo_less
-from herdr_routines.schedule import tick_budget_ms
+from herdr_routines.schedule import ever_fires, tick_budget_ms
 
 # `history_max_bytes` under this would rotate on essentially every tick (a 5-minute tick
 # appending a handful of lines per run crosses 1 MiB in well under a day). A soft
@@ -182,6 +182,12 @@ def check_config(config: RoutinesConfig, *, systemd_unit: Path) -> list[ConfigFi
             warnings.append(
                 f"{job.name}: request: true but enabled: false: /job refuses it, so "
                 "it can never run"
+            )
+        # Not in the loader: a job file with a load error stops the whole tick, and this cron
+        # only leaves its own job never due (issue 135).
+        if job.cron is not None and not ever_fires(job.cron):
+            problems.append(
+                f"{job.name}: cron {job.cron!r} never fires: no date matches it"
             )
         if is_repo_less(job):
             # kind: review has no single checkout: `repo` is the managed base dir, and
