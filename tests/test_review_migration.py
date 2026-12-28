@@ -734,7 +734,7 @@ def test_per_target_running_records_carry_the_occurrences_trigger(
         ("failed", "agent_prompt_failed", False),
         ("failed", "quota_exhausted", False),
         ("skipped", "agent_live", False),
-        ("running", None, False),
+        ("running", None, True),  # killed with the tick (issue 128)
     ],
 )
 def test_attempt_budget_counts_a_target_only_when_the_agent_could_have_posted(

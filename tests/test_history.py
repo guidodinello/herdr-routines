@@ -339,7 +339,9 @@ def test_attempt_count_for_pr_counts_terminal_records(tmp_history_path: Path) ->
     assert attempt_count_for_pr(tmp_history_path, "auto-fix", 10) == 3
 
 
-def test_attempt_count_for_pr_ignores_non_terminal(tmp_history_path: Path) -> None:
+def test_attempt_count_for_pr_counts_a_worker_without_a_result(
+    tmp_history_path: Path,
+) -> None:
     append(
         tmp_history_path,
         HistoryRecord(
@@ -352,7 +354,7 @@ def test_attempt_count_for_pr_ignores_non_terminal(tmp_history_path: Path) -> No
             ts=T0, job="auto-fix", state="registered", extra={"pr_number": 10}
         ),
     )
-    assert attempt_count_for_pr(tmp_history_path, "auto-fix", 10) == 0
+    assert attempt_count_for_pr(tmp_history_path, "auto-fix", 10) == 1
 
 
 def test_attempt_count_for_pr_ignores_other_pr(tmp_history_path: Path) -> None:

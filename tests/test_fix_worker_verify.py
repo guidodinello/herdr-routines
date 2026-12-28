@@ -5,8 +5,10 @@ checked out in a retained worktree (what the pipeline orchestrator leaves behind
 fake gh whose PR head and review threads the fake worker can change while it "runs"."""
 
 import re
+import shutil
 import subprocess
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -299,8 +301,11 @@ class World:
         return [n for n in self.client.notifications if WALL_BODY in (n[1] or "")]
 
     def pr_records(self, number: int = PR_NUMBER) -> list[HistoryRecord]:
+        """What the tick said about the PR, without the rows of its starting workers."""
         return [
-            r for r in self.records() if r.extra and r.extra.get("pr_number") == number
+            r
+            for r in self.records()
+            if r.extra and r.extra.get("pr_number") == number and r.state != "running"
         ]
 
     def last_pr_record(self, number: int = PR_NUMBER) -> HistoryRecord:
@@ -981,10 +986,12 @@ def test_a_wall_hit_by_hand_does_not_cost_the_scheduled_run(
     world.tick(45)  # 10:46
 
     assert world.client.prompts == 2
-    triggers = [
-        _extra_of(r).get("trigger") for r in world.records() if r.state == "running"
+    launches = [
+        _extra_of(r).get("trigger")
+        for r in world.records()
+        if r.state == "running" and "pr_number" not in _extra_of(r)
     ]
-    assert triggers == ["manual", "cron"]
+    assert launches == ["manual", "cron"]
 
 
 def test_a_worker_that_pushed_is_done_whatever_its_screen_shows(
@@ -2045,3 +2052,225 @@ def test_an_agent_that_starts_clears_a_failed_launch_but_not_an_earlier_wall(
     world.tick(60)
 
     assert client.launches == [201, 201, 201, PR_NUMBER]
+
+
+# -- issue 128: a worker that is killed with the tick uses up an attempt of its PR ------
+
+
+class _TickKilled(BaseException):
+    """The tick's process dies: no `except Exception` runs, and its locks are released."""
+
+
+class _KillingClient(_LaunchClient):
+    """The worker of a PR in `kills` gets the tick killed. Its agent dies too, unless
+    `outlives`: then herdr goes on reporting it as working."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.kills: set[int] = set()
+        self.outlives = False
+
+    def agent_prompt_wait_with_watchdog(self, **kwargs: Any) -> str:
+        status = super().agent_prompt_wait_with_watchdog(**kwargs)
+        if self.launches[-1] not in self.kills:
+            return status
+        if self.outlives:
+            self._registered[kwargs["target"]] = "working"
+        raise _TickKilled
+
+    def agents_die(self) -> None:
+        self._registered.clear()
+
+
+def _killing_world(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    numbers: tuple[int, ...] = (PR_NUMBER,),
+    **job_overrides: Any,
+) -> tuple[World, _KillingClient]:
+    # The fake client lists no agents to reap after a reboot.
+    patch_dispatch(monkeypatch, "system_boot_epoch", lambda: None)
+    client = _KillingClient()
+    world = World(
+        tmp_path,
+        monkeypatch,
+        gh=FakeGh(numbers=numbers),
+        client=client,
+        **{"notify_policy": "on-finding", **job_overrides},
+    )
+    return world, client
+
+
+def _survive(world: World, hours: int) -> None:
+    """The timer goes on after a killed tick. The next one only closes the stale run, so a
+    kill every time is one worker in two hours."""
+    for _ in range(hours):
+        with suppress(_TickKilled):
+            world.tick(60)
+
+
+def test_a_pr_whose_worker_kills_every_tick_is_given_up_and_told_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world, client = _killing_world(tmp_path, monkeypatch)
+    client.kills = {PR_NUMBER}
+    _survive(world, 7)
+    told = list(client.notifications)
+
+    _survive(world, 4)
+
+    assert client.launches == [PR_NUMBER] * 3
+    (row,) = world.rows("max_attempts_exceeded")
+    assert (row.state, _extra_of(row)["pr_number"]) == ("skipped", PR_NUMBER)
+    assert _extra_of(row)["attempt"] == 3
+    assert _titled(world, f"PR #{PR_NUMBER} skipped") == ["max_attempts_exceeded"]
+    assert client.notifications == told
+
+
+def test_a_kill_costs_only_the_pr_whose_worker_was_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world, client = _killing_world(tmp_path, monkeypatch, numbers=(201, PR_NUMBER))
+    client.kills = {PR_NUMBER}
+    _survive(world, 2)
+    assert client.launches == [201, PR_NUMBER]
+    (finished,) = world.pr_records(201)
+    client.kills = set()
+
+    world.tick(60)
+
+    again = world.pr_records(201)
+    assert again[0] == finished
+    assert [_extra_of(r)["attempt"] for r in again] == [0, 1]
+    assert _attempts(world) == [1]
+
+
+def test_a_killed_worker_begins_the_count_of_failed_launches_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world, client = _killing_world(tmp_path, monkeypatch)
+    client.broken = True
+    _hourly(world, 23)
+    client.broken, client.kills = False, {PR_NUMBER}
+    _survive(world, 2)
+    client.broken = True
+
+    _hourly(world, 23)
+
+    assert len(client.launches) == 23 + 1 + 23
+    assert world.rows("launch_limit_reached") == []
+
+
+def test_edits_left_by_a_killed_worker_are_told_in_a_tree_that_was_told_before(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world, client = _killing_world(tmp_path, monkeypatch)
+    _dirty(str(world.retained))
+    world.tick(60)  # refused and told
+    (world.retained / "leftover.txt").unlink()
+    client.kills = {PR_NUMBER}
+    client.on_prompt = _dirty
+
+    _survive(world, 4)
+
+    assert client.launches == [PR_NUMBER]
+    assert _extra_of(world.last_pr_record())["reason"] == "worktree_reuse_not_clean"
+    assert len(client.blocked_notifications()) == 2
+
+
+def test_no_second_worker_starts_beside_one_that_outlived_the_tick(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world, client = _killing_world(tmp_path, monkeypatch)
+    client.kills, client.outlives = {PR_NUMBER}, True
+    _survive(world, 5)
+    assert client.launches == [PR_NUMBER]
+    assert world.pr_records() == []
+
+    client.agents_die()
+    client.kills = set()
+    world.tick(60)
+
+    assert client.launches == [PR_NUMBER] * 2
+    assert _attempts(world) == [1]
+
+
+def test_a_result_takes_the_place_of_its_workers_running_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A wall costs nothing and a failure costs one attempt, never two."""
+    world, client = _killing_world(tmp_path, monkeypatch, agent_kind="opencode")
+    client.endings = ["quota_settled"]
+
+    _hourly(world, 6)
+
+    assert _attempts(world) == [0, 0, 1, 2]
+    assert len(world.rows("max_attempts_exceeded")) == 1
+
+
+@pytest.mark.parametrize("budget", [1, 3])
+def test_edits_left_by_a_killed_last_attempt_are_told_with_the_pr_given_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, budget: int
+) -> None:
+    world, client = _killing_world(
+        tmp_path, monkeypatch, max_attempts_per_target=budget
+    )
+    _hourly(world, budget - 1)
+    client.kills, client.on_prompt = {PR_NUMBER}, _dirty
+    _survive(world, 3)
+    told = list(client.notifications)
+
+    _survive(world, 4)
+
+    assert client.launches == [PR_NUMBER] * budget
+    (body,) = _titled(world, f"PR #{PR_NUMBER} skipped")
+    assert body == (
+        f"max_attempts_exceeded; uncommitted changes in {world.retained}; "
+        "rescue or discard by hand"
+    )
+    (row,) = world.rows("max_attempts_exceeded")
+    assert _extra_of(row)["edits_left_in"] == str(world.retained)
+    assert client.blocked_notifications() == []
+    assert client.notifications == told
+
+
+def test_edits_already_told_are_not_told_again_when_the_pr_is_given_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world, client = _killing_world(tmp_path, monkeypatch)
+    client.kills, client.on_prompt = {PR_NUMBER}, _dirty
+    _survive(world, 3)  # refused and told
+    assert len(client.blocked_notifications()) == 1
+
+    world.job = replace(world.job, max_attempts_per_target=1)
+    world.config = RoutinesConfig(jobs=(world.job,))
+    _survive(world, 2)
+
+    assert _titled(world, f"PR #{PR_NUMBER} skipped") == ["max_attempts_exceeded"]
+    named = [b for _, b, _ in client.notifications if str(world.retained) in (b or "")]
+    assert len(named) == 1
+
+
+@pytest.mark.parametrize("tree", ["gone", "unreadable"])
+def test_a_killed_workers_tree_git_cannot_read_holds_back_no_other_pr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tree: str
+) -> None:
+    world, client = _killing_world(
+        tmp_path, monkeypatch, numbers=(201, PR_NUMBER), max_attempts_per_target=1
+    )
+    client.kills, client.on_prompt = {201}, _dirty
+    _survive(world, 2)
+    client.on_prompt = None
+    left = world.repo / ".worktrees" / "autofix-pr201"
+    assert (left / "leftover.txt").exists()
+    if tree == "gone":
+        shutil.rmtree(left)
+    else:
+        (left / ".git").write_text("gitdir: /nowhere\n")
+
+    world.tick(60)
+
+    assert _titled(world, "PR #201 skipped") == ["max_attempts_exceeded"]
+    assert client.launches == [201, PR_NUMBER]
+    assert _attempts(world) == [0]

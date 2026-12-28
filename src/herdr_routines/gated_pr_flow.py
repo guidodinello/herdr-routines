@@ -4,6 +4,7 @@ for a failing one and verify that worker's result.
 Split out of `tick.py` (issue 060).
 """
 
+from collections.abc import Callable
 from datetime import datetime
 from functools import partial
 from pathlib import Path
@@ -21,9 +22,11 @@ from herdr_routines.auto_fix import (
     fetch_failing_checks,
     fetch_fix_worker_threads,
     is_eligible,
+    killed_last_worker,
     launch_queue,
     list_open_prs,
     quota_queue,
+    reported_spent,
 )
 from herdr_routines.config import (
     DEFAULT_TRUSTED_REVIEW_AUTHORS,
@@ -32,12 +35,14 @@ from herdr_routines.config import (
 )
 from herdr_routines.dispatch_common import (
     Occurrence,
+    _append_running,
     _fallback_note,
     _pr_worker_is_live,
     _prepare_worktree,
     _quota_verdict,
     _run_fix_worker,
     _VerifyWorker,
+    _with_trigger,
     _WorkerFailed,
     _WorkerResult,
     _WorkerSettled,
@@ -68,7 +73,6 @@ from herdr_routines.history import (
     PERSON_TRIGGERS,
     HistoryExtra,
     default_reports_dir,
-    read_job,
 )
 from herdr_routines.pipeline_state import branch_in_flight
 from herdr_routines.reasons import Reason, ReasonText, failed_to_launch
@@ -147,16 +151,8 @@ def _process_pr_target(
             eligible.append(elig)
 
     eligible.sort(key=lambda e: e.pr.number)
-    # PRs out of attempts are reported once and take no worker slot. Rows without a
-    # run_id predate that report (issue 105) and were never announced. A worker since
-    # makes the next one news: launches that no longer count (issue 121) had spent the PR.
-    reported_spent: set[object] = set()
-    for r in read_job(history_path, job.name):
-        extra = r.extra or {}
-        if extra.get("reason") == "max_attempts_exceeded" and r.run_id is not None:
-            reported_spent.add(extra.get("pr_number"))
-        elif r.state in ("done", "failed", "running"):
-            reported_spent.discard(extra.get("pr_number"))
+    # PRs out of attempts are reported once and take no worker slot.
+    reported = reported_spent(history_path, job.name, field="pr_number")
     unspent: list[tuple[EligiblePR, int]] = []
     looked_at: list[EligiblePR] = []
     spent_count = 0
@@ -167,14 +163,23 @@ def _process_pr_target(
             continue
         looked_at.append(elig_pr)
         spent_count += 1
-        if elig_pr.pr.number in reported_spent:
+        if elig_pr.pr.number in reported:
             continue
+        # No later run looks at the tree of a spent PR, so this one names what a killed
+        # last worker left there.
+        left = _untold_edits_of_killed_worker(job, history_path, elig_pr.pr.number)
         run.progress(
             PrRef(elig_pr.pr.number),
             "skipped",
             "max_attempts_exceeded",
             facts=HistoryExtra(attempt=attempt, target="pr"),
-            notice=Notice(headline=f"PR #{elig_pr.pr.number} skipped"),
+            edits_left_in=left,
+            notice=Notice(
+                headline=f"PR #{elig_pr.pr.number} skipped",
+                body=None
+                if left is None
+                else f"max_attempts_exceeded; {_edits_note(left)}",
+            ),
         )
 
     on_demand = occurrence.extra.get("trigger") in PERSON_TRIGGERS
@@ -287,6 +292,14 @@ def _process_pr_target(
             given_thread_ids=given_thread_ids,
             trusted=trusted,
         )
+        starting = partial(
+            _append_worker_running,
+            job,
+            history_path,
+            occurrence,
+            elig_pr.pr.number,
+            now=now,
+        )
         worker_outcome = _dispatch_fix_worker(
             job=job,
             pr=elig_pr.pr,
@@ -298,6 +311,7 @@ def _process_pr_target(
             client=client,
             failing_checks=failing_checks,
             thread_bodies=thread_bodies,
+            starting=starting,
             verify_worker=verify_worker,
         )
 
@@ -521,7 +535,51 @@ def _process_pr_target(
 def _blocked_notice(number: int, tree: str) -> Notice:
     return Notice(
         headline=f"PR #{number} blocked",
-        body=f"uncommitted changes in {tree}; rescue or discard by hand",
+        body=_edits_note(tree),
+    )
+
+
+def _edits_note(tree: str) -> str:
+    return f"uncommitted changes in {tree}; rescue or discard by hand"
+
+
+def _untold_edits_of_killed_worker(
+    job: Job, history_path: Path, number: int
+) -> str | None:
+    """The tree in which the killed last worker of PR `number` left uncommitted changes
+    that nobody was told of. None too when the tree is gone or git cannot read it."""
+    killed = killed_last_worker(
+        history_path, job.name, field="pr_number", target=number
+    )
+    tree = (killed.extra or {}).get("worktree_path") if killed is not None else None
+    if (
+        not isinstance(tree, str)
+        or not verify.has_uncommitted_changes(Path(tree))
+        or already_told_of_edits(history_path, job.name, tree)
+    ):
+        return None
+    return tree
+
+
+def _append_worker_running(
+    job: Job,
+    history_path: Path,
+    occurrence: Occurrence,
+    number: int,
+    tree: str,
+    *,
+    now: datetime,
+) -> None:
+    """The row of a worker about to start on PR `number` (issue 128): it counts as an
+    attempt until the worker's result takes its place (`auto_fix._attempt_rows`). It names
+    the tree, so that edits a killed worker leaves there are news
+    (`endings.already_told_of_edits`)."""
+    about = HistoryExtra(pr_number=number, target="pr", worktree_path=tree)
+    _append_running(
+        job,
+        history_path,
+        Occurrence(occurrence.run_id, _with_trigger(occurrence, about)),
+        now=now,
     )
 
 
@@ -537,11 +595,13 @@ def _dispatch_fix_worker(
     client: HerdrClient,
     failing_checks: str,
     thread_bodies: str,
+    starting: Callable[[str], None],
     verify_worker: _VerifyWorker | None = None,
 ) -> _WorkerResult:
     """Dispatch a single fix worker for a PR, in a worktree on the PR head branch itself
     (review finding B), not on build_branch_name's: that creates a new auto/* branch,
-    which the agent would push to instead of the PR branch."""
+    which the agent would push to instead of the PR branch. `starting` is called once, with
+    the worktree, right before the agent starts, and not at all when there is none."""
     from herdr_routines.runner import (
         substitute_prompt,
     )
@@ -575,6 +635,7 @@ def _dispatch_fix_worker(
         prompt_text, report_path=report_path, job_name=job.name, run_id=pr_run_id
     )
 
+    starting(str(wt_path))
     # Start agent in the worktree (review finding B)
     return _run_fix_worker(
         client,
