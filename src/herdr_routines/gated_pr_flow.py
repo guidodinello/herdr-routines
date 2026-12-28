@@ -21,8 +21,8 @@ from herdr_routines.auto_fix import (
     fetch_failing_checks,
     fetch_fix_worker_threads,
     is_eligible,
-    last_quota_walls,
     list_open_prs,
+    quota_queue,
 )
 from herdr_routines.config import (
     DEFAULT_TRUSTED_REVIEW_AUTHORS,
@@ -62,6 +62,7 @@ from herdr_routines.herdr import (
     HerdrClient,
 )
 from herdr_routines.history import (
+    PERSON_TRIGGERS,
     HistoryExtra,
     default_reports_dir,
     read_job,
@@ -172,9 +173,17 @@ def _process_pr_target(
             notice=Notice(headline=f"PR #{elig_pr.pr.number} skipped"),
         )
 
-    # A walled PR goes to the back, so a false match cannot hold back the others.
-    walls = last_quota_walls(history_path, job.name, field="pr_number", now=now)
-    unspent.sort(key=lambda item: walls[item[0].pr.number])
+    # A walled PR goes to the back, so a false match cannot hold back the others. One that
+    # keeps hitting the wall is tried once a day, and takes no slot until then.
+    unspent, waiting = quota_queue(
+        history_path,
+        job.name,
+        {item[0].pr.number: item for item in unspent},
+        field="pr_number",
+        now=now,
+        on_demand=occurrence.extra.get("trigger") in PERSON_TRIGGERS,
+    )
+    looked_at.extend(elig_pr for elig_pr, _ in waiting)
 
     failed_count = 0
     dispatched_count = 0
@@ -375,7 +384,9 @@ def _process_pr_target(
             wall = f"PR #{elig_pr.pr.number}: {outcome_error}"
         dispatched_count += 1
 
-    skipped_count = spent_count + skipped_other + skipped_over_cap + held_back
+    skipped_count = (
+        spent_count + skipped_other + skipped_over_cap + held_back + len(waiting)
+    )
     state: EndState = "failed" if failed_count else "done"
 
     report: Path | None = None
@@ -396,6 +407,7 @@ def _process_pr_target(
             f"- **Skipped (cap)**: {skipped_over_cap}",
             f"- **Skipped (attempts)**: {spent_count}",
             f"- **Held back (quota)**: {held_back}",
+            f"- **Waiting a day (quota)**: {len(waiting)}",
             "",
         ]
         for elig_pr in sorted(looked_at, key=lambda e: e.pr.number):

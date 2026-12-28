@@ -162,15 +162,22 @@ scheduled run that falls inside it is skipped with `quota_wait` and stays owed, 
 `checkout_busy` one does. A run a person asked for ignores the wait and always notifies.
 
 A match is only text on a screen, so it can be false: a worker reviewing a change to these
-markers shows them. In the gated flows a wall costs no attempt (issue 105), so two bounds hold
-a false one:
+markers shows them. In the gated flows a wall costs no attempt (issue 105), so three bounds
+hold a false one:
 
-- A target that hit a wall goes to the back of the queue (`auto_fix.last_quota_walls`): PR
+- A target that hit a wall goes to the back of the queue (`auto_fix.quota_queue`): PR
   and event flows, and multi-target routines, where the order applies before
   `max_targets_per_run`. The others get their turn on a later run. A wall is forgotten
   after `auto_fix.QUOTA_WALL_MEMORY` (24 hours), but not before a target has finished
   without a wall since, so a target that keeps matching cannot hold the others back on
   every run, whatever the cron is.
+- A target that keeps hitting the wall is tried once a day (issue 117), in the same flows. It
+  waits `auto_fix.QUOTA_DAILY_WAIT` (24 hours less one tick) after its last wall when it has
+  `auto_fix.QUOTA_WALLS_IN_A_ROW` (8) or more in a row **and** they span more than
+  `auto_fix.QUOTA_USAGE_WINDOW` (5 hours), so one usage window never puts a target off by a
+  day. Only a worker that ends on that target without a wall (`done`, or `failed` for another
+  reason) starts the count again; it is never forgotten by age. A waiting target takes no
+  slot and gets no history row. A run a person asked for tries it anyway.
 - A gated job (PR, event and base) tells the first wall of a streak, then once every
   `auto_fix.QUOTA_WALL_MEMORY` (24 hours) less one tick, so that a timer that fires a few
   seconds early does not skip a day, naming the target and the marker that matched

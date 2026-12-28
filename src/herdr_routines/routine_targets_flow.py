@@ -14,7 +14,7 @@ from herdr_routines.auto_fix import (
     attempt_count_for_target,
     build_review_agent_name,
     build_review_agent_prefix,
-    last_quota_walls,
+    quota_queue,
     review_target_hash,
 )
 from herdr_routines.config import Job, default_repos_dir
@@ -34,6 +34,7 @@ from herdr_routines.herdr import (
     HerdrCliError,
 )
 from herdr_routines.history import (
+    PERSON_TRIGGERS,
     HistoryExtra,
     default_reports_dir,
 )
@@ -135,6 +136,7 @@ def _run_routine_targets(
             trusted_review_authors=trusted_review_authors,
             history_path=history_path,
             now=now,
+            on_demand=occ.extra.get("trigger") in PERSON_TRIGGERS,
         )
     )
     if isinstance(selected, SelectorFailed):
@@ -150,9 +152,19 @@ def _run_routine_targets(
 
     # Pre-dispatch rows come from the selector; post-dispatch dispositions are appended below.
     rows: list[tuple[Candidate, str]] = list(selected.rows)
-    # By repo name, oldest first within a repo, with the walled targets moved back.
-    walls = last_quota_walls(history_path, job.name, field="target_key", now=now)
-    queue = sorted(selected.dispatchable, key=lambda c: (walls[c.target_key], c.repo))
+    # By repo name, oldest first within a repo, with the walled targets moved back. The
+    # selector already left out the ones that wait a day, so this only orders.
+    queue, _ = quota_queue(
+        history_path,
+        job.name,
+        {
+            cand.target_key: cand
+            for cand in sorted(selected.dispatchable, key=lambda c: c.repo)
+        },
+        field="target_key",
+        now=now,
+        on_demand=True,
+    )
 
     own_repo = _own_repo(job)
     # Per repo, its checkout or the disposition of every target in a repo without one.

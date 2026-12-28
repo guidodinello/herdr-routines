@@ -2814,3 +2814,58 @@ def test_history_json_shows_how_every_watermark_was_read(
         if "last_seen_event_ids" in r
     ]
     assert read == [("test/repo", {}, ["alice", "testuser"])] * 5
+
+
+# -- issue 117: an event that keeps hitting the quota wall is tried once a day -------------
+
+
+def test_an_event_that_always_matches_is_tried_once_a_day_after_eight_walls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _init_repo(tmp_path)
+    job = _make_event_job(repo, agent_kind="opencode")
+    client = MarkerOnScreenClient({7})
+    tick = _event_ticks(job, tmp_path, monkeypatch, ScriptedEventGh([7]), client)
+    history_path = tmp_path / "state" / "history.jsonl"
+    for hour in range(8):
+        tick(1 + 60 * hour)
+    last = 1 + 60 * 7
+    assert _dispatched_numbers(client) == [7] * 8
+    rows = read_job(history_path, job.name)
+    sent = len(client.notifications)
+
+    for minute in range(last + 5, last + 23 * 60 + 55, 5):
+        tick(minute)
+
+    assert _dispatched_numbers(client) == [7] * 8
+    assert read_job(history_path, job.name) == rows
+    assert len(client.notifications) == sent
+
+    # A timer that fires a few minutes early still tries it that day.
+    tick(last + 23 * 60 + 56)
+    tick(last + 24 * 60 + 1)
+
+    assert _dispatched_numbers(client) == [7] * 9
+    (told,) = client.notifications[sent:]
+    assert "failure marker matched" in (told[1] or "")
+
+
+def test_an_event_in_its_daily_wait_lets_a_new_one_run_and_still_fires_later(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _init_repo(tmp_path)
+    job = _make_event_job(repo, agent_kind="opencode")
+    gh = ScriptedEventGh([7])
+    client = MarkerOnScreenClient({7})
+    tick = _event_ticks(job, tmp_path, monkeypatch, gh, client)
+    for hour in range(8):
+        tick(1 + 60 * hour)
+
+    gh.prs = _labelled(7, 8)
+    summary = tick(1 + 60 * 8)
+    tick(1 + 60 * 9)
+    assert _dispatched_numbers(client) == [7] * 8 + [8]
+    assert "skipped=1" in summary
+
+    tick(1 + 60 * 31)
+    assert _dispatched_numbers(client) == [7] * 8 + [8, 7]
