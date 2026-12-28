@@ -300,7 +300,8 @@ class JobKey:
     resolved: bool = False
     minimum: int = 1  # the lowest value of a plain int key: 1 or 0
     # The written kinds that read it; None = all of them, or a rule in `validate` speaks
-    # for it. `validate` warns when the job file of another kind gives it a value.
+    # for it. `validate` warns when the job file of another kind gives it a value. An empty
+    # set: no kind reads it from a job file.
     kinds: frozenset[WrittenKind] | None = None
     # Outside `kinds` a plain key is not even checked, so a malformed value still loads.
     unchecked_elsewhere: bool = False
@@ -331,7 +332,7 @@ IgnoredBecause = Literal[
     "kind_drops_inherited",  # the job's kind does not honor it
     "agent_kind_drops_inherited",  # the job's agent_kind cannot select a model
     "kind_does_not_read",
-    "only_defaults_are_read",  # no kind reads it from a job file
+    "only_defaults_are_read",  # a shared key that no kind reads from a job file
     "base_target_does_not_read",  # a gated job with a base target has one worker
     "single_target_does_not_read",  # a routine without a multi-target `pick`
     "event_check_does_not_read",  # a gated job that a `github_event` check starts
@@ -484,10 +485,11 @@ class Job:
     # (records store job name / state / run_id / outcome extras; status/scheduled join
     # live config + history by job name only — see cli.py:432-434 / cli.py:481).
     kind: JobKind = field(default="routine", metadata=JobKey(resolved=True).metadata)
-    # Required for kind: pipeline and checked to exist by `validate`, but read by nobody
-    # since the launcher stopped starting the orchestrator agent (issue 123).
-    prompt_file: str | None = field(
-        default=None, metadata=JobKey(kinds=_PIPELINE, resolved=True).metadata
+    # Read by nobody: the prompt of the orchestrator agent, which no longer exists. Still a
+    # key so that the job files that set it load (issue 123).
+    prompt_file: str = field(
+        default="",
+        metadata=JobKey(kinds=frozenset(), unchecked_elsewhere=True).metadata,
     )
     # Orchestrator wall-clock budget in ms, feeding the generated systemd unit's
     # RuntimeMaxSec and the reconcile-staleness bound in tick._process_pipeline_job.
@@ -626,11 +628,6 @@ class Job:
         if self.deadline_ms is None:
             raise self._missing("deadline_ms")
         return self.deadline_ms
-
-    def require_prompt_file(self) -> str:
-        if self.prompt_file is None:
-            raise self._missing("prompt_file")
-        return self.prompt_file
 
 
 @dataclass(frozen=True, slots=True)

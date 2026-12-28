@@ -204,7 +204,6 @@ jobs:
     job = cfg.job("b")
     assert job is not None
     assert job.kind == "gated"
-    assert job.prompt_file == "custom-prompt.md"
     assert job.deadline_ms == 3_600_000
 
 

@@ -526,10 +526,6 @@ def _resume_argv(plan: _ResumePlan, run: PipelineRun) -> list[str]:
         "--resume",
         "--deadline-epoch",
         str(plan.new_deadline),
-        "--agent-name",
-        "pipeline-resume",
-        "--wait-timeout-ms",
-        str(plan.budget_ms),
     ]
     # An older record has no markers, and `pipeline-run` then applies the defaults.
     markers = _carried_extra(plan.matching).get("failure_markers")

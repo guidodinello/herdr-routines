@@ -326,11 +326,10 @@ def test_validate_stays_silent_when_prompt_targets_the_report(tmp_path: Path) ->
 
 
 def test_validate_pipeline_job_suppresses_report_warning(tmp_path: Path) -> None:
-    """A kind: pipeline job's prompt lives in prompt_file, not the inline `prompt` field
-    (which is legitimately empty) — the $ROUTINE_REPORT warning must not fire for it."""
+    """A kind: pipeline job has no prompt: each stage has its own in pipeline_stages.py. The
+    $ROUTINE_REPORT warning must not fire for it."""
     repo = tmp_path / "repo"
     (repo / ".git").mkdir(parents=True)
-    (repo / "orchestrator-prompt.md").write_text("do the thing\n")
     config_path = tmp_path / "jobs.yaml"
     config_path.write_text(
         f"version: 1\n"
@@ -339,7 +338,6 @@ def test_validate_pipeline_job_suppresses_report_warning(tmp_path: Path) -> None
         f"    cron: '0 2 * * *'\n"
         f"    repo: {repo}\n"
         f"    kind: pipeline\n"
-        f"    prompt_file: orchestrator-prompt.md\n"
         f"    deadline_ms: 25200000\n"
     )
     findings = _check(config_path)
@@ -370,7 +368,11 @@ def test_validate_pipeline_workspace_na_repo_is_clone(tmp_path: Path) -> None:
     assert "not a git repository" in _errors(findings)
 
 
-def test_validate_pipeline_missing_prompt_file_is_flagged(tmp_path: Path) -> None:
+def test_validate_warns_about_a_pipeline_prompt_file_and_never_opens_it(
+    tmp_path: Path,
+) -> None:
+    """A warning only: live job files still set the key, and `self-update` runs `validate`
+    before it deploys (issue 123)."""
     repo = tmp_path / "repo"
     (repo / ".git").mkdir(parents=True)
     config_path = tmp_path / "jobs.yaml"
@@ -385,7 +387,11 @@ def test_validate_pipeline_missing_prompt_file_is_flagged(tmp_path: Path) -> Non
         f"    deadline_ms: 25200000\n"
     )
     findings = _check(config_path)
-    assert "prompt_file does not exist" in _errors(findings)
+    assert _errors(findings) == ""
+    assert (
+        "nightly-pipeline: sets 'prompt_file' but kind pipeline does not read it"
+        in _warnings(findings)
+    )
 
 
 def test_validate_does_not_warn_for_disabled_job_missing_report(tmp_path: Path) -> None:

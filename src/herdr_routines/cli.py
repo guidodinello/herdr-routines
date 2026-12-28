@@ -89,6 +89,7 @@ from herdr_routines.reports_prune import (
     prune_reports,
     prune_rolled_history,
 )
+from herdr_routines.repos import ensure_repo
 from herdr_routines.review_scan import (
     Candidate,
     Classification,
@@ -1012,7 +1013,10 @@ def _cmd_run_pipeline(job: Job, args: argparse.Namespace, *, now: datetime) -> i
     (design.md's same-RUN_ID relaunch path), not the full <job>-<ts> tick uses for its
     own history key. A resumed run gets an `-r<HHMMSS>` unit-name suffix so the
     transient `systemd-run --unit=` doesn't collide with a still-registered prior
-    attempt (`--collect` in build_launch_argv only unregisters a *finished* unit)."""
+    attempt (`--collect` in build_launch_argv only unregisters a *finished* unit).
+
+    The clone is synced first, as the tick does: the launcher runs from it, and one older
+    than this runner can refuse its flags after `systemd-run` has already returned 0."""
     bare_run_id = args.run_id or now.strftime("%Y%m%dT%H%M%SZ")
     report_path = pipeline_report_path(bare_run_id)
     unit_name = (
@@ -1031,6 +1035,12 @@ def _cmd_run_pipeline(job: Job, args: argparse.Namespace, *, now: datetime) -> i
     if args.dry_run:
         print(" ".join(argv))
         return 0
+
+    try:
+        ensure_repo(job)
+    except (RuntimeError, OSError) as e:  # CheckoutBusy is a RuntimeError
+        log.error("%s: repo_sync_failed, nothing launched: %s", job.name, e)
+        return 1
 
     log.info("%s: dispatching pipeline run %s (%s)", job.name, bare_run_id, unit_name)
     rc, _out, err = launch_pipeline(argv)

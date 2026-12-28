@@ -1205,16 +1205,13 @@ def _build_review_select(
     return select, include_auto_branches
 
 
-def _build_run_files(
+def _build_deadline_ms(
     merged: Mapping[str, object], label: str, kind: JobKind
-) -> tuple[str | None, int | None]:
-    """Resolve `(prompt_file, deadline_ms)`, which kind: pipeline requires."""
-    prompt_file = merged.get("prompt_file")
+) -> int | None:
+    """Resolve `deadline_ms`, which kind: pipeline requires."""
     deadline_ms = merged.get("deadline_ms")
 
     if kind == "pipeline":
-        if not isinstance(prompt_file, str) or not prompt_file:
-            raise ConfigError(f"{label}: 'prompt_file' is required for kind: pipeline")
         if (
             not isinstance(deadline_ms, int)
             or isinstance(deadline_ms, bool)
@@ -1223,7 +1220,7 @@ def _build_run_files(
             raise ConfigError(
                 f"{label}: 'deadline_ms' must be a positive integer for kind: pipeline"
             )
-        return prompt_file, deadline_ms
+        return deadline_ms
 
     if deadline_ms is not None and (
         not isinstance(deadline_ms, int)
@@ -1231,11 +1228,7 @@ def _build_run_files(
         or deadline_ms <= 0
     ):
         raise ConfigError(f"{label}: 'deadline_ms' must be a positive integer or null")
-    if prompt_file is not None and (
-        not isinstance(prompt_file, str) or not prompt_file
-    ):
-        raise ConfigError(f"{label}: 'prompt_file' must be a non-empty string or null")
-    return prompt_file, deadline_ms
+    return deadline_ms
 
 
 def _build_target(
@@ -1516,7 +1509,9 @@ def _ignored_keys(
             continue
         if key.kinds is not None and written_kind not in key.kinds:
             because: IgnoredBecause = (
-                "kind_does_not_read" if key.kinds else "only_defaults_are_read"
+                "only_defaults_are_read"
+                if key.shared and not key.kinds
+                else "kind_does_not_read"
             )
         elif name in shape:
             because = shape[name]
@@ -1629,7 +1624,7 @@ def _build_job(
         merged, raw_job, label, reviews_my_prs
     )
 
-    prompt_file, deadline_ms = _build_run_files(merged, label, kind)
+    deadline_ms = _build_deadline_ms(merged, label, kind)
 
     # What the kind decides over the value read above. An inherited value was still
     # checked, so a malformed `defaults.yaml` fails every job.
@@ -1700,7 +1695,6 @@ def _build_job(
         checks=checks,
         target=target,
         kind=kind,
-        prompt_file=prompt_file,
         deadline_ms=deadline_ms,
         tmp_hygiene=tmp_hygiene,
         retry_attempts=retry_attempts,
