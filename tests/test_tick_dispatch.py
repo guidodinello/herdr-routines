@@ -1886,3 +1886,37 @@ def test_a_review_that_never_starts_does_not_hold_back_one_with_a_day_old_wall(
         for r in env.target_records()[1:]
         if r.extra is not None
     ] == [("failed", "acme/widgets#2"), ("done", "acme/widgets#1")]
+
+
+def test_a_review_whose_launch_failed_once_gets_its_place_back_after_a_day(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class FirstLaunchFails(ReviewHerdrClient):
+        def agent_start(self, **kwargs: Any) -> None:
+            super().agent_start(**kwargs)
+            if len(self.started) == 1:
+                raise HerdrCliError("timed out waiting for agent startup", exit_code=1)
+
+    first = _pr(1)
+    env = _review_env(
+        tmp_path,
+        monkeypatch,
+        prs=(first,),
+        client=lambda gh: FirstLaunchFails(on_prompt=_mark_posted(gh)),
+        max_targets_per_run=1,
+        cron="0 * * * *",
+    )
+    _tick_reviews(env, minutes=0)
+    # On every later run a newer request, without trouble, takes the only slot.
+    for hour in range(1, 27):
+        newer = _pr(1 + hour, created_at="2026-10-02T00:00:00Z")
+        env.gh.search = ReviewSearch(prs=(first, newer))
+        _tick_reviews(env, minutes=60 * hour)
+
+    rows = [
+        ((r.ts - NOW) // timedelta(hours=1), r.state)
+        for r in env.target_records()
+        if r.extra is not None and r.extra["target_key"] == "acme/widgets#1"
+    ]
+    assert rows == [(0, "failed"), (25, "done")]
+    assert len(env.client.started) == 27

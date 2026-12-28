@@ -305,8 +305,8 @@ def launch_queue[T](
 
 
 # How long a quota wall is remembered. After it the wall is announced again, and the target
-# that hit it may go back to its place in the queue, once a target has finished without a
-# wall since (issue 105).
+# that hit it may go back to its place in the queue, once a target has had a turn without a
+# wall since (issue 105). A failed launch moves its target back for as long, by the same rule.
 QUOTA_WALL_MEMORY = timedelta(hours=24)
 # After this many walls in a row a target is tried once a day (issue 117). It is never
 # dropped: a long outage looks the same as a target whose own content matches.
@@ -336,47 +336,50 @@ def quota_queue[T](
     `targets` has them in order, each under what the history field `field` holds for it.
     The only place that orders them: those in `first`, then those without trouble as given,
     then the others by their latest trouble, the oldest first. Trouble is a wall, or a
-    launch that started no agent (`failed_to_launch`), and an agent that ends on the target
-    without a wall clears the launch. So whichever trouble a target keeps having, it does
-    not go ahead of one that has waited longer.
+    launch that started no agent (`failed_to_launch`). So whichever trouble a target keeps
+    having, it does not go ahead of one that has waited longer.
 
-    A wall is a text match on the agent's screen and costs no attempt (issue 105), so two
-    rules bound a target that keeps matching:
+    Trouble is forgotten here once it is older than `QUOTA_WALL_MEMORY`, but not before a
+    target has had a turn without a wall since, a failed launch included. So the others get
+    a run in between however far apart the runs are, and a target with trouble still comes
+    back, however many without any there are. An agent that may have started on the target
+    clears its failed launch at once, but not its wall.
 
-    - A walled target goes to the back. Its wall is forgotten here once it is older than
-      `QUOTA_WALL_MEMORY`, but not before a target has had a turn without a wall since, a
-      failed launch included. So the others get a run in between however far apart the runs
-      are, and a walled target still comes back.
-    - A target with `QUOTA_WALLS_IN_A_ROW` walls in a row, over more than
-      `QUOTA_USAGE_WINDOW`, waits `QUOTA_DAILY_WAIT` after each (issue 117). These walls are
-      never forgotten by age: only a worker that ends on that target without one starts the
-      count again. A run a person asked for (`on_demand`) holds nothing back.
+    A wall is a text match on the agent's screen and costs no attempt (issue 105), so one
+    more rule bounds a target that keeps matching. With `QUOTA_WALLS_IN_A_ROW` walls in a
+    row, over more than `QUOTA_USAGE_WINDOW`, it waits `QUOTA_DAILY_WAIT` after each (issue
+    117). These walls are never forgotten by age: only a worker that ends on that target
+    without one starts the count again. A run a person asked for (`on_demand`) holds nothing
+    back.
 
     A failed launch does not start that count again. It costs no attempt either, so a target
     that met walls and failed launches in turn would be tried every hour without end
     (issue 121)."""
-    last_wall: dict[object, datetime] = {}
-    last_failed_launch: dict[object, datetime] = {}
+    # The latest of each kind for each target. Apart, because clearing a failed launch must
+    # leave an earlier wall.
+    trouble: dict[tuple[object, Literal["wall", "launch"]], datetime] = {}
     walls_in_a_row: defaultdict[object, list[datetime]] = defaultdict(list)
     for record in read_job(history_path, job_name):
         extra = record.extra or {}
-        # Any other row is no ending of a worker on a target.
-        if record.state not in ("done", "failed") or field not in extra:
+        # Any other row is neither the start nor the ending of a worker on a target.
+        if record.state not in ("running", "done", "failed") or field not in extra:
             continue
         target, reason = extra.get(field), extra.get("reason")
+        trouble.pop((target, "launch"), None)
+        if record.state == "running":
+            continue
+        if reason == "quota_exhausted":
+            trouble[target, "wall"] = record.ts
+            walls_in_a_row[target].append(record.ts)
+            continue
+        # A target had its turn without a wall: the trouble old enough by now goes.
+        for key, met in list(trouble.items()):
+            if now - met > QUOTA_WALL_MEMORY:
+                del trouble[key]
         if failed_to_launch(record.state, reason):
-            last_failed_launch[target] = record.ts
+            trouble[target, "launch"] = record.ts
         else:
-            last_failed_launch.pop(target, None)
-            if reason == "quota_exhausted":
-                last_wall[target] = record.ts
-                walls_in_a_row[target].append(record.ts)
-                continue
             walls_in_a_row.pop(target, None)
-        # A target had its turn without a wall: the walls old enough by now go.
-        for walled, hit in list(last_wall.items()):
-            if now - hit > QUOTA_WALL_MEMORY:
-                del last_wall[walled]
 
     def waits(name: object) -> bool:
         walls = walls_in_a_row.get(name, [])
@@ -388,8 +391,8 @@ def quota_queue[T](
         )
 
     def place(name: object) -> tuple[bool, datetime]:
-        trouble = (seen.get(name, _NEVER) for seen in (last_wall, last_failed_launch))
-        return name not in first, max(trouble)
+        wall = trouble.get((name, "wall"), _NEVER)
+        return name not in first, max(wall, trouble.get((name, "launch"), _NEVER))
 
     ready: list[T] = []
     waiting: list[T] = []

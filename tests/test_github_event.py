@@ -3387,3 +3387,24 @@ def test_a_killed_worker_costs_an_attempt_after_a_launch_that_cost_none(
     assert client.launches == 2
     assert _dispatched_numbers(client) == [7]
     assert _out_of_attempts(history_path, job) == [7]
+
+
+def test_a_worker_killed_after_a_failed_launch_leaves_its_event_in_its_place(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its `running` row says that an agent may have started, so the launch is forgotten."""
+    job = _make_event_job(_init_repo(tmp_path), max_workers_per_tick=1)
+    client = _LaunchClient(kills=(7,))
+    _, tick = _polled(job, tmp_path, monkeypatch, client, events=[7])
+    tick(5)
+    client.broken = False
+    tick(60)
+    assert _dispatched_numbers(client) == [7]
+    client.kills = ()
+    gh = ScriptedEventGh([7, 8])
+    patch_dispatch(monkeypatch, "RealGhClient", lambda: gh)
+
+    for minute in (80, 85, 90):
+        tick(minute)
+
+    assert _dispatched_numbers(client) == [7, 7, 8]

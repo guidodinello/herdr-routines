@@ -2021,3 +2021,27 @@ def test_a_persons_run_has_a_stopped_pr_first_although_it_met_a_wall_that_day(
     world.manual_run(world.t0 + timedelta(minutes=world.minutes + 5))
 
     assert client.launches[25:] == [PR_NUMBER]
+
+
+def test_an_agent_that_starts_clears_a_failed_launch_but_not_an_earlier_wall(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world, client = _launch_world(
+        tmp_path,
+        monkeypatch,
+        numbers=(201,),
+        agent_kind="opencode",
+        max_workers_per_tick=1,
+    )
+    client.endings = ["quota_settled"]
+    world.tick(60)
+    client.broken = True
+    world.tick(60)
+    client.broken = False
+    world.tick(60)
+    assert _extra_of(world.last_pr_record(201))["reason"] == "worker_pushed_nothing"
+    world.gh.numbers = (201, PR_NUMBER)
+
+    world.tick(60)
+
+    assert client.launches == [201, 201, 201, PR_NUMBER]
