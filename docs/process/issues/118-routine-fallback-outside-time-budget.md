@@ -1,10 +1,9 @@
 ---
 id: "118"
 title: "A routine's fallback gets a second full time limit that `validate` does not count"
-status: blocked
+status: in-progress
 priority: low
 area: config
-gate: "Look on the Pi at how much room `TimeoutStartSec` leaves. Counting the fallback raises what `validate` asks for, and `self-update` does not deploy when it asks for more than the unit allows"
 ---
 
 ## Description
@@ -22,10 +21,12 @@ The shipped unit allows 30,000 seconds, so this needs several long jobs in one t
 
 ## Design
 
-Either `tick_budget_ms` counts two for a routine that has a `fallback_model`, or the fallback gets
-what is left of the first `timeout_ms`, as issue [109](109-agent-run-module.md) did for gated and
-audit jobs. The second asks nothing of the unit, but a late wall then leaves the
-fallback little time.
+The fallback gets what is left of the first `timeout_ms`, as issue [109](109-agent-run-module.md) did
+for gated and audit jobs. So `timeout_ms` means the same for every kind, and the systemd unit needs
+nothing new. The cost: a wall late in a run leaves the fallback little time.
+
+The other way, `tick_budget_ms` counting two for a routine that has a `fallback_model`, raises what
+`validate` asks for, and `self-update` does not deploy when that is more than the unit allows.
 
 ## Acceptance
 
@@ -36,3 +37,5 @@ fallback little time.
 ## Log
 
 - **2026-12-24**: found by the planner of issue [109](109-agent-run-module.md).
+- **2026-12-28**: in progress, with the fallback sharing the first time limit. That needs no look at
+  the unit on the Pi, which was the gate.

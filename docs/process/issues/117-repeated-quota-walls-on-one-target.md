@@ -1,10 +1,9 @@
 ---
 id: "117"
 title: "A target that keeps showing a quota marker is retried without end"
-status: blocked
+status: in-progress
 priority: low
 area: reliability
-gate: "Issue 113 has merged: it moves attempt counting and the reasons into one module"
 ---
 
 ## Description
@@ -28,9 +27,12 @@ once a day until a worker finishes on it without a wall.
 
 - Through the tick: one PR that always matches gets `max_attempts_per_target` workers an hour apart,
   then one a day.
-- An outage of several days abandons no target, and the first run after it works on all of them.
+- An outage of several days abandons no target: each is tried again within a day of its end.
 - PRs, events and review targets follow the same rule.
 
 ## Log
 
 - **2026-12-24**: an automated security review of the change for issue 105 pointed at the missing limit.
+- **2026-12-28**: opened. The line about an outage said that the first run after it works on all
+  targets, which a target in its once-a-day wait cannot do.
+- **2026-12-28**: in progress, built by hand and not by the nightly pipeline.
