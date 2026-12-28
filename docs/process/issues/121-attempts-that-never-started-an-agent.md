@@ -26,9 +26,11 @@ of each reason is `Rule.spends` in `reasons.py`.
 
 After a failed launch that target waits 55 minutes and goes to the back of the queue. 24 in a row stop
 it, with one row and one message. The wait turns the count into time, whatever the cadence: 24 launches
-take at least 21 hours, a night and the working day after it. An agent that starts on the target begins the
-count again, and so does a gap of more than 8 days between two failed launches. A run a person asked for
-ignores the wait and the stop, so it is the way back.
+take at least 21 hours, a night and the working day after it. A row that says an agent started on the
+target, or may have, begins the count again, and so does a gap of more than 8 days between two failed
+launches. A PR's worker that is killed with the tick writes no such row until issue
+[128](128-killed-tick-costs-a-pr-or-review-no-attempt.md). A run a person asked for ignores the wait and
+the stop, so it is the way back.
 
 Not the rule of issue [117](117-repeated-quota-walls-on-one-target.md): that one slows a target down and
 never stops it, and it also serves review targets, which this decision does not cover. `launch_queue`
@@ -48,7 +50,7 @@ Through the tick, for a PR and for an event:
   target, the last reason and what a person can do. Later ticks are quiet.
 - A fault of 12 hours costs no target its place, at a run every 30 minutes and at a poll every 5, and is
   told once.
-- An agent that starts begins the count again.
+- A row that says an agent started on the target, or may have, begins the count again.
 - A run a person asked for launches a stopped target, and once an agent started there the tick does too.
 - A worker that was killed still uses up a fix attempt.
 

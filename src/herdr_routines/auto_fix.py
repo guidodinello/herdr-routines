@@ -373,7 +373,7 @@ def quota_queue[T](
             trouble[target, "wall"] = record.ts
             walls_in_a_row[target].append(record.ts)
             continue
-        # A target had its turn without a wall: the trouble old enough by now goes.
+        # Not a wall: old walls go, and old failed launches too unless this turn was one.
         launch_failed = failed_to_launch(record.state, reason)
         for (name, kind), met in list(trouble.items()):
             if now - met > QUOTA_WALL_MEMORY and (kind == "wall" or not launch_failed):
