@@ -36,7 +36,7 @@ in the run and must not do it again.
 - **2026-12-28**: opened, both gates are in `main`.
 - **2026-12-28**: in progress, built by hand and not by the nightly pipeline.
 - **2026-12-28**: done, `dispatch_common._prepare_worktree`. An event without a branch keeps getting a
-  new tree on every attempt, uncommitted changes included. Only this job's own workers write there,
+  new tree on every attempt, uncommitted changes included. No person works there,
   and a refusal is a `skipped` row that uses no attempt and leaves the event unseen, so one timed-out
   worker that left edits would block its event until a person cleans up. The base gate and the audit
   fix worker are left alone: a second sync could put the fix on another commit than the one checked,

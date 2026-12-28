@@ -328,8 +328,9 @@ def _prepare_worktree(
     A worktree that already has `branch` is reused, because git refuses a second one
     (issue 036), and refused when it has uncommitted changes (issue 070). Without a branch
     the tree is a detached checkout of the base, made again on every attempt whatever the
-    last worker left there: only this job's workers write in it, and a refusal would block
-    the event until a person cleans up (issue 119)."""
+    last worker left there: no person works in it, and a refusal would block the event
+    until one cleans up (issue 119). `name` does not say which job, so two jobs on one
+    clone that take the same event share the tree."""
     try:
         ensure_repo(job)
     except CheckoutBusy:
