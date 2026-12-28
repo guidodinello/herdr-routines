@@ -303,6 +303,11 @@ the fallback's "running" record carries `extra={"reason": "fallback_retry", "pri
 retry-of-the-retry (one fallback attempt, matching PROMPT_RETRY_DELAYS_S's "one delivery, one
 terminal record" philosophy elsewhere in this doc).
 
+The fallback shares the first attempt's `timeout_ms` (issue 118): it gets what is left of it,
+counted from the dispatch, and its own start comes out of that too. With less than 5 minutes left
+(or half the limit, if that is less) it is not started: the run ends as `quota_exhausted` and the
+row's `error` says why.
+
 Deliberately deferred (YAGNI, issue 022's log): an ordered multi-entry failover list and a
 per-fallback `agent_kind` override. Revisit if quota exhaustion recurs on the fallback
 provider too.
@@ -363,7 +368,8 @@ and event fix workers, the `target: base` fix worker, the audit agent and the au
 - **Same place:** the second agent works in the first one's worktree, so it starts from whatever
   was left there. Its prompt opens with a note that says so.
 - **One time limit:** both agents share the job's `timeout_ms` (an audit agent, `audit.timeout_ms`),
-  so the run is no longer than before. With too little of it left, no second agent starts.
+  so the run is no longer than before. The second agent's start is included. With too little of it
+  left, no second agent starts.
 - **Work already done:** each agent the wall stopped is asked about once, with or without a
   `fallback_model`. One whose work is complete is `settled`, and gets no second agent:
   - a PR or event worker that finished, when its settle gates all pass. A killed one skips the

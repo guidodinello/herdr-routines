@@ -49,7 +49,7 @@ from herdr_routines.pipeline_flow import _classify_pipeline_outcome
 from herdr_routines.runner import (
     make_run_id,
 )
-from herdr_routines.schedule import open_run
+from herdr_routines.schedule import open_run, tick_budget_ms
 from herdr_routines.self_update import pipeline_run_open
 from herdr_routines.tick import DispatchOutcome, _process_pipeline_job, run_tick
 from tests.dispatch_modules import patch_dispatch
@@ -751,6 +751,154 @@ def test_no_fallback_retry_when_fallback_model_not_set(
     records = read_job(history_path, job.name)
     run_records = [r for r in records if r.run_id is not None]
     assert [r.state for r in run_records] == ["running", "failed"]
+
+
+# -- issue 118: a routine's fallback shares the first agent's time limit ---------------
+
+
+class LateWallClient(FakeClient):
+    """Moves `clock` as a run would: each agent start takes a minute, the walled model works
+    for `wall_after_s` before its quota wall, and the other one uses all the time it gets."""
+
+    START_S = 60
+
+    def __init__(self, clock: list[float], *, wall_after_s: int) -> None:
+        super().__init__(quota_exhausted_for_model="vendor/first")
+        self.clock = clock
+        self.wall_after_s = wall_after_s
+        self.models: list[str | None] = []
+        self.fallback_timeouts_ms: list[int] = []
+        self.on_fallback_end: Callable[[], None] = lambda: None
+
+    def agent_start(self, *, model=None, **kwargs):
+        super().agent_start(model=model, **kwargs)
+        self.models.append(model)
+        self.clock[0] += self.START_S
+
+    def agent_prompt_wait_with_watchdog(self, **kwargs):
+        if self._last_model == self.quota_exhausted_for_model:
+            self.clock[0] += self.wall_after_s
+        return super().agent_prompt_wait_with_watchdog(**kwargs)
+
+    def agent_prompt_wait(self, *, target, text, timeout_ms):
+        self.fallback_timeouts_ms.append(timeout_ms)
+        self.clock[0] += timeout_ms / 1000
+        self.on_fallback_end()
+        return super().agent_prompt_wait(
+            target=target, text=text, timeout_ms=timeout_ms
+        )
+
+
+class LateWallWorld:
+    """A one-hour routine with a fallback, due at `now`, whose model hits its wall late."""
+
+    def __init__(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        wall_after_s: int,
+        **job_overrides: Any,
+    ) -> None:
+        monkeypatch.setenv("HERDR_PLUGIN_STATE_DIR", str(tmp_path / "state"))
+        self.clock = [0.0]
+        # The shared `time` module, so every reader of the monotonic clock follows it.
+        monkeypatch.setattr(
+            "herdr_routines.agent_run.time.monotonic", lambda: self.clock[0]
+        )
+        self.job = make_job(
+            tmp_path,
+            model="vendor/first",
+            fallback_model="vendor/second",
+            timeout_ms=3_600_000,
+            start_timeout_ms=120_000,
+            **job_overrides,
+        )
+        self.client = LateWallClient(self.clock, wall_after_s=wall_after_s)
+        self.history_path = tmp_path / "state" / "history.jsonl"
+        self.config = RoutinesConfig(jobs=(self.job,))
+        registered = datetime.now(UTC).replace(microsecond=0)
+        self.now = registered + timedelta(minutes=1)
+        self._tick(registered)
+
+    def _tick(self, now: datetime) -> None:
+        run_tick(self.config, self.history_path, client=self.client, now=now)  # type: ignore[arg-type]
+
+    def tick(self) -> list[HistoryRecord]:
+        """Run the due occurrence and return its rows."""
+        self._tick(self.now)
+        return [
+            r
+            for r in read_job(self.history_path, self.job.name)
+            if r.state != "registered"
+        ]
+
+
+def test_a_routines_fallback_gets_what_is_left_of_the_time_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = LateWallWorld(tmp_path, monkeypatch, wall_after_s=50 * 60)
+
+    rows = world.tick()
+
+    # An hour, less 50 minutes of work and the start of each agent.
+    assert world.client.fallback_timeouts_ms == [480_000]
+    assert world.clock[0] * 1000 <= tick_budget_ms(world.job)
+    assert [r.state for r in rows] == ["running", "failed", "running", "done"]
+    assert rows[0].run_id == rows[1].run_id != rows[2].run_id == rows[3].run_id
+
+
+def test_status_says_running_until_a_late_fallback_ends(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    world = LateWallWorld(tmp_path, monkeypatch, wall_after_s=50 * 60)
+    monkeypatch.setattr(cli, "_load_config_or_exit", lambda _args: world.config)
+
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:  # type: ignore[override]
+            return world.now + timedelta(seconds=world.clock[0])
+
+    monkeypatch.setattr(cli, "datetime", _Clock)
+    seen: list[str] = []
+
+    def status() -> None:
+        capsys.readouterr()
+        assert cli.main(["status"]) == 0
+        seen.append(capsys.readouterr().out.strip())
+
+    world.client.on_fallback_end = status
+
+    world.tick()
+
+    assert [line.rsplit("; ", 1)[-1] for line in seen] == ["running"], seen
+
+
+def test_a_wall_too_late_for_a_fallback_ends_the_run_and_says_why(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = LateWallWorld(
+        tmp_path,
+        monkeypatch,
+        wall_after_s=56 * 60,
+        retry_attempts=1,
+        retry_on=("quota_exhausted",),
+    )
+
+    rows = world.tick()
+
+    assert world.client.models == ["vendor/first"]
+    assert [r.state for r in rows] == ["running", "failed", "scheduled"]
+    failed, scheduled = (r.extra or {} for r in rows[1:])
+    assert failed["reason"] == "quota_exhausted"
+    assert failed["error"] == (
+        "failure marker matched: 'Free usage exceeded'; "
+        "fallback_model=vendor/second not started: 180s left of 3600s"
+    )
+    assert scheduled["retry_of"] == rows[0].run_id == rows[1].run_id
+    assert len(world.client.notifications) == 1
 
 
 def test_failure_flagged_when_a_due_job_actually_fails(

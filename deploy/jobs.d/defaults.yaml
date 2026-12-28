@@ -15,6 +15,7 @@ timezone: America/Montevideo
 #                                          # model's run fails with reason quota_exhausted —
 #                                          # point it at a second free-tier provider so one
 #                                          # exhausted pool doesn't stall every job using it.
+#                                          # It runs in what is left of timeout_ms.
 #                                          # Only valid for agent_kind in MODEL_SELECTABLE_KINDS
 #                                          # (claude, codex, opencode); an opencode model
 #                                          # is "provider/model".
