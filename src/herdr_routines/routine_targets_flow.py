@@ -14,7 +14,7 @@ from herdr_routines.auto_fix import (
     attempt_count_for_target,
     build_review_agent_name,
     build_review_agent_prefix,
-    last_review_was_killed,
+    killed_last_worker,
     quota_queue,
     reported_spent,
     review_target_hash,
@@ -269,14 +269,16 @@ def _run_routine_targets(
 
 def _tell_of_killed_reviews(run: Run, spent: list[Candidate]) -> None:
     """Report, once, each target out of attempts whose last worker never got a result
-    (issue 128). No other one is news: a reviewed PR is out of attempts too, and the run of
-    a review that failed told of it."""
+    (issue 128). A reviewed PR is out of attempts too, and is no news. Nor is a review that
+    failed by itself: its run tells of it when it finishes, so a later kill in that same run
+    loses it."""
     job, history_path = run.job, run.history_path
     reported = reported_spent(history_path, job.name, field="target_key")
     for cand in spent:
-        if cand.target_key in reported or not last_review_was_killed(
-            history_path, job.name, cand.target_key
-        ):
+        killed = killed_last_worker(
+            history_path, job.name, field="target_key", target=cand.target_key
+        )
+        if cand.target_key in reported or killed is None:
             continue
         attempt = attempt_count_for_target(history_path, job.name, cand.target_key)
         run.progress(

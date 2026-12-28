@@ -29,10 +29,16 @@ The PR flow writes that row once the worktree is ready, so a refused worktree, a
 agent costs nothing. The row also names the worktree: edits that a killed worker leaves in a tree that
 was reported dirty before, and cleaned since, are news.
 
+When the killed worker was the PR's last attempt, no later run looks at that worktree. So the one message
+that says the PR is out of attempts also names the tree, if it has uncommitted changes that nobody was told
+of. With a clean tree, or one that is gone or that git cannot read, the message is the same as before.
+Events do not do this: their `running` row names no worktree.
+
 A PR out of attempts was already reported once. A review target was not, so the review flow now sends one
 message when the last attempt of a spent target never got a result. It goes out before the run's workers
-start, because one of them may kill that run too. No other spent target is told of: a posted review is out
-of attempts as well, and the run of a failed one told of it.
+start, because one of them may kill that run too. No other spent target is told of. A posted review is out
+of attempts as well, and is no news. A review that failed by itself is told of when its run finishes, so
+a later kill in that same run loses it.
 
 With the default budget of 1, one reboot during a review means that PR is not reviewed again. A person's
 run skips it as well. The way back is a higher `max_attempts_per_target` in the job file, which the message
@@ -52,6 +58,8 @@ Through the tick, for a PR and for a review target:
 - A quota wall and a launch that started no agent still cost nothing, and a normal failure costs one
   attempt, never two.
 - A killed worker whose agent is still working gets no second one beside it.
+- Edits that the killed last worker of a PR left are named once, in the message that says the PR is out of
+  attempts. A worktree that is gone or that git cannot read does not hold back the other PRs.
 - A review that was posted, or that failed by itself, sends no message about being out of attempts.
 
 ## Log

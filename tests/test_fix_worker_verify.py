@@ -5,6 +5,7 @@ checked out in a retained worktree (what the pipeline orchestrator leaves behind
 fake gh whose PR head and review threads the fake worker can change while it "runs"."""
 
 import re
+import shutil
 import subprocess
 from collections.abc import Callable
 from contextlib import suppress
@@ -2123,7 +2124,7 @@ def test_a_pr_whose_worker_kills_every_tick_is_given_up_and_told_once(
     (row,) = world.rows("max_attempts_exceeded")
     assert (row.state, _extra_of(row)["pr_number"]) == ("skipped", PR_NUMBER)
     assert _extra_of(row)["attempt"] == 3
-    assert len(_titled(world, f"PR #{PR_NUMBER} skipped")) == 1
+    assert _titled(world, f"PR #{PR_NUMBER} skipped") == ["max_attempts_exceeded"]
     assert client.notifications == told
 
 
@@ -2206,3 +2207,70 @@ def test_a_result_takes_the_place_of_its_workers_running_row(
 
     assert _attempts(world) == [0, 0, 1, 2]
     assert len(world.rows("max_attempts_exceeded")) == 1
+
+
+@pytest.mark.parametrize("budget", [1, 3])
+def test_edits_left_by_a_killed_last_attempt_are_told_with_the_pr_given_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, budget: int
+) -> None:
+    world, client = _killing_world(
+        tmp_path, monkeypatch, max_attempts_per_target=budget
+    )
+    _hourly(world, budget - 1)
+    client.kills, client.on_prompt = {PR_NUMBER}, _dirty
+    _survive(world, 3)
+    told = list(client.notifications)
+
+    _survive(world, 4)
+
+    assert client.launches == [PR_NUMBER] * budget
+    (body,) = _titled(world, f"PR #{PR_NUMBER} skipped")
+    assert body == (
+        f"max_attempts_exceeded; uncommitted changes in {world.retained}; "
+        "rescue or discard by hand"
+    )
+    (row,) = world.rows("max_attempts_exceeded")
+    assert _extra_of(row)["edits_left_in"] == str(world.retained)
+    assert client.blocked_notifications() == []
+    assert client.notifications == told
+
+
+def test_edits_already_told_are_not_told_again_when_the_pr_is_given_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world, client = _killing_world(tmp_path, monkeypatch)
+    client.kills, client.on_prompt = {PR_NUMBER}, _dirty
+    _survive(world, 3)  # refused and told
+    assert len(client.blocked_notifications()) == 1
+
+    world.job = replace(world.job, max_attempts_per_target=1)
+    world.config = RoutinesConfig(jobs=(world.job,))
+    _survive(world, 2)
+
+    assert _titled(world, f"PR #{PR_NUMBER} skipped") == ["max_attempts_exceeded"]
+    named = [b for _, b, _ in client.notifications if str(world.retained) in (b or "")]
+    assert len(named) == 1
+
+
+@pytest.mark.parametrize("tree", ["gone", "unreadable"])
+def test_a_killed_workers_tree_git_cannot_read_holds_back_no_other_pr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tree: str
+) -> None:
+    world, client = _killing_world(
+        tmp_path, monkeypatch, numbers=(201, PR_NUMBER), max_attempts_per_target=1
+    )
+    client.kills, client.on_prompt = {201}, _dirty
+    _survive(world, 2)
+    client.on_prompt = None
+    left = world.repo / ".worktrees" / "autofix-pr201"
+    assert (left / "leftover.txt").exists()
+    if tree == "gone":
+        shutil.rmtree(left)
+    else:
+        (left / ".git").write_text("gitdir: /nowhere\n")
+
+    world.tick(60)
+
+    assert _titled(world, "PR #201 skipped") == ["max_attempts_exceeded"]
+    assert client.launches == [201, PR_NUMBER]
+    assert _attempts(world) == [0]

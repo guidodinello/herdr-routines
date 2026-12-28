@@ -437,6 +437,19 @@ def _attempt_rows(
     return rows
 
 
+def killed_last_worker(
+    history_path: Path,
+    job_name: str,
+    *,
+    field: Literal["pr_number", "target_key"],
+    target: object,
+) -> HistoryRecord | None:
+    """The `running` row of the target's last attempt, if that never got a result, so that
+    no row or message says how it ended: its run was killed, or raised."""
+    rows = _attempt_rows(history_path, job_name, field=field, target=target)
+    return rows[-1] if rows and rows[-1].state == "running" else None
+
+
 def reported_spent(
     history_path: Path, job_name: str, *, field: Literal["pr_number", "target_key"]
 ) -> set[object]:
@@ -584,12 +597,6 @@ def build_review_agent_name(job_name: str, target_key: str, run_id: str) -> str:
     return f"{prefix}-{tail}"
 
 
-def _review_attempts(
-    history_path: Path, job_name: str, target_key: str
-) -> list[HistoryRecord]:
-    return _attempt_rows(history_path, job_name, field="target_key", target=target_key)
-
-
 def attempt_count_for_target(history_path: Path, job_name: str, target_key: str) -> int:
     """How many of its attempts this review target has used up: ``done`` records, failed
     ones whose agent actually ran (`reasons.uses_review_attempt`), runs that ended
@@ -598,14 +605,9 @@ def attempt_count_for_target(history_path: Path, job_name: str, target_key: str)
     independent of ``#7`` in another. Skips and pre-agent infra failures must not consume
     budget — with the default budget of 1, a transient failure would otherwise exclude the
     PR forever."""
-    return len(_review_attempts(history_path, job_name, target_key))
-
-
-def last_review_was_killed(history_path: Path, job_name: str, target_key: str) -> bool:
-    """Whether the target's last attempt never got a result, so that no message named it:
-    its run was killed, or raised."""
-    attempts = _review_attempts(history_path, job_name, target_key)
-    return bool(attempts) and attempts[-1].state == "running"
+    return len(
+        _attempt_rows(history_path, job_name, field="target_key", target=target_key)
+    )
 
 
 # ---------------------------------------------------------------------------

@@ -22,6 +22,7 @@ from herdr_routines.auto_fix import (
     fetch_failing_checks,
     fetch_fix_worker_threads,
     is_eligible,
+    killed_last_worker,
     launch_queue,
     list_open_prs,
     quota_queue,
@@ -164,12 +165,21 @@ def _process_pr_target(
         spent_count += 1
         if elig_pr.pr.number in reported:
             continue
+        # No later run looks at the tree of a spent PR, so this one names what a killed
+        # last worker left there.
+        left = _untold_edits_of_killed_worker(job, history_path, elig_pr.pr.number)
         run.progress(
             PrRef(elig_pr.pr.number),
             "skipped",
             "max_attempts_exceeded",
             facts=HistoryExtra(attempt=attempt, target="pr"),
-            notice=Notice(headline=f"PR #{elig_pr.pr.number} skipped"),
+            edits_left_in=left,
+            notice=Notice(
+                headline=f"PR #{elig_pr.pr.number} skipped",
+                body=None
+                if left is None
+                else f"max_attempts_exceeded; {_edits_note(left)}",
+            ),
         )
 
     on_demand = occurrence.extra.get("trigger") in PERSON_TRIGGERS
@@ -525,8 +535,30 @@ def _process_pr_target(
 def _blocked_notice(number: int, tree: str) -> Notice:
     return Notice(
         headline=f"PR #{number} blocked",
-        body=f"uncommitted changes in {tree}; rescue or discard by hand",
+        body=_edits_note(tree),
     )
+
+
+def _edits_note(tree: str) -> str:
+    return f"uncommitted changes in {tree}; rescue or discard by hand"
+
+
+def _untold_edits_of_killed_worker(
+    job: Job, history_path: Path, number: int
+) -> str | None:
+    """The tree in which the killed last worker of PR `number` left uncommitted changes
+    that nobody was told of. None too when the tree is gone or git cannot read it."""
+    killed = killed_last_worker(
+        history_path, job.name, field="pr_number", target=number
+    )
+    tree = (killed.extra or {}).get("worktree_path") if killed is not None else None
+    if (
+        not isinstance(tree, str)
+        or not verify.has_uncommitted_changes(Path(tree))
+        or already_told_of_edits(history_path, job.name, tree)
+    ):
+        return None
+    return tree
 
 
 def _append_worker_running(
