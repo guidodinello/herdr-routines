@@ -5,10 +5,11 @@ Split out of `tick.py` (issue 060).
 """
 
 import subprocess
+from collections.abc import Collection, Mapping
 from datetime import datetime
 from functools import partial
 from pathlib import Path
-from typing import Literal
+from typing import Final, Literal
 
 from logger import get_logger
 
@@ -24,6 +25,7 @@ from herdr_routines.auto_fix import (
     event_worktree_slug,
     last_quota_walls,
     poll_github_event,
+    trusted_openers,
 )
 from herdr_routines.config import (
     DEFAULT_TRUSTED_REVIEW_AUTHORS,
@@ -82,25 +84,75 @@ from herdr_routines.verify import VerifyContext, VerifyTarget
 log = get_logger(__name__)
 
 
+# What an event poll was read with. Every row with a watermark carries them.
+_READ_FACTS: Final = ("query", "repo", "match", "trusted_authors")
+
+
+def _poll_read(
+    gh: GhClient,
+    check: GateCheck,
+    *,
+    owner: str,
+    repo: str,
+    trusted_review_authors: tuple[str, ...],
+) -> HistoryExtra:
+    """The `_READ_FACTS` of a poll, spelled so that two equal reads compare equal.
+    `match` is never None, which would read as a row from before issue 122, and keeps its
+    letter case, as the poll compares it (`auto_fix._event_matches`)."""
+    read = HistoryExtra(
+        query=check.query, repo=f"{owner}/{repo}".casefold(), match=check.match or {}
+    )
+    trusted = trusted_openers(gh, check, trusted_review_authors)
+    if trusted is not None:
+        read["trusted_authors"] = trusted.logins
+    return read
+
+
+def _watermark_facts(
+    read: HistoryExtra,
+    check: GateCheck,
+    events: list[GithubEvent],
+    done: Collection[str],
+) -> HistoryExtra:
+    """The polled events that need nothing more (`done`), and how they were read. The only
+    writer of `last_seen_event_ids`, so no row can forget the second part."""
+    return read | HistoryExtra(
+        target=_event_target(check),
+        polled=len(events),
+        last_seen_event_ids=[e.event_id for e in events if e.event_id in done],
+    )
+
+
 def _last_seen_event_ids(
-    history_path: Path, job_name: str, query: str | None
-) -> list[str] | None:
-    """The event IDs the most recent poll of `query` already handled: the
-    `last_seen_event_ids` of the latest record that carries them (a failed poll carries
-    none and leaves the watermark where it was). A record that names another query is
-    not this one's, so a job whose query was changed starts afresh; one that names none
-    counts. None when no poll has ever succeeded, which is not the same as an empty
-    watermark.
+    history_path: Path, job_name: str, read: HistoryExtra
+) -> tuple[list[str] | None, bool]:
+    """The event IDs already handled, and whether the row that says so names this `read`
+    in full (True when there is no row).
+
+    They are the `last_seen_event_ids` of the latest record that carries them (a failed
+    poll carries none and leaves the watermark where it was). None means start afresh,
+    which is not the same as an empty watermark: no poll has ever succeeded, or the latest
+    one read something else. For `issues:opened` that is a change in any of `_READ_FACTS`.
+    A PR query has no baseline, so afresh runs every PR that matches: only another query
+    or repository does that. A fact the row does not name counts as unchanged.
 
     The latest watermark, not a union over all history: an event that clears and
     comes back (CI red again on the same PR, a label removed and re-added) is absent
-    from the poll in between, so it drops out of the watermark and fires again."""
+    from the poll in between, so it drops out of the watermark and fires again. Nor is an
+    older one looked up when the latest was read another way: it misses what happened
+    since."""
+    now: Mapping[str, object] = read
+    decisive = _READ_FACTS if now["query"] == "issues:opened" else ("query", "repo")
     for record in reversed(read_job(history_path, job_name)):
-        extra = record.extra or {}
-        ids = extra.get("last_seen_event_ids")
-        if isinstance(ids, list) and extra.get("query") in (None, query):
-            return [e for e in ids if isinstance(e, str)]
-    return None
+        row = record.extra or {}
+        ids = row.get("last_seen_event_ids")
+        if not isinstance(ids, list):
+            continue
+        on_record = all(row.get(fact) == now.get(fact) for fact in _READ_FACTS)
+        if any(row.get(fact) not in (None, now.get(fact)) for fact in decisive):
+            return None, on_record
+        return [e for e in ids if isinstance(e, str)], on_record
+    return None, True
 
 
 def _poll_results(history_path: Path, job_name: str) -> list[datetime | None]:
@@ -160,9 +212,10 @@ def _process_event_target(
     poll failure fails closed as a gate error (never a silent green).
 
     The tick polls every few minutes, so its poll writes no row and sends nothing when it
-    has nothing to say, and an event it cannot start a worker for is reported once. A run
-    somebody asked for (`on_demand`: `run` or `/job`) always does both: it has a `running`
-    row to close and a person waiting for the answer.
+    has nothing to say (`_must_be_recorded` has the exceptions), and an event it cannot
+    start a worker for is reported once. A run somebody asked for (`on_demand`: `run` or
+    `/job`) always does both: it has a `running` row to close and a person waiting for the
+    answer.
 
     ``trusted_review_authors`` scopes an `issues:opened` poll without `match.author`
     to issues from trusted authors (`poll_github_event`)."""
@@ -222,6 +275,13 @@ def _process_event_target(
             check=check,
             trusted_review_authors=trusted_review_authors,
         )
+        read = _poll_read(
+            gh,
+            check,
+            owner=owner,
+            repo=repo_name,
+            trusted_review_authors=trusted_review_authors,
+        )
     except Exception as e:  # noqa: BLE001
         return _gate_error(
             "github_event_poll_failed",
@@ -229,21 +289,17 @@ def _process_event_target(
             HistoryExtra(gate="failed", target=event_target, query=check.query),
         )
 
-    last_seen = _last_seen_event_ids(history_path, job.name, check.query)
+    last_seen, on_record = _last_seen_event_ids(history_path, job.name, read)
     if last_seen is None and check.query == "issues:opened":
-        # First successful poll: every open issue would look new and get a fix worker.
-        # Adopt them as the baseline instead, so only issues opened from now on fire.
+        # First successful poll, or the first since the job reads something else: every
+        # open issue would look new and get a fix worker. Adopt them as the baseline
+        # instead, so only issues opened from now on fire.
         # prs:labels and ci:failed keep firing on the first poll; a labelled PR or a
         # red CI that already exists is usually exactly what the job is for.
         return run.end(
             "done",
-            facts=HistoryExtra(
-                gate="baseline",
-                target=event_target,
-                query=check.query,
-                polled=len(events),
-                last_seen_event_ids=[e.event_id for e in events],
-            ),
+            facts=_watermark_facts(read, check, events, {e.event_id for e in events})
+            | HistoryExtra(gate="baseline"),
             notice=Notice(
                 headline="baseline",
                 body=f"baseline adopted ({len(events)} open issues)",
@@ -260,24 +316,19 @@ def _process_event_target(
     # the per-event budget taps out. An exhausted event stays out of it too.
     handled: set[str] = set()
 
-    def _watermark() -> list[str]:
-        return [e.event_id for e in events if e.event_id in seen | handled]
+    def _watermark() -> HistoryExtra:
+        return _watermark_facts(read, check, events, seen | handled)
 
     def _must_be_recorded() -> bool:
         """Whether a poll that starts no worker still needs a row: to close a run somebody
-        asked for, to let an event that cleared fire again, or to end a poll outage."""
-        changed = set(_watermark()) != set(last_seen or [])
-        return on_demand or previous_poll_failed or changed
+        asked for, to let an event that cleared fire again, to end a poll outage, or to
+        say how the watermark was read when the latest row does not."""
+        changed = set(_watermark()["last_seen_event_ids"]) != set(last_seen or [])
+        return on_demand or previous_poll_failed or changed or not on_record
 
     if not new_events:
         summary = f"{job.name}: done (no new events)"
-        facts = HistoryExtra(
-            gate="passed",
-            target=event_target,
-            query=check.query,
-            polled=len(events),
-            last_seen_event_ids=_watermark(),
-        )
+        facts = _watermark() | HistoryExtra(gate="passed")
         if on_demand:
             return run.end("done", facts=facts, summary=summary)
         if _must_be_recorded():
@@ -354,13 +405,7 @@ def _process_event_target(
                 state="skipped",
                 reason=QUOTA_WAIT_REASON,
                 run_id=run_id,
-                facts=HistoryExtra(
-                    target=event_target,
-                    query=check.query,
-                    polled=len(events),
-                    new=len(new_events),
-                    last_seen_event_ids=_watermark(),
-                ),
+                facts=_watermark() | HistoryExtra(new=len(new_events)),
             )
         return quota_wait_summary(job.name, wait_until), False
 
@@ -552,16 +597,12 @@ def _process_event_target(
         f"(polled={len(events)}, new={len(new_events)}, "
         f"dispatched={dispatched_count}, skipped={skipped_count})"
     )
-    facts = HistoryExtra(
+    facts = _watermark() | HistoryExtra(
         gate="failed" if failed_count else "passed",
-        target=event_target,
-        query=check.query,
-        polled=len(events),
         new=len(new_events),
         dispatched=dispatched_count,
         skipped=skipped_count,
         skipped_over_cap=skipped_over_cap,
-        last_seen_event_ids=_watermark(),
     )
     if not (dispatched_count or failed_count or on_demand):
         if _must_be_recorded():

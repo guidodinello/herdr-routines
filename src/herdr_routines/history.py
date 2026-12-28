@@ -187,6 +187,9 @@ class HistoryExtra(TypedDict, total=False):
     event_id: str
     event_number: int
     last_seen_event_ids: list[str]
+    # What the row's watermark was read with, beside `query` and `repo` (issue 122).
+    match: Mapping[str, object]
+    trusted_authors: list[str]
     pr_number: int
     headRefName: str
     head_ref: str
