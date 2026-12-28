@@ -60,8 +60,9 @@ Through both polls:
 
 - With `issues:opened`, each of these takes a baseline: a job re-pointed under the same name, a
   changed `match`, a newly trusted author or another `gh` user on a job with no `match.author`.
-- With `prs:labels` and `ci:failed`, a re-pointed job runs what matches in the other repository. A
-  changed `match.author` or trusted author does not run a handled PR again.
+- With `prs:labels` and `ci:failed`, a re-pointed job runs what matches in the other repository,
+  except a PR whose number had used up its attempts in the old one (they are counted by event id,
+  which does not name the repository). A changed `match.author` or trusted author does not run a handled PR again.
 - A row without the new facts counts, so the update itself takes no baseline.
 - Every row with a watermark says how it was read, also the one written during a quota wait.
 

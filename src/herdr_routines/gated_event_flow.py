@@ -133,8 +133,9 @@ def _last_seen_event_ids(
     poll carries none and leaves the watermark where it was). None means start afresh,
     which is not the same as an empty watermark: no poll has ever succeeded, or the latest
     one read something else. For `issues:opened` that is a change in any of `_READ_FACTS`.
-    A PR query has no baseline, so afresh runs every PR that matches: only another query
-    or repository does that. A fact the row does not name counts as unchanged.
+    A PR query has no baseline, so afresh makes every PR that matches new: only another
+    query or repository does that. A fact the row does not name counts as unchanged. The
+    attempts of an event are counted apart, by an id that does not name the repository.
 
     The latest watermark, not a union over all history: an event that clears and
     comes back (CI red again on the same PR, a label removed and re-added) is absent
