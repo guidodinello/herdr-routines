@@ -24,10 +24,11 @@ What a caller must know:
   or an audit job with no `audit`. `load_config` never builds one.
 """
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import Enum
+from itertools import takewhile
 from typing import Literal, TypedDict
 from zoneinfo import ZoneInfo
 
@@ -108,46 +109,37 @@ class Due:
 ScheduleResult = NotScheduled | NotDue | Due
 
 
+def _occurrences_after(cron: str, tz_name: str, after: datetime) -> Iterator[datetime]:
+    """Every occurrence strictly after `after` (tz-aware), in order, as datetimes in tz_name.
+
+    When the clocks go back, an hour of local times comes twice. As in Debian's cron, a cron
+    at a set time runs at the first of the two only, and one whose minute or hour field starts
+    with `*` runs at both. The rule looks at the occurrence alone, not at what else was asked
+    for in the same call: a tick asks again every few minutes (issue 116)."""
+    it = croniter(cron, after.astimezone(ZoneInfo(tz_name)))
+    # The fields as written, with `@hourly` and the like spelled out.
+    minute, hour = it.expressions[:2]
+    at_set_time = not minute.startswith("*") and not hour.startswith("*")
+    while True:
+        occurrence = it.get_next(datetime)
+        # `fold` is 1 only on the second pass over a repeated local time.
+        if not (at_set_time and occurrence.fold):
+            yield occurrence
+
+
 def occurrences_since(
     cron: str, tz_name: str, since: datetime, now: datetime
 ) -> list[datetime]:
     """All cron occurrences in the half-open interval (since, now], in tz_name, returned as
-    tz-aware datetimes. `since` and `now` must both be tz-aware.
-
-    croniter's `get_next` always returns a time strictly after the iterator's current position,
-    so seeding it with `since` and calling `get_next` repeatedly enumerates exactly (since, now]
-    with no risk of re-emitting `since` itself.
-
-    DST fall-back note: on the day local clocks repeat an hour, croniter (correctly) emits two
-    distinct occurrences for a cron time that falls in the repeated hour — they really are two
-    different UTC instants that both match the same local wall-clock time. Left alone, that
-    would fire the job twice. We dedupe by naive local wall-clock time, keeping only the first
-    (chronologically earlier, i.e. pre-fallback) occurrence for each repeated local time, so a
-    cron like "30 2 * * *" fires once on fall-back day rather than at both 02:30 instants.
-    """
-    tz = ZoneInfo(tz_name)
-    it = croniter(cron, since.astimezone(tz))
-    occurrences: list[datetime] = []
-    seen_local_times: set[datetime] = set()
-    while True:
-        nxt = it.get_next(datetime)
-        if nxt > now:
-            break
-        local_wall_clock = nxt.replace(tzinfo=None)
-        if local_wall_clock in seen_local_times:
-            continue
-        seen_local_times.add(local_wall_clock)
-        occurrences.append(nxt)
-    return occurrences
+    tz-aware datetimes. `since` and `now` must both be tz-aware."""
+    return list(
+        takewhile(lambda at: at <= now, _occurrences_after(cron, tz_name, since))
+    )
 
 
 def next_occurrence_after(cron: str, tz_name: str, after: datetime) -> datetime:
-    """The single next cron occurrence strictly after `after` (issue 088).
-
-    Used by the retry drop check: an occurrence after the job's last scheduled run that
-    has arrived supersedes the pending retry.
-    """
-    return croniter(cron, after.astimezone(ZoneInfo(tz_name))).get_next(datetime)
+    """The next cron occurrence strictly after `after`, for `next_fire`."""
+    return next(_occurrences_after(cron, tz_name, after))
 
 
 def effective_cron(job: Job) -> str | None:

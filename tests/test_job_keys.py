@@ -34,7 +34,6 @@ MINIMAL: dict[str, dict[str, object]] = {
         "cron": CRON,
         "repo": REPO,
         "kind": "pipeline",
-        "prompt_file": "prompt.md",
         "deadline_ms": 1000,
     },
     "audit": {
@@ -295,6 +294,8 @@ def fallback_warnings(tmp_path: Path) -> list[str]:
         ("pipeline", "adopt_baseline", False),
         ("routine", "fix_prompt", "fix it"),
         ("routine", "prompt_file", "prompt.md"),
+        # Live job files keep it from when it was required (issue 123).
+        ("pipeline", "prompt_file", "prompt.md"),
         ("gated", "deadline_ms", 1000),
         ("routine", "target", "base"),
         ("routine", "max_workers_per_tick", 2),

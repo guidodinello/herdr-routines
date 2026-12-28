@@ -5,13 +5,18 @@ runs one attempt, so a tick never holds a lock while waiting for a backoff.
 Split out of `tick.py` (issue 060).
 """
 
+import time
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
 from logger import get_logger
 
-from herdr_routines.agent_run import extract_prompt_excerpt, has_fallback
+from herdr_routines.agent_run import (
+    extract_prompt_excerpt,
+    has_fallback,
+    too_late_for_fallback,
+)
 from herdr_routines.config import (
     MULTI_TARGET_SELECTORS,
     Job,
@@ -122,6 +127,9 @@ def _run_routine(
             now=now,
             trusted_review_authors=trusted_review_authors,
         )
+    # Both attempts share one `timeout_ms` (issue 118), counted from as close as possible to
+    # `now`, which both `running` rows carry and `status` counts from.
+    deadline = time.monotonic() + job.timeout_ms / 1000
     run = Run(job, history_path, client, now, occ)
     run_id = occ.run_id
     # Target selector (issue 073): answered in code before any worktree or agent exists.
@@ -173,11 +181,20 @@ def _run_routine(
     used_fallback = False
 
     # fallback_model is a same-tick recovery for a quota wall, not a scheduled retry.
-    if (
+    walled = (
         outcome.state == "failed"
         and outcome.reason == "quota_exhausted"
         and has_fallback(job)
-    ):
+    )
+    too_late = too_late_for_fallback(deadline, job.timeout_ms) if walled else None
+    if too_late is not None:
+        # The run ends as the wall it hit, so a `retry_on` that names it still applies.
+        why = f"fallback_model={job.fallback_model} not started: {too_late}"
+        log.warning("%s: primary model quota_exhausted, %s", job.name, why)
+        outcome = replace(
+            outcome, error=f"{outcome.error}; {why}" if outcome.error else why
+        )
+    elif walled:
         used_fallback = True
         log.info(
             "%s: primary model quota_exhausted, retrying once with fallback_model=%r",
@@ -196,6 +213,7 @@ def _run_routine(
                 trusted_review_authors=trusted_review_authors,
                 gh=gh,
                 target=target,
+                deadline=deadline,
             )
         except CheckoutBusy as e:
             # Not put off, as a first attempt is: that one has used up the occurrence.

@@ -792,24 +792,31 @@ def test_run_agent_returns_when_a_wind_up_call_fails(
 
 
 class TwoRuns(FakeHerdr):
-    """A FakeHerdr whose every new pane behaves as the next of `runs`, and whose prompts
-    take `prompt_s` of the clock it is given."""
+    """A FakeHerdr whose every new pane behaves as the next of `runs`, and whose starts and
+    prompts take `start_s` and `prompt_s` of the clock it is given."""
 
     def __init__(
         self,
         *runs: dict[str, Any],
         clock: list[float] | None = None,
         prompt_s: float = 0.0,
+        start_s: float = 0.0,
     ) -> None:
         super().__init__()
         self.runs = list(runs)
         self.clock = clock
         self.prompt_s = prompt_s
+        self.start_s = start_s
 
     def _open(self, how: str, **kwargs: Any) -> str:
         for name, value in self.runs.pop(0).items():
             setattr(self, name, value)
         return super()._open(how, **kwargs)
+
+    def agent_start(self, **kwargs: Any) -> None:
+        if self.clock is not None:
+            self.clock[0] += self.start_s
+        super().agent_start(**kwargs)
 
     def agent_prompt_wait_with_watchdog(self, **kwargs: Any) -> str | None:
         if self.clock is not None:
@@ -917,6 +924,29 @@ def test_both_agents_share_one_time_limit(
         assert (end.kind, len(client.started)) == ("quota", 1)
     else:
         assert client.timeouts == [timeout_ms, second_timeout_ms]
+
+
+@pytest.mark.parametrize(
+    ("start_s", "second_timeout_ms"),
+    # The second start ends after the limit in the last case. The agent still gets its
+    # prompt, with no time to answer it.
+    [(60, 580_000), (380, 1)],
+    ids=["shares_the_limit", "outlasts_the_limit"],
+)
+def test_the_second_agents_start_comes_out_of_the_time_limit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    start_s: int,
+    second_timeout_ms: int,
+) -> None:
+    clock = [0.0]
+    monkeypatch.setattr("herdr_routines.agent_run.time.monotonic", lambda: clock[0])
+    client = TwoRuns(_killed(), _WORKED, clock=clock, prompt_s=300, start_s=start_s)
+
+    end = _fall_back(client, _two_models(tmp_path, timeout_ms=1_000_000))
+
+    assert client.timeouts == [1_000_000, second_timeout_ms]
+    assert (end.kind, end.fallback_model) == ("settled", "vendor/second")
 
 
 @pytest.mark.parametrize(("done", "starts"), [(True, 1), (False, 2)])

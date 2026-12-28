@@ -4,7 +4,6 @@ the verify gates on that worker's result.
 Split out of `tick.py` (issue 060).
 """
 
-import subprocess
 from collections.abc import Collection, Mapping
 from datetime import datetime
 from functools import partial
@@ -37,15 +36,14 @@ from herdr_routines.dispatch_common import (
     QUOTA_WAIT_REASON,
     Occurrence,
     _fallback_note,
-    _find_existing_worktree,
     _is_valid_branch_name,
+    _prepare_worktree,
     _quota_verdict,
     _run_fix_worker,
     _VerifyWorker,
     _WorkerFailed,
     _WorkerResult,
     _WorkerSettled,
-    _worktree_reuse_check,
     quota_note,
     quota_wait_summary,
     quota_wait_until,
@@ -665,26 +663,13 @@ def _dispatch_event_worker(
     event_run_id = f"{run_id}-evt{event.number}"
     report_path = default_reports_dir() / f"auto-event-{run_id}-{event.number}.md"
 
-    try:
-        ensure_repo(job)
-    except CheckoutBusy:
-        # Contention, not a failed run (issue 079): let the dispatch turn it into a
-        # `skipped`/`checkout_busy` record under the occurrence's trigger.
-        raise
-    except (RuntimeError, OSError) as e:
-        return _WorkerFailed(
-            reason=(
-                "clone_failed"
-                if not (job.repo / ".git").exists()
-                else "repo_sync_failed"
-            ),
-            error=str(e),
-        )
-
-    try:
-        report_path.parent.mkdir(parents=True, exist_ok=True)
-    except OSError as e:
-        return _WorkerFailed(reason="report_dir_creation_failed", error=str(e))
+    wt_path = _prepare_worktree(
+        job,
+        branch=event.head_ref,
+        name=f"event-{event_worktree_slug(event.event_id)}",
+    )
+    if isinstance(wt_path, _WorkerFailed):
+        return wt_path
 
     prompt_text = job.prompt or build_event_fix_prompt(
         job_name=job.name,
@@ -702,85 +687,6 @@ def _dispatch_event_worker(
     prompt_text = substitute_prompt(
         prompt_text, report_path=report_path, job_name=job.name, run_id=event_run_id
     )
-
-    # A PR event's head branch may already be checked out elsewhere (the
-    # orchestrator retains its worktree, or babysit's fix worker holds it); git
-    # refuses a second `worktree add` on it, so reuse that checkout instead, exactly
-    # like _dispatch_fix_worker (issue 036).
-    existing_wt = (
-        _find_existing_worktree(job.repo, event.head_ref) if event.head_ref else None
-    )
-    if existing_wt is not None:
-        ok, detail = _worktree_reuse_check(existing_wt)
-        if not ok:
-            return _WorkerFailed(
-                reason="worktree_reuse_not_clean",
-                error=f"existing worktree {existing_wt} for {event.head_ref}: {detail}",
-                worktree_path=str(existing_wt),
-            )
-        wt_path = existing_wt
-    else:
-        wt_path = (
-            Path(job.repo)
-            / ".worktrees"
-            / f"event-{event_worktree_slug(event.event_id)}"
-        )
-        try:
-            subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    str(job.repo),
-                    "worktree",
-                    "remove",
-                    "--force",
-                    str(wt_path),
-                ],
-                capture_output=True,
-                text=True,
-                timeout=15,
-                check=False,
-            )
-            target_ref = event.head_ref or job.base
-            if event.head_ref:
-                proc = subprocess.run(
-                    [
-                        "git",
-                        "-C",
-                        str(job.repo),
-                        "worktree",
-                        "add",
-                        "--",
-                        str(wt_path),
-                        target_ref,
-                    ],
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                    check=False,
-                )
-            else:
-                proc = subprocess.run(
-                    [
-                        "git",
-                        "-C",
-                        str(job.repo),
-                        "worktree",
-                        "add",
-                        "--detach",
-                        "--",
-                        str(wt_path),
-                        target_ref,
-                    ],
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                    check=False,
-                )
-            if proc.returncode != 0:
-                raise RuntimeError(f"git worktree add failed: {proc.stderr.strip()}")
-        except Exception as e:  # noqa: BLE001
-            return _WorkerFailed(reason="worktree_creation_failed", error=str(e))
 
     return _run_fix_worker(
         client,

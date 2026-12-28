@@ -114,19 +114,14 @@ from herdr_routines.schedule import (
     is_stale,
     open_run,
 )
+from herdr_routines.state_dir import state_dir
 from herdr_routines.tmp_hygiene import reap_tmp
 
 log = get_logger(__name__)
 
 
 def default_lock_path() -> Path:
-    plugin_dir = os.environ.get("HERDR_PLUGIN_STATE_DIR")
-    base = (
-        Path(plugin_dir)
-        if plugin_dir
-        else Path.home() / ".local" / "state" / "herdr-routines"
-    )
-    return base / "tick.lock"
+    return state_dir() / "tick.lock"
 
 
 @contextmanager
@@ -1495,9 +1490,8 @@ def _decide_pipeline_job(
             # wedge already resumed the stage on `StageSpec.fallback_model` inside
             # `pipeline_run`, so a `quota_exhausted` report means that resume was not
             # possible (the session id could not be read). A relaunch could not change the
-            # stage models (they are pinned in `pipeline_stages.py`, and the launcher
-            # ignores `--model`), so it only redid the night from scratch on the same
-            # exhausted Zen models.
+            # stage models (they are pinned in `pipeline_stages.py`), so it only redid the
+            # night from scratch on the same exhausted Zen models.
             if state not in ("done", "skipped") and job.enabled:
                 _maybe_schedule_retry(job, history_path, ending.occurrence)
             return outcome
