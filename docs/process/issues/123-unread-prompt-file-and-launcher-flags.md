@@ -1,7 +1,7 @@
 ---
 id: "123"
 title: "`prompt_file` is required and five launcher flags are passed for nothing"
-status: open
+status: in-progress
 priority: low
 area: pipeline
 ---
@@ -42,3 +42,4 @@ Dropping the flags from the launcher is issue
 - **2026-12-24**: filed from the review of the second PR of issue 114.
 - **2026-12-28**: opened with the first two of its three steps, which can ship together. The third
   has to wait for a deploy, and an issue is built in one PR, so it is issue 127.
+- **2026-12-28**: in progress, built by hand and not by the nightly pipeline.

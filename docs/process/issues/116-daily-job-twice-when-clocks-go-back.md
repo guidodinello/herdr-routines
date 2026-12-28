@@ -1,10 +1,9 @@
 ---
 id: "116"
 title: "A daily job runs twice on the day the clocks go back"
-status: blocked
+status: in-progress
 priority: low
 area: scheduler
-gate: "Decide which crons run once in the repeated hour and which keep running. No job runs in a zone that changes its clocks today: Montevideo has not since 2015"
 ---
 
 ## Description
@@ -19,8 +18,8 @@ Reproduced on 2026-12-24 with `decide` itself: last run at 00:32Z on 2026-10-25,
 ## Design
 
 Skipping every occurrence in the repeated hour would be wrong for a `*/5` job, which would then
-stop for an hour. A cron with a fixed hour should run once; one that repeats within the hour should
-keep running. vixie-cron makes the same difference.
+stop for an hour. So do what Debian's cron does: a cron without `*` in its minute and hour fields runs
+at a set time, and runs once at each local time. Any other cron runs at every occurrence.
 
 ## Acceptance
 
@@ -31,3 +30,5 @@ keep running. vixie-cron makes the same difference.
 ## Log
 
 - **2026-12-24**: found by the planner of issue [112](112-due-and-run-limits-module.md).
+- **2026-12-28**: in progress. Decided to follow Debian's cron, so that nobody has to learn a rule of
+  our own. No job of ours meets this today.

@@ -1,7 +1,7 @@
 ---
 id: "119"
 title: "PR and event workers prepare their worktree in two copies of the same code"
-status: open
+status: in-progress
 priority: low
 area: runner
 ---
@@ -31,3 +31,4 @@ One function that takes a branch (or none) and returns a worktree or the reason 
 
 - **2026-12-24**: found by the planner of issue [109](109-agent-run-module.md).
 - **2026-12-28**: opened, both gates are in `main`.
+- **2026-12-28**: in progress, built by hand and not by the nightly pipeline.

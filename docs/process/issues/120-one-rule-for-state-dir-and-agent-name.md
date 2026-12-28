@@ -1,7 +1,7 @@
 ---
 id: "120"
 title: "One rule for the state directory"
-status: open
+status: in-progress
 priority: low
 area: runner
 ---
@@ -26,3 +26,4 @@ One function answers where the state directory is, and each caller adds its own 
 - **2026-12-24**: two of its three parts are done: #354 gave `reports` one owner in `history`, and
   #351 put the pipeline agent's name in `pipeline_state`. Only the state directory is left.
 - **2026-12-28**: opened, the gate is in `main`.
+- **2026-12-28**: in progress, built by hand and not by the nightly pipeline.
