@@ -31,7 +31,6 @@ ACCESSORS: dict[tuple[str, str], str] = {
     ("Job", "checks"): "require_checks",
     ("Job", "target"): "require_target",
     ("Job", "deadline_ms"): "require_deadline_ms",
-    ("Job", "prompt_file"): "require_prompt_file",
 }
 
 # Fields with no production read on purpose. Every entry needs a reason; a field read
@@ -43,6 +42,11 @@ NOT_READ: dict[tuple[str, str], str] = {
         "Job",
         "tmp_hygiene",
     ): "validation only; the reap reads RoutinesConfig.tmp_hygiene",
+    # Listed even though the shared name passes (StageSpec.prompt_file).
+    (
+        "Job",
+        "prompt_file",
+    ): "kept so that job files that still set it load (issue 123)",
 }
 
 
