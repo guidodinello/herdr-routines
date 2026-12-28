@@ -384,6 +384,16 @@ considered met). One-liner index; full detail in the issue file.
 - **The daily wait after quota walls** — walls of separate outages add up, and a nightly job can skip
   a night. →
   [`139`](docs/process/issues/139-daily-quota-wait-starts-too-easily.md)
+- **A base gate and launches that fail** — a launch that started no agent uses up an attempt. →
+  [`140`](docs/process/issues/140-base-gate-counts-launches-that-started-no-agent.md)
+- **An audit's fix worker that never started** — its findings lose an attempt. →
+  [`141`](docs/process/issues/141-audit-launch-failure-spends-the-findings.md)
+- **A review that can never start** — it is launched on every run and tells each time. →
+  [`142`](docs/process/issues/142-review-launch-failures-have-no-limit.md)
+- **A PR whose head commit is unknown** — it is skipped on every run and nobody is told. →
+  [`143`](docs/process/issues/143-pr-without-a-head-is-never-told.md)
+- **A run by hand and a PR out of attempts** — the run does not say why it left the PR alone. →
+  [`144`](docs/process/issues/144-manual-run-is-silent-about-a-spent-pr.md)
 
 ## Later
 
