@@ -1808,3 +1808,150 @@ def test_a_run_a_person_asked_for_tries_a_waiting_review_target(
     )
 
     assert len(env.client.started) == 9
+
+
+# -- issue 121: a failed launch does not start a review target's count of walls again -----
+
+
+def test_a_review_that_meets_walls_and_failed_launches_in_turn_is_tried_once_a_day(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class OtherLaunchFails(ReviewHerdrClient):
+        def agent_start(self, **kwargs: Any) -> None:
+            super().agent_start(**kwargs)
+            if len(self.started) % 2 == 0:
+                raise HerdrCliError("timed out waiting for agent startup", exit_code=1)
+
+    def on_prompt(_text: str) -> None:
+        raise _wall()
+
+    env = _review_env(
+        tmp_path,
+        monkeypatch,
+        prs=(_pr(1),),
+        client=lambda _gh: OtherLaunchFails(on_prompt=on_prompt),
+        cron="0 * * * *",
+    )
+    launched_at: list[int] = []
+    for hour in range(48):
+        before = len(env.client.started)
+        _tick_reviews(env, minutes=60 * hour)
+        if len(env.client.started) > before:
+            launched_at.append(hour)
+
+    # Walls at the even hours, the 8th at hour 14. A day later the launch fails, so it is
+    # tried again an hour after, and that wall starts the next wait.
+    assert launched_at == [*range(15), 38, 39]
+
+
+def test_a_review_that_never_starts_does_not_hold_back_one_with_a_day_old_wall(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class SecondNeverStarts(ReviewHerdrClient):
+        def agent_start(self, **kwargs: Any) -> None:
+            super().agent_start(**kwargs)
+            second = build_review_agent_prefix(env.job.name, "acme/widgets#2")
+            if kwargs["name"].startswith(second):
+                raise HerdrCliError("timed out waiting for agent startup", exit_code=1)
+
+    two = (_pr(1), _pr(2, created_at="2026-10-02T00:00:00Z"))
+    env = _review_env(
+        tmp_path,
+        monkeypatch,
+        prs=two,
+        client=lambda gh: SecondNeverStarts(on_prompt=_mark_posted(gh)),
+        max_workers_per_tick=1,
+        cron="0 * * * *",
+    )
+    append(
+        env.history,
+        HistoryRecord(
+            ts=NOW - timedelta(hours=25),
+            job=env.job.name,
+            state="failed",
+            run_id="earlier",
+            extra={"target_key": "acme/widgets#1", "reason": "quota_exhausted"},
+        ),
+    )
+
+    _tick_reviews(env, minutes=0)
+    # A newer one without any trouble: the failed launch let the old wall be forgotten, so
+    # the first target is back in its place before it.
+    third = _pr(3, created_at="2026-10-03T00:00:00Z")
+    env.gh.search = ReviewSearch(prs=(*two, third))
+    _tick_reviews(env, minutes=60)
+
+    assert [
+        (r.state, r.extra["target_key"])
+        for r in env.target_records()[1:]
+        if r.extra is not None
+    ] == [("failed", "acme/widgets#2"), ("done", "acme/widgets#1")]
+
+
+def test_a_review_whose_launch_failed_once_gets_its_place_back_after_a_day(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class FirstLaunchFails(ReviewHerdrClient):
+        def agent_start(self, **kwargs: Any) -> None:
+            super().agent_start(**kwargs)
+            if len(self.started) == 1:
+                raise HerdrCliError("timed out waiting for agent startup", exit_code=1)
+
+    first = _pr(1)
+    env = _review_env(
+        tmp_path,
+        monkeypatch,
+        prs=(first,),
+        client=lambda gh: FirstLaunchFails(on_prompt=_mark_posted(gh)),
+        max_targets_per_run=1,
+        cron="0 * * * *",
+    )
+    _tick_reviews(env, minutes=0)
+    # On every later run a newer request, without trouble, takes the only slot.
+    for hour in range(1, 27):
+        newer = _pr(1 + hour, created_at="2026-10-02T00:00:00Z")
+        env.gh.search = ReviewSearch(prs=(first, newer))
+        _tick_reviews(env, minutes=60 * hour)
+
+    rows = [
+        ((r.ts - NOW) // timedelta(hours=1), r.state)
+        for r in env.target_records()
+        if r.extra is not None and r.extra["target_key"] == "acme/widgets#1"
+    ]
+    assert rows == [(0, "failed"), (25, "done")]
+    assert len(env.client.started) == 27
+
+
+def test_two_reviews_that_never_start_do_not_starve_a_healthy_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One run a day, so each failed launch is old by the time the other one fails."""
+
+    class OnlyThirdStarts(ReviewHerdrClient):
+        def agent_start(self, **kwargs: Any) -> None:
+            super().agent_start(**kwargs)
+            third = build_review_agent_prefix(env.job.name, "acme/widgets#3")
+            if not kwargs["name"].startswith(third):
+                raise HerdrCliError("timed out waiting for agent startup", exit_code=1)
+
+    env = _review_env(
+        tmp_path,
+        monkeypatch,
+        prs=tuple(_pr(n, created_at=f"2026-10-0{n}T00:00:00Z") for n in (1, 2, 3)),
+        client=lambda gh: OnlyThirdStarts(on_prompt=_mark_posted(gh)),
+        max_targets_per_run=1,
+        cron=f"{NOW.minute} {NOW.hour} * * *",
+    )
+
+    for day in range(3):
+        _tick_reviews(env, minutes=24 * 60 * day)
+
+    assert [
+        (r.state, r.extra["target_key"])
+        for r in env.target_records()
+        if r.extra is not None
+    ] == [
+        ("failed", "acme/widgets#1"),
+        ("failed", "acme/widgets#2"),
+        ("done", "acme/widgets#3"),
+    ]

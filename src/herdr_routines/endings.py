@@ -4,9 +4,10 @@ An ending is the one history row that closes a run, followed by at most one mess
 row first: a row records what happened, not that a message arrived. No error from sending a
 message leaves this module.
 
-A failure that lasts is told once while it lasts: the quota wall of a gated job, and its
-repository or GitHub out of reach, are told by the first run that meets one, then once a
-day, until another run of the job finishes. So is what keeps raising in one, and an event
+A failure that lasts is told once while it lasts: the quota wall of a gated job, its
+repository or GitHub out of reach, and launches that start no agent, are told by the first
+run that meets one, then once a day, until another run of the job finishes (for the
+launches, one that started a worker). So is what keeps raising in one, and an event
 poll's outage, until a poll that answered is recorded. A run a person asked for always
 tells.
 
@@ -93,6 +94,8 @@ _LASTING: Final[tuple[frozenset[Reason | ReasonText], ...]] = (
             "gh_auth_missing",
         }
     ),
+    # A launch failed and no agent started in the whole run (issue 121).
+    frozenset({"launch_failed"}),
 )
 
 
@@ -152,9 +155,10 @@ def _told_recently(
     """Whether an earlier run already told of the failure run `run_id` met.
 
     Runs that met it, one finished run after another, are one streak: skips, waits and
-    event polls do not break it, any other finished run does. Its first run tells, then the
-    first one in each following `_REMIND_AFTER`. A run a person asked for always
-    tells, and the quiet time starts again from it."""
+    event polls do not break it, any other finished run does. For launches that start no
+    agent, a finished run that started no worker does not break it either. Its first run
+    tells, then the first one in each following `_REMIND_AFTER`. A run a person asked for
+    always tells, and the quiet time starts again from it."""
     asked = {
         r.run_id
         for r in records
@@ -162,8 +166,10 @@ def _told_recently(
     }
     if run_id in asked:
         return False
-    # What a run told is in the row that ended it. Its message also names the wall one of
-    # its workers hit, but no other reason of a single PR or event.
+    # What a run told is in the row that ended it. Its message also names two reasons of a
+    # single PR or event: the wall one of its workers hit, which counts here from that
+    # worker's row, and the last launch that failed, which counts only when it is what the
+    # run ended with.
     met = {
         r.run_id
         for r in records
@@ -179,6 +185,14 @@ def _told_recently(
                 record.state not in ("done", "failed")
                 or record.run_id in (None, run_id)
                 or is_progress(record)
+            ):
+                continue
+            # A run between two launches starts nothing, because its targets wait, so it
+            # does not show that launches work again.
+            if (
+                "launch_failed" in group
+                and record.run_id not in met
+                and not (record.extra or {}).get("dispatched")
             ):
                 continue
             # A person was told whatever the streak, so it starts again from there.

@@ -29,7 +29,7 @@ def test_a_reason_built_at_run_time_keeps_its_familys_rule() -> None:
         ("done", None, True, True),
         ("skipped", "max_attempts_exceeded", False, False),
         ("interrupted_unknown", "unsettled_status_unknown", False, True),
-        ("failed", "clone_failed", True, False),
+        ("failed", "clone_failed", False, False),
         ("failed", "quota_exhausted", False, False),
         ("failed", "worktree_reuse_not_clean", False, False),
         ("failed", "no_report", True, True),
@@ -41,3 +41,23 @@ def test_which_rows_use_up_an_attempt(
 ) -> None:
     assert reasons.uses_fix_attempt(state, reason) is fix
     assert reasons.uses_review_attempt(state, reason) is review
+
+
+def test_only_a_reason_from_before_herdr_reported_an_agent_is_a_failed_launch() -> None:
+    """Issue 121: any other one, `agent_not_interactive` first, costs a fix attempt."""
+    names = [
+        *get_args(reasons.Reason),
+        "unsettled_status_working",
+        "from_a_later_version",
+    ]
+
+    assert {n for n in names if reasons.failed_to_launch("failed", n)} == {
+        "clone_failed",
+        "repo_sync_failed",
+        "report_dir_creation_failed",
+        "worktree_creation_failed",
+        "head_ref_check_failed",
+        "pane_creation_failed",
+        "agent_start_failed",
+    }
+    assert not reasons.failed_to_launch("skipped", "agent_start_failed")

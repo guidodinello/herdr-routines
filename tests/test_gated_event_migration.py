@@ -460,10 +460,8 @@ def test_gated_event_check_behaviour_unchanged_after_migration(
 
     patch_dispatch(monkeypatch, "subprocess", _BrokenCheckRef())
     gh.prs = _golden_prs(15)
-    tick(16)
-    tick(17)
-    tick(18)
-    tick(19)
+    for minute in (16, 17, 71, 126, 181):
+        tick(minute)
     failed15 = [
         r
         for r in read_job(history_path, "gate-fix")
@@ -471,19 +469,18 @@ def test_gated_event_check_behaviour_unchanged_after_migration(
         and r.extra.get("reason") == "head_ref_check_failed"
         and r.extra.get("event_id") == _pr_event_id(15)
     ]
-    assert [r.extra["attempt"] for r in failed15 if r.extra is not None] == [0, 1, 2], (
-        "the check that cannot run is a retried failure until the budget taps"
+    assert [r.extra["attempt"] for r in failed15 if r.extra is not None] == [0] * 4, (
+        "the check that cannot run is retried after a wait and costs no attempt (121)"
     )
     assert all(r.state == "failed" and r.run_id for r in failed15)
     assert all(
         r.extra is not None and "fix_worker_agent" not in r.extra for r in failed15
     )
-    [skip15] = [
+    assert not [
         r
         for r in _records_with_reason(history_path, "gate-fix", "max_attempts_exceeded")
         if r.extra and r.extra.get("event_id") == _pr_event_id(15)
     ]
-    assert skip15.extra is not None and skip15.extra["attempt"] == 3
 
 
 # -- AC 2: exactly one watermark writer per job -----------------------------------

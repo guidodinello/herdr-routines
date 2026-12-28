@@ -20,7 +20,7 @@ from herdr_routines.auto_fix import attempt_count_for_pr
 from herdr_routines.config import GateCheck, Job, RoutinesConfig
 from herdr_routines.dispatch_common import Occurrence
 from herdr_routines.github import GitHubError, PullRequestDetail, ReviewFeedback
-from herdr_routines.herdr import PromptWatchdogKilled
+from herdr_routines.herdr import HerdrCliError, PromptWatchdogKilled
 from herdr_routines.history import (
     HistoryExtra,
     HistoryRecord,
@@ -1690,3 +1690,358 @@ def test_every_pr_is_tried_within_a_day_of_the_end_of_a_long_outage(
         world.tick(60)
 
     assert set(_pr_numbers(world.client)[during:]) == {201, 202, 203}
+
+
+# -- issue 121: a launch that starts no agent costs no attempt, and has its own limit ------
+
+# What herdr 0.9.5 answers for a binary that does not exist, or that exits at once.
+START_TIMEOUT = (
+    'herdr server error running agent start: {"code":"timeout",'
+    '"message":"timed out waiting for agent startup"}'
+)
+
+
+class _LaunchClient(FakeWorkerClient):
+    """No agent starts while `broken`, nor ever for a PR in `broken_for`."""
+
+    def __init__(self, on_prompt: Callable[[str], None] | None = None) -> None:
+        super().__init__(on_prompt)
+        self.broken = False
+        self.broken_for: set[int] = set()
+        self.launches: list[int] = []
+
+    def agent_start(self, **kwargs: Any) -> None:
+        number = re.search(r"-pr(\d+)", kwargs["name"])
+        assert number is not None
+        self.launches.append(int(number[1]))
+        if self.broken or self.launches[-1] in self.broken_for:
+            raise HerdrCliError(START_TIMEOUT, exit_code=1)
+        super().agent_start(**kwargs)
+
+
+def _launch_world(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    numbers: tuple[int, ...] = (PR_NUMBER,),
+    **job_overrides: Any,
+) -> tuple[World, _LaunchClient]:
+    """Told as `babysit-prs` is: failures and findings, not every quiet run."""
+    client = _LaunchClient()
+    world = World(
+        tmp_path,
+        monkeypatch,
+        gh=FakeGh(numbers=numbers),
+        client=client,
+        **{"notify_policy": "on-finding", **job_overrides},
+    )
+    return world, client
+
+
+def _hourly(world: World, hours: int) -> None:
+    for _ in range(hours):
+        world.tick(60)
+
+
+def _titled(world: World, ending: str) -> list[str]:
+    """The bodies of the messages whose title ends so."""
+    return [b or "" for t, b, _ in world.client.notifications if t.endswith(ending)]
+
+
+def _attempts(world: World) -> list[int]:
+    """The `attempt` of each worker whose agent started."""
+    return [
+        _extra_of(r)["attempt"]
+        for r in world.pr_records()
+        if r.state in ("done", "failed")
+        and _extra_of(r).get("reason") != "agent_start_failed"
+    ]
+
+
+def test_a_pr_whose_launches_failed_keeps_all_its_attempts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world, client = _launch_world(tmp_path, monkeypatch)
+    client.broken = True
+    _hourly(world, 23)
+    assert len(client.launches) == 23
+
+    client.broken = False  # and each worker pushes nothing
+    _hourly(world, 6)
+
+    assert _attempts(world) == [0, 1, 2]
+    assert len(world.rows("max_attempts_exceeded")) == 1
+    assert world.rows("launch_limit_reached") == []
+
+
+def test_a_pr_whose_launches_keep_failing_is_stopped_with_one_row_and_one_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world, client = _launch_world(tmp_path, monkeypatch)
+    client.broken = True
+    _hourly(world, 25)
+    about_pr, told = world.pr_records(), list(client.notifications)
+
+    _hourly(world, 5)
+
+    assert len(client.launches) == 24
+    (row,) = world.rows("launch_limit_reached")
+    assert (row.state, _extra_of(row)["pr_number"]) == ("skipped", PR_NUMBER)
+    assert _extra_of(row)["attempt"] == 0
+    assert _extra_of(row)["error"] == f"agent_start_failed: {START_TIMEOUT}"
+    (body,) = _titled(world, f"PR #{PR_NUMBER} given up")
+    assert "24 launches in a row started no agent" in body
+    assert "last: agent_start_failed" in body
+    assert "`herdr-routines run babysit-prs`" in body
+    assert "at most 3 per run: repeat it" in body
+    assert world.pr_records() == about_pr
+    assert client.notifications == told
+    report = world.tick_report(world.records()[-1])
+    assert "- **Stopped (launches)**: 1" in report
+
+
+def test_a_fault_of_12_hours_costs_a_pr_nothing_and_is_told_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world, client = _launch_world(tmp_path, monkeypatch)
+    client.broken = True
+    for _ in range(24):
+        world.tick(30)
+    assert len(client.launches) == 12
+    (body,) = _titled(world, "babysit-prs failed")
+    assert f"PR #{PR_NUMBER}: agent_start_failed, no agent started" in body
+    assert len(client.notifications) == 1
+
+    client.broken = False
+    world.tick(30)
+    world.tick(30)
+
+    assert _attempts(world)[0] == 0
+    assert world.rows("launch_limit_reached") == []
+
+
+def test_a_run_a_person_asked_for_brings_back_a_stopped_pr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world, client = _launch_world(tmp_path, monkeypatch)
+    client.broken = True
+    _hourly(world, 25)
+    failures = len(_titled(world, "babysit-prs failed"))
+
+    world.manual_run(world.t0 + timedelta(minutes=world.minutes + 5))
+    assert len(client.launches) == 25
+    assert len(_titled(world, "babysit-prs failed")) == failures + 1
+    told = list(client.notifications)
+    _hourly(world, 3)
+    assert len(client.launches) == 25
+    assert client.notifications == told
+    assert len(world.rows("launch_limit_reached")) == 1
+
+    client.broken = False
+    world.manual_run(world.t0 + timedelta(minutes=world.minutes + 5))
+    assert _attempts(world) == [0]
+    world.tick(60)
+
+    assert _attempts(world) == [0, 1]
+
+
+def test_a_persons_run_has_the_stopped_prs_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world, client = _launch_world(
+        tmp_path, monkeypatch, numbers=(201, PR_NUMBER), max_workers_per_tick=1
+    )
+    client.broken_for = {PR_NUMBER}
+    world.gh.numbers = (PR_NUMBER,)
+    _hourly(world, 25)
+    world.gh.numbers = (201, PR_NUMBER)
+    client.broken_for = set()
+
+    world.manual_run(world.t0 + timedelta(minutes=world.minutes + 5))
+
+    assert client.launches[24:] == [PR_NUMBER]
+
+
+def test_an_agent_that_starts_begins_the_count_of_failed_launches_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world, client = _launch_world(tmp_path, monkeypatch, max_attempts_per_target=9)
+    client.broken = True
+    _hourly(world, 25)
+    client.broken = False
+    world.manual_run(world.t0 + timedelta(minutes=world.minutes + 5))
+    client.broken = True
+
+    _hourly(world, 24)
+    assert len(client.launches) == 24 + 1 + 24
+    assert len(world.rows("launch_limit_reached")) == 1
+    _hourly(world, 2)
+
+    assert len(client.launches) == 24 + 1 + 24
+    assert len(world.rows("launch_limit_reached")) == 2
+    assert len(_titled(world, "given up")) == 2
+
+
+def test_a_pr_that_cannot_get_a_worktree_lets_the_next_one_go_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world, client = _launch_world(
+        tmp_path, monkeypatch, numbers=(201, PR_NUMBER), max_workers_per_tick=1
+    )
+    _git("branch", "-D", _branch_of(201), cwd=world.repo)
+
+    world.tick(60)
+    assert _extra_of(world.last_pr_record(201))["reason"] == "worktree_creation_failed"
+    assert client.launches == []
+    world.tick(60)
+
+    assert client.launches == [PR_NUMBER]
+
+
+def test_two_faults_weeks_apart_do_not_add_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world, client = _launch_world(tmp_path, monkeypatch)
+    client.broken = True
+    _hourly(world, 13)
+    world.tick(21 * 24 * 60)
+    _hourly(world, 12)
+
+    assert len(client.launches) == 26
+    assert world.rows("launch_limit_reached") == []
+
+
+def test_a_run_whose_other_worker_finished_tells_although_the_launch_failure_was_told(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world, client = _launch_world(tmp_path, monkeypatch, numbers=(201,))
+    client.broken_for = {201}
+    client.on_prompt = lambda cwd: world.gh.pushed.add(PR_NUMBER)
+    _hourly(world, 2)
+    assert len(_titled(world, "babysit-prs failed")) == 1
+    world.gh.numbers = (201, PR_NUMBER)
+
+    world.tick(60)
+
+    assert world.last_pr_record().state == "done"
+    assert client.launches.count(201) == 3
+    assert len(_titled(world, "babysit-prs failed")) == 2
+
+
+def test_a_pr_that_failed_launches_had_spent_comes_back_and_is_reported_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The rows on disk from before failed launches stopped counting."""
+    world, client = _launch_world(tmp_path, monkeypatch)
+    old = partial(HistoryRecord, job=world.job.name)
+    for hours in (6, 5, 4):
+        extra = HistoryExtra(pr_number=PR_NUMBER, reason="agent_start_failed")
+        at = world.t0 - timedelta(hours=hours)
+        append(
+            world.history_path,
+            old(ts=at, state="failed", run_id=f"old-{hours}", extra=extra),
+        )
+    extra = HistoryExtra(pr_number=PR_NUMBER, reason="max_attempts_exceeded")
+    at = world.t0 - timedelta(hours=3)
+    append(world.history_path, old(ts=at, state="skipped", run_id="old", extra=extra))
+
+    _hourly(world, 6)
+
+    assert client.launches == [PR_NUMBER] * 3
+    assert len(world.rows("max_attempts_exceeded")) == 2  # the old one, and one new
+    assert len(_titled(world, f"PR #{PR_NUMBER} skipped")) == 1
+
+
+def test_a_pr_that_meets_walls_and_failed_launches_in_turn_is_tried_once_a_day(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world, client = _launch_world(
+        tmp_path, monkeypatch, agent_kind="opencode", max_attempts_per_target=100
+    )
+    client.ending = "quota_settled"
+    launched_at: list[int] = []
+    for hour in range(48):
+        before = len(client.launches)
+        client.broken = before % 2 == 1
+        world.tick(60)
+        if len(client.launches) > before:
+            launched_at.append(hour)
+
+    # Walls at the even hours, the 8th at hour 14. A day later the launch fails, so it is
+    # tried again an hour after, and that wall starts the next wait.
+    assert launched_at == [*range(15), 38, 39]
+
+
+def test_an_agent_that_started_and_took_no_input_costs_an_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world, client = _launch_world(tmp_path, monkeypatch, start_timeout_ms=0)
+    monkeypatch.setattr(client, "agent_interactive_ready", lambda target: False)
+
+    _hourly(world, 5)
+
+    assert client.launches == [PR_NUMBER] * 3
+    assert len(world.rows("agent_not_interactive")) == 3
+    assert len(world.rows("max_attempts_exceeded")) == 1
+
+
+def test_a_pr_that_never_gets_a_worktree_does_not_hold_back_a_walled_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world, client = _launch_world(
+        tmp_path, monkeypatch, agent_kind="opencode", max_workers_per_tick=1
+    )
+    _git("branch", "-D", _branch_of(201), cwd=world.repo)
+    client.ending = "quota_settled"
+    world.tick(60)
+    client.ending = "idle"
+    world.gh.numbers = (201, PR_NUMBER)
+
+    _hourly(world, 2)
+
+    assert _extra_of(world.last_pr_record(201))["reason"] == "worktree_creation_failed"
+    assert client.launches == [PR_NUMBER, PR_NUMBER]
+
+
+def test_a_persons_run_has_a_stopped_pr_first_although_it_met_a_wall_that_day(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world, client = _launch_world(
+        tmp_path, monkeypatch, agent_kind="opencode", max_workers_per_tick=1
+    )
+    client.ending = "quota_settled"
+    world.tick()
+    client.broken = True
+    for _ in range(24):  # 22 hours, so the wall is still remembered
+        world.tick(55)
+    assert len(client.launches) == 25
+    client.broken, client.ending = False, "idle"
+    world.gh.numbers = (201, PR_NUMBER)
+
+    world.manual_run(world.t0 + timedelta(minutes=world.minutes + 5))
+
+    assert client.launches[25:] == [PR_NUMBER]
+
+
+def test_an_agent_that_starts_clears_a_failed_launch_but_not_an_earlier_wall(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world, client = _launch_world(
+        tmp_path,
+        monkeypatch,
+        numbers=(201,),
+        agent_kind="opencode",
+        max_workers_per_tick=1,
+    )
+    client.endings = ["quota_settled"]
+    world.tick(60)
+    client.broken = True
+    world.tick(60)
+    client.broken = False
+    world.tick(60)
+    assert _extra_of(world.last_pr_record(201))["reason"] == "worker_pushed_nothing"
+    world.gh.numbers = (201, PR_NUMBER)
+
+    world.tick(60)
+
+    assert client.launches == [201, 201, 201, PR_NUMBER]

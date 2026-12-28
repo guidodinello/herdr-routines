@@ -23,6 +23,7 @@ from herdr_routines.agent_run import (
     run_agent_with_fallback,
 )
 from herdr_routines.auto_fix import (
+    FailedLaunches,
     build_audit_agent_name,
     build_gate_worker_agent_name,
     build_pr_agent_name,
@@ -221,6 +222,23 @@ def quota_note(now: datetime) -> str:
     """What a failure notification adds when this run hit a quota wall."""
     until = (now + QUOTA_WAIT).isoformat()
     return f"model quota exhausted, no worker before {until}"
+
+
+def launch_limit_note(job: Job, launches: FailedLaunches) -> str:
+    """What the message about a target the tick no longer launches says (issue 121)."""
+    return (
+        f"{launches.count} launches in a row started no agent since "
+        f"{launches.since.isoformat()}, last: {launches.reason}. Repair it, then "
+        f"`herdr-routines run {job.name}` tries again, at most "
+        f"{job.max_workers_per_tick} per run: repeat it if more were given up"
+    )
+
+
+def launch_limit_error(launches: FailedLaunches) -> str:
+    """The `error` of that target's `launch_limit_reached` row."""
+    if launches.error is None:
+        return launches.reason
+    return f"{launches.reason}: {launches.error}"
 
 
 def quota_wait_summary(job_name: str, until: datetime) -> str:

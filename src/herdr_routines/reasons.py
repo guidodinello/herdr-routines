@@ -1,7 +1,7 @@
 """Why a run ended or did not start, and what follows from it (issue 113).
 
-A reason is a fixed name. Its `Rule` says whether `retry_on` may name it, whether a
-`failed` row uses up an attempt, and what it leaves owed. No other module keeps a list of
+A reason is a fixed name. Its `Rule` says whether `retry_on` may name it, what a `failed`
+row uses up, and what it leaves owed. No other module keeps a list of
 reasons for those questions: it asks here.
 
 Rows and reports are read back as whatever text they hold, so every question takes any
@@ -61,6 +61,7 @@ Reason = Literal[
     "no_target",
     "no_feature",
     "max_attempts_exceeded",
+    "launch_limit_reached",
     "pr_head_unknown",
     "invalid_head_ref",
     "head_ref_check_failed",
@@ -140,8 +141,12 @@ class Rule:
 
     # May `retry_on` name it, and is it there when a job leaves `retry_on` out.
     retry: Literal["never", "opt_in", "default"] = "never"
-    # A `failed` row uses up a PR's or an event's fix attempt.
-    fix_attempt: bool = True
+    # What a `failed` row of a PR or an event uses up. A launch is free of a fix attempt
+    # only when herdr never reported the agent (issue 121). `herdr agent start` returns once
+    # it detected the agent's process: `agent_start_failed` is that call failing, a missing
+    # binary included, while `agent_not_interactive` comes after it returned. A reason that
+    # cannot tell the two apart costs a fix attempt.
+    spends: Literal["fix_attempt", "launch", "nothing"] = "fix_attempt"
     # A `failed` row uses up a review target's attempt.
     review_attempt: bool = False
     # What a row with this reason leaves as it was: a pending retry ("retry"), or the cron
@@ -154,7 +159,7 @@ class Rule:
 _DEFAULT: Final = Rule()
 # Only a reason from before an agent starts is retried unless a job says otherwise: an agent
 # that ran could have posted a review or pushed to a PR.
-_BEFORE_AGENT: Final = Rule(retry="default")
+_BEFORE_AGENT: Final = Rule(retry="default", spends="launch")
 _OPT_IN: Final = Rule(retry="opt_in")
 # The agent ran, or may have posted: a review target's attempt is spent.
 _REVIEWED: Final = Rule(review_attempt=True)
@@ -167,10 +172,10 @@ _RULES: Final[dict[Reason, Rule]] = {
     "repo_detection_failed": _DEFAULT,
     "report_dir_creation_failed": _BEFORE_AGENT,
     "review_file_cleanup_failed": _DEFAULT,
-    "worktree_creation_failed": _DEFAULT,
+    "worktree_creation_failed": Rule(spends="launch"),
     # A refusal to reuse a dirty worktree (issue 070) spends no attempt. One written as
     # `failed` by older code stops counting too.
-    "worktree_reuse_not_clean": Rule(fix_attempt=False),
+    "worktree_reuse_not_clean": Rule(spends="nothing"),
     "worktree_failed": _DEFAULT,
     "pane_creation_failed": _BEFORE_AGENT,
     "agent_start_failed": _BEFORE_AGENT,
@@ -180,11 +185,12 @@ _RULES: Final[dict[Reason, Rule]] = {
     "pr_list_failed": _DEFAULT,
     "search_failed": _DEFAULT,
     "selector_failed": _DEFAULT,
+    # A pipeline's unit, or a gated run in which a launch failed and no agent started.
     "launch_failed": _DEFAULT,
     "agent_prompt_failed": _OPT_IN,
     # A quota wall must not walk a PR or an event to max_attempts_exceeded (issue 105).
     # Walls from before it were not recorded as such, so their attempts stay spent.
-    "quota_exhausted": Rule(retry="opt_in", fix_attempt=False),
+    "quota_exhausted": Rule(retry="opt_in", spends="nothing"),
     "blocked": Rule(retry="opt_in", review_attempt=True),
     "unsettled_status_unrecognized": _REVIEWED,
     "no_report": Rule(retry="opt_in", review_attempt=True),
@@ -215,9 +221,12 @@ _RULES: Final[dict[Reason, Rule]] = {
     "no_feature": _DEFAULT,
     # A skip, and a failure all the same: a person has to look at it (issue 105).
     "max_attempts_exceeded": Rule(kind="failure"),
+    # Only on the `skipped` row of a PR or an event (`auto_fix.launch_queue`), and
+    # `Run.progress` tells that as a failure by itself.
+    "launch_limit_reached": _DEFAULT,
     "pr_head_unknown": _DEFAULT,
     "invalid_head_ref": _DEFAULT,
-    "head_ref_check_failed": _DEFAULT,
+    "head_ref_check_failed": Rule(spends="launch"),
     "agent_live": _DEFAULT,
     # Keeps a pending retry, but unlike the other skips it does consume the cron occurrence.
     "agent_name_live": Rule(owed="retry"),
@@ -305,7 +314,15 @@ def uses_fix_attempt(state: str, reason: object) -> bool:
     """Whether a row in this state used up one of a PR's or an event's fix attempts. A
     skip never does: the tick writes one each time a PR is over its budget, and counting
     them would abandon a PR that was fixed and broke again."""
-    return state == "done" or (state == "failed" and rule(reason).fix_attempt)
+    return state == "done" or (
+        state == "failed" and rule(reason).spends == "fix_attempt"
+    )
+
+
+def failed_to_launch(state: str, reason: object) -> bool:
+    """Whether a row about a PR or an event is a launch that surely started no agent. It
+    uses up no fix attempt, and has a limit of its own (`auto_fix.launch_queue`)."""
+    return state == "failed" and rule(reason).spends == "launch"
 
 
 def uses_review_attempt(state: str, reason: object) -> bool:
