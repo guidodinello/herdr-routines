@@ -25,6 +25,7 @@ from logger import get_logger
 
 from herdr_routines.github import ReviewSelectMode
 from herdr_routines.reasons import Reason, ReasonText
+from herdr_routines.state_dir import state_dir
 
 log = get_logger(__name__)
 
@@ -66,15 +67,12 @@ STALE_MARGIN = timedelta(minutes=5)
 
 
 def default_history_path() -> Path:
-    """$HERDR_PLUGIN_STATE_DIR/history.jsonl if set, else ~/.local/state/herdr-routines/.
+    """`history.jsonl` in the state directory.
 
     Same forethought as config.default_config_path — keeps the door open for the optional
     plugin manifest in docs/plan-v1.md §8.4 without moving files later.
     """
-    plugin_dir = os.environ.get("HERDR_PLUGIN_STATE_DIR")
-    if plugin_dir:
-        return Path(plugin_dir) / "history.jsonl"
-    return Path.home() / ".local" / "state" / "herdr-routines" / "history.jsonl"
+    return state_dir() / "history.jsonl"
 
 
 def default_reports_dir() -> Path:
@@ -187,6 +185,9 @@ class HistoryExtra(TypedDict, total=False):
     event_id: str
     event_number: int
     last_seen_event_ids: list[str]
+    # What the row's watermark was read with, beside `query` and `repo` (issue 122).
+    match: Mapping[str, object]
+    trusted_authors: list[str]
     pr_number: int
     headRefName: str
     head_ref: str

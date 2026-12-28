@@ -1133,8 +1133,14 @@ def test_run_watchdog_resumes_a_stalled_run_once(
     assert _argv_value(argv, "--state-json") == str(fx.state_path)
     assert "--resume" in argv
     assert _argv_value(argv, "--deadline-epoch") == str(fx.new_deadline)
-    assert _argv_value(argv, "--agent-name")
-    assert _argv_value(argv, "--wait-timeout-ms") == str(fx.budget_ms)
+    # Nothing in the launcher reads these any more (issue 123).
+    assert not {
+        "--agent-name",
+        "--agent-kind",
+        "--model",
+        "--prompt-file",
+        "--wait-timeout-ms",
+    } & set(argv)
     # A launch record written before markers were recorded: the launcher's defaults.
     assert "--failure-marker" not in argv
 

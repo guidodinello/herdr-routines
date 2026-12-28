@@ -205,6 +205,9 @@ class AgentTask:
     proof_path: Path
     tail_id: str
     timeout_ms: int
+    # When the prompt must be over, on `time.monotonic()`, for an agent that shares the time
+    # limit of one before it. Its start comes out of it.
+    deadline: float | None = None
     keep_pane: KeepPane = "never"
     # Ask once more, in the same session, when it settled without `proof_path`.
     nudge: bool = False
@@ -304,6 +307,11 @@ def run_agent(client: HerdrClient, task: AgentTask) -> AgentEnd:
             tmp=started.tmp,
         )
 
+    if task.deadline is not None:
+        # A start that used up all of it still gets its prompt, which then ends as that of
+        # any agent that ran out of time.
+        left_ms = max(1, _ms_until(task.deadline))
+        task = replace(task, timeout_ms=min(task.timeout_ms, left_ms))
     end = _prompt_agent(client, task, tail_path=tail_path)
 
     # A settle with no proof file, or an empty one, gets exactly one bounded follow-up
@@ -356,6 +364,19 @@ def has_fallback(job: Job) -> bool:
     return bool(job.fallback_model) and job.fallback_model != job.model
 
 
+def _ms_until(deadline: float) -> int:
+    return round((deadline - time.monotonic()) * 1000)
+
+
+def too_late_for_fallback(deadline: float, timeout_ms: int) -> str | None:
+    """Why what is left until `deadline` is too little to start a second agent, or None when
+    it is enough. `timeout_ms` is the limit both agents share."""
+    left_ms = _ms_until(deadline)
+    if left_ms >= min(MIN_FALLBACK_MS, timeout_ms // 2):
+        return None
+    return f"{max(0, left_ms) // 1000}s left of {timeout_ms // 1000}s"
+
+
 def run_agent_with_fallback(
     client: HerdrClient,
     task: AgentTask,
@@ -365,7 +386,7 @@ def run_agent_with_fallback(
     """`run_agent`, and once more on `fallback_model` if the model hit its quota wall.
 
     The second agent works in the same place, is told a first one ran, and gets what is left
-    of `task.timeout_ms`, so both fit in the time limit of one.
+    of `task.timeout_ms`, its own start included, so both fit in the time limit of one.
 
     `already_done` is asked once about each agent the wall stopped, killed or finished, with
     or without a `fallback_model`. One whose work it finds complete comes back `settled`, and
@@ -374,19 +395,20 @@ def run_agent_with_fallback(
     worker may have pushed without writing its report.
 
     Returns the second agent's end once it was prompted. Otherwise the first one stands, with
-    why the second never got there added to its error."""
-    begun = time.monotonic()
+    why the second failed to start added to its error. With too little time left it is not
+    started at all, and only the log says so."""
+    deadline = time.monotonic() + task.timeout_ms / 1000
     first = _settled_if_done(run_agent(client, task), already_done)
     if first.kind != "quota" or not has_fallback(task.job):
         return first
 
     model = task.job.fallback_model
-    left_ms = task.timeout_ms - int((time.monotonic() - begun) * 1000)
-    if left_ms < min(MIN_FALLBACK_MS, task.timeout_ms // 2):
+    too_late = too_late_for_fallback(deadline, task.timeout_ms)
+    if too_late is not None:
         log.warning(
-            "%s: quota wall with %dms left, not starting fallback_model=%r",
+            "%s: quota wall with %s, not starting fallback_model=%r",
             task.name,
-            left_ms,
+            too_late,
             model,
         )
         return first
@@ -412,7 +434,7 @@ def run_agent_with_fallback(
             job=replace(task.job, model=model),
             prompt=f"{FALLBACK_PREAMBLE}\n\n{task.prompt}",
             tail_id=f"{task.tail_id}-fallback",
-            timeout_ms=left_ms,
+            deadline=deadline,
         ),
     )
     second = _settled_if_done(second, already_done)

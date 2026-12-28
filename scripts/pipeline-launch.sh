@@ -9,11 +9,11 @@
 # flagged) — every value that script hardcoded is now a flag, so the script is generic
 # across jobs/hosts and lives under version control.
 #
-# Phase B note: `--agent-name`, `--agent-kind`, `--model`, `--prompt-file` and
-# `--wait-timeout-ms` remain on the flag surface because `pipeline_flow._build_pipeline_launch_argv`
-# still passes them, but they no longer change what this script does — the stage agents
-# and their prompts are declared in `pipeline_stages.py`. They are documented as accepted
-# rather than silently ignored so an operator reading `--help` isn't misled.
+# `--agent-name`, `--agent-kind`, `--model`, `--prompt-file` and `--wait-timeout-ms` are left
+# from the orchestrator agent, which phase B removed: the stage agents and their prompts are
+# declared in `pipeline_stages.py`. Nothing passes them since issue 123, but this script can be
+# a day newer than the tick or the watchdog that calls it, so it accepts what theirs passed
+# before that. Issue 127 drops them.
 #
 # Runs the pre-flight in code (`uv run herdr-routines pipeline-prepare`, issue 054 phase A)
 # and then, only if there is something to build, hands the run to `pipeline-run` (issue
@@ -25,10 +25,9 @@ set -u
 
 usage() {
   cat >&2 <<'EOF'
-Usage: pipeline-launch.sh --run-id ID --repo-parent PATH --report PATH --agent-name NAME
-                           [--agent-kind KIND] [--model MODEL] [--prompt-file PATH]
-                           [--wait-timeout-ms MS] [--deadline-epoch EPOCH]
-                           [--failure-marker TEXT]... [--resume] [--state-json PATH]
+Usage: pipeline-launch.sh --run-id ID --repo-parent PATH --report PATH
+                           [--deadline-epoch EPOCH] [--failure-marker TEXT]...
+                           [--resume] [--state-json PATH]
 
   --run-id           bare UTC timestamp, e.g. 20260905T020000Z (fits the pl-<N>-<run_id>
                       worker agent-name cap once "pl-N-" is prepended)
@@ -54,21 +53,19 @@ Usage: pipeline-launch.sh --run-id ID --repo-parent PATH --report PATH --agent-n
                       068)
   --state-json       path to the existing state.json in --resume mode
 
-  Accepted and ignored, kept only because tick still passes them (phase B):
-  --agent-name, --agent-kind, --model, --prompt-file, --wait-timeout-ms
+  Accepted only because a tick or watchdog from before issue 123 may still pass them;
+  issue 127 drops them:
+  --agent-name, --agent-kind, --model, --prompt-file   ignored
+  --wait-timeout-ms                                    only gives the default deadline
 EOF
   exit 64
 }
 
-AGENT_KIND="opencode"
-MODEL="opencode/big-pickle"  # orchestrator model; tick passes job.model via --model
-PROMPT_FILE="docs/pipeline/orchestrator-prompt.md"
 WAIT_TIMEOUT_MS="25200000"
 DEADLINE_EPOCH=""
 RUN_ID=""
 REPO_PARENT=""
 REPORT=""
-AGENT_NAME=""
 FAILURE_MARKERS=()
 RESUME=0
 STATE_JSON_EXPLICIT=""
@@ -78,10 +75,9 @@ while [ $# -gt 0 ]; do
     --run-id) RUN_ID="$2"; shift 2 ;;
     --repo-parent) REPO_PARENT="$2"; shift 2 ;;
     --report) REPORT="$2"; shift 2 ;;
-    --agent-name) AGENT_NAME="$2"; shift 2 ;;
-    --agent-kind) AGENT_KIND="$2"; shift 2 ;;
-    --model) MODEL="$2"; shift 2 ;;
-    --prompt-file) PROMPT_FILE="$2"; shift 2 ;;
+    # Reading "$2" stops a last flag with no value (`set -u`): `shift 2` would fail and
+    # leave it in place, so this loop would never end.
+    --agent-name|--agent-kind|--model|--prompt-file) : "$2"; shift 2 ;;
     --wait-timeout-ms) WAIT_TIMEOUT_MS="$2"; shift 2 ;;
     --deadline-epoch) DEADLINE_EPOCH="$2"; shift 2 ;;
     --failure-marker) FAILURE_MARKERS+=("$2"); shift 2 ;;
@@ -99,7 +95,7 @@ if [ -z "$DEADLINE_EPOCH" ]; then
   DEADLINE_EPOCH=$(( $(date +%s) + WAIT_TIMEOUT_MS / 1000 ))
 fi
 
-for required in RUN_ID REPO_PARENT REPORT AGENT_NAME; do
+for required in RUN_ID REPO_PARENT REPORT; do
   if [ -z "${!required}" ]; then
     echo "pipeline-launch.sh: --${required,,} is required" >&2
     usage
@@ -109,7 +105,7 @@ done
 export PATH="$HOME/.local/bin:$HOME/.opencode/bin:/usr/local/bin:/usr/bin:/bin"
 LOG="/tmp/pipeline_launch_${RUN_ID}.log"
 exec >>"$LOG" 2>&1
-echo "=== launch at $(date -Is), run_id=$RUN_ID agent=$AGENT_NAME ==="
+echo "=== launch at $(date -Is), run_id=$RUN_ID ==="
 
 # No pane, so no cleanup trap: phase B deleted the workspace this used to create, and
 # `pipeline-run` closes each stage pane itself.

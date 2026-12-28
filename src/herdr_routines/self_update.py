@@ -69,7 +69,6 @@ a notification rather than a traceback out of `_cmd_self_update`.
 """
 
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -95,6 +94,7 @@ from herdr_routines.host_drift import DriftFinding, format_findings
 from herdr_routines.runner_seam import SubprocessRunner as Runner
 from herdr_routines.runner_seam import _real_runner
 from herdr_routines.schedule import open_run
+from herdr_routines.state_dir import state_dir
 from herdr_routines.tick import hold_job_locks, tick_lock
 
 log = get_logger(__name__)
@@ -178,16 +178,8 @@ class ValidateOutcome(NamedTuple):
 
 
 def default_state_path() -> Path:
-    """$HERDR_PLUGIN_STATE_DIR/self-update.json, else
-    ~/.local/state/herdr-routines/self-update.json — the same convention as
-    `tick.default_lock_path` and `history.default_history_path`."""
-    plugin_dir = os.environ.get("HERDR_PLUGIN_STATE_DIR")
-    base = (
-        Path(plugin_dir)
-        if plugin_dir
-        else Path.home() / ".local" / "state" / "herdr-routines"
-    )
-    return base / "self-update.json"
+    """`self-update.json` in the state directory."""
+    return state_dir() / "self-update.json"
 
 
 # ---------------------------------------------------------------------------

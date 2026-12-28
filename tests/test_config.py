@@ -1236,24 +1236,22 @@ jobs:
 
 
 def test_pipeline_config_schema_roundtrip(tmp_config_path: Path) -> None:
-    """kind/prompt_file/deadline_ms parse, default sanely, and round-trip onto Job."""
+    """kind/deadline_ms parse, default sanely, and round-trip onto Job."""
     cfg = load_config(write(tmp_config_path, PIPELINE_MINIMAL))
     job = cfg.job("nightly-pipeline")
     assert job is not None
     assert job.kind == "pipeline"
-    assert job.prompt_file == "docs/pipeline/orchestrator-prompt.md"
     assert job.deadline_ms == 25_200_000
     # fixed per-kind value (PIPELINE_CATCH_UP_MINUTES) — neither the routine default of
     # 120 nor a literal 0, which would make schedule.decide() report MISSED on
     # essentially every tick-sampled run (see PIPELINE_CATCH_UP_MINUTES's docstring)
     assert job.catch_up_minutes == PIPELINE_CATCH_UP_MINUTES
 
-    # Plain routine jobs default kind to "routine" and leave prompt_file/deadline_ms null.
+    # Plain routine jobs default kind to "routine" and leave deadline_ms null.
     cfg = load_config(write(tmp_config_path, VALID_MINIMAL))
     job = cfg.job("nightly-audit")
     assert job is not None
     assert job.kind == "routine"
-    assert job.prompt_file is None
     assert job.deadline_ms is None
 
     # Unknown kind rejected.
@@ -1266,9 +1264,7 @@ def test_pipeline_config_schema_roundtrip(tmp_config_path: Path) -> None:
         )
 
 
-def test_validate_pipeline_requires_prompt_file_and_deadline(
-    tmp_config_path: Path,
-) -> None:
+def test_validate_pipeline_requires_a_deadline(tmp_config_path: Path) -> None:
     text = """
 version: 1
 jobs:
@@ -1276,18 +1272,6 @@ jobs:
     cron: "0 2 * * *"
     repo: /home/guido/repos/herdr-routines
     kind: pipeline
-"""
-    with pytest.raises(ConfigError, match="prompt_file"):
-        load_config(write(tmp_config_path, text))
-
-    text = """
-version: 1
-jobs:
-  - name: nightly-pipeline
-    cron: "0 2 * * *"
-    repo: /home/guido/repos/herdr-routines
-    kind: pipeline
-    prompt_file: docs/pipeline/orchestrator-prompt.md
 """
     with pytest.raises(ConfigError, match="deadline_ms"):
         load_config(write(tmp_config_path, text))
@@ -1889,7 +1873,6 @@ def test_require_accessors_return_the_validated_fields(tmp_config_path: Path) ->
 
     pipeline_job = _loaded_job(tmp_config_path, PIPELINE_MINIMAL, "nightly-pipeline")
     assert pipeline_job.require_deadline_ms() == 25_200_000
-    assert pipeline_job.require_prompt_file() == "docs/pipeline/orchestrator-prompt.md"
 
 
 @pytest.mark.parametrize(
@@ -1922,13 +1905,6 @@ def test_require_accessors_return_the_validated_fields(tmp_config_path: Path) ->
             "deadline_ms",
             lambda j: dataclasses.replace(j, deadline_ms=None),
             lambda j: j.require_deadline_ms(),
-        ),
-        (
-            PIPELINE_MINIMAL,
-            "nightly-pipeline",
-            "prompt_file",
-            lambda j: dataclasses.replace(j, prompt_file=None),
-            lambda j: j.require_prompt_file(),
         ),
     ],
 )

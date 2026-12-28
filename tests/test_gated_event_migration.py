@@ -41,7 +41,6 @@ import pytest
 from herdr_routines import tick
 from herdr_routines.auto_fix import GithubEvent
 from herdr_routines.config_file import load_config
-from herdr_routines.gated_event_flow import _last_seen_event_ids
 from herdr_routines.github import AuthoredText, Issue, PullRequestDetail
 from herdr_routines.history import HistoryRecord, append, read_job
 from herdr_routines.runner import (
@@ -63,6 +62,19 @@ from tests.test_github_event import (
 )
 
 T0 = datetime(2026, 11, 1, 5, 0, 0, tzinfo=UTC)
+
+
+def _last_seen_event_ids(
+    history_path: Path, job_name: str, query: str
+) -> list[str] | None:
+    """The watermark of the job's latest row that has one, which must be of `query`."""
+    for record in reversed(read_job(history_path, job_name)):
+        extra = record.extra or {}
+        ids = extra.get("last_seen_event_ids")
+        if isinstance(ids, list):
+            assert extra.get("query") in (None, query)
+            return ids
+    return None
 
 
 def _pr_event_id(number: int) -> str:

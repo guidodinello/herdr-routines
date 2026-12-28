@@ -803,6 +803,17 @@ def _event_matches(item: PullRequest | Issue, match: GithubEventMatch) -> bool:
     return branch is None or (isinstance(item, PullRequest) and item.head_ref == branch)
 
 
+def trusted_openers(
+    gh: GhClient, check: GateCheck, configured: Iterable[str]
+) -> TrustedAuthors | None:
+    """The authors an `issues:opened` check without `match.author` is limited to, or None
+    when the check has no such limit. An unknown viewer raises, so the poll fails closed
+    instead of trusting nobody's or everybody's issues."""
+    if check.query != "issues:opened" or (check.match or {}).get("author") is not None:
+        return None
+    return TrustedAuthors.of(configured, viewer_login=gh.api_user())
+
+
 def poll_github_event(
     gh: GhClient,
     *,
@@ -869,14 +880,7 @@ def poll_github_event(
 
     if query == "issues:opened":
         issues = gh.open_issues(owner=owner, repo=repo)
-        # Only needed when no explicit `match.author` narrows the poll. An unknown
-        # viewer fails the poll closed instead of trusting nobody's or everybody's
-        # issues.
-        trusted = (
-            TrustedAuthors.of(trusted_review_authors, viewer_login=gh.api_user())
-            if match.get("author") is None
-            else None
-        )
+        trusted = trusted_openers(gh, check, trusted_review_authors)
         return [
             GithubEvent(
                 event_id=f"evt-issue-{issue.number}",

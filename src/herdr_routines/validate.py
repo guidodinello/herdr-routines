@@ -162,7 +162,7 @@ def check_config(config: RoutinesConfig, *, systemd_unit: Path) -> list[ConfigFi
     """Every problem of a loaded config on this host, in the order `validate` prints them:
     warnings, then errors, with the loader's own errors first among the errors.
 
-    Reads the disk (checkouts, prompt files, the unit), never the network. A unit that does
+    Reads the disk (checkouts, the unit), never the network. A unit that does
     not exist is skipped, since `validate` also runs before deployment. Never raises for a
     job that `config_file` loaded."""
     problems: list[str] = []
@@ -212,20 +212,13 @@ def check_config(config: RoutinesConfig, *, systemd_unit: Path) -> list[ConfigFi
                 problems.append(
                     f"{job.name}: repo is not a git repository (no .git): {job.repo}"
                 )
-        if job.kind == "pipeline":
-            if (
-                job.prompt_file is not None
-                and not (job.repo / job.prompt_file).exists()
-            ):
-                problems.append(
-                    f"{job.name}: prompt_file does not exist: {job.repo / job.prompt_file}"
-                )
-        elif (
+        if (
             job.enabled
             # gated and audit jobs inject their own prompts when `prompt` is empty; an
-            # audit's verdict is its manifest, not $ROUTINE_REPORT. (A `kind: review` job
-            # loads with the engine review prompt, which does name it.)
-            and job.kind not in ("gated", "audit")
+            # audit's verdict is its manifest, not $ROUTINE_REPORT. A pipeline has no prompt
+            # of its own, only its stages do. (A `kind: review` job loads with the engine
+            # review prompt, which does name it.)
+            and job.kind not in ("gated", "audit", "pipeline")
             and (job.prompt is None or "$ROUTINE_REPORT" not in job.prompt)
         ):
             # A run only settles as "done" when the report file exists and is non-empty (see

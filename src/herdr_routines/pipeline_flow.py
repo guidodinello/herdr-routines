@@ -189,7 +189,6 @@ def _build_pipeline_launch_argv(
     job: Job, *, run_id: str, report_path: Path, unit_name: str, deadline_epoch: int
 ) -> list[str]:
     deadline_ms = job.require_deadline_ms()
-    prompt_file = job.require_prompt_file()
     runtime_max_sec = (deadline_ms + PIPELINE_UNIT_MARGIN_MS) // 1000
     script = job.repo / "scripts" / "pipeline-launch.sh"
     argv = [
@@ -207,19 +206,9 @@ def _build_pipeline_launch_argv(
         str(job.repo),
         "--report",
         str(report_path),
-        "--agent-name",
-        job.agent_name,
-        "--agent-kind",
-        job.agent_kind,
-        "--prompt-file",
-        str(job.repo / prompt_file),
-        "--wait-timeout-ms",
-        str(deadline_ms),
         "--deadline-epoch",
         str(deadline_epoch),
     ]
-    if job.model:
-        argv += ["--model", job.model]
     # Same default the routine-job watchdog uses (agent_run.DEFAULT_FAILURE_MARKERS). The
     # launcher only forwards these to `pipeline-run`, which watches each stage's screen for
     # them so a quota-exhaustion wedge fails fast instead of burning the full deadline.

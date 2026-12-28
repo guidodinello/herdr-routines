@@ -526,6 +526,33 @@ def test_dirty_worktree_refusal_notifies_once(
     assert len(client.blocked_notifications()) == 1
 
 
+def test_pr_branch_known_only_from_origin_gets_a_worktree_on_that_branch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The worker pushes from its worktree, so it must be on the PR branch, not detached."""
+    seen: list[tuple[Path, str]] = []
+
+    def on_prompt(cwd: str) -> None:
+        head = subprocess.run(
+            ["git", "symbolic-ref", "--short", "HEAD"],
+            cwd=cwd,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        seen.append((Path(cwd), head.stdout.strip()))
+
+    client = FakeWorkerClient(on_prompt=on_prompt)
+    world = World(tmp_path, monkeypatch, gh=FakeGh(numbers=(201,)), client=client)
+    branch = _branch_of(201)
+    _git("update-ref", f"refs/remotes/origin/{branch}", branch, cwd=world.repo)
+    _git("branch", "-D", branch, cwd=world.repo)
+
+    world.tick()
+
+    assert seen == [(world.repo / ".worktrees" / "autofix-pr201", branch)]
+
+
 def test_dirty_worktree_after_settle_already_notified_stays_silent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

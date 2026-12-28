@@ -94,6 +94,11 @@ class TrustedAuthors:
         and is never trusted."""
         return login is not None and login.casefold() in self._logins
 
+    @property
+    def logins(self) -> list[str]:
+        """The trusted logins as compared: lower case, each once, sorted."""
+        return sorted(self._logins)
+
 
 @dataclass(frozen=True, slots=True)
 class AuthoredText:

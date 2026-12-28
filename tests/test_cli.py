@@ -8,6 +8,7 @@ import argparse
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 from collections.abc import Callable
@@ -18,8 +19,10 @@ import pytest
 
 from herdr_routines import cli, tick
 from herdr_routines.cli import default_log_path
+from herdr_routines.config import Job
 from herdr_routines.github import GitHubError
 from herdr_routines.history import HistoryRecord, append, rolled_path
+from herdr_routines.repos import CheckoutBusy
 from herdr_routines.runner import (
     RunOutcome,
 )
@@ -220,8 +223,16 @@ def test_cmd_run_pipeline_dry_run_prints_systemd_argv(
     assert cli.main(["run", "nightly-pipeline", "--dry-run"]) == 0
     out = capsys.readouterr().out
     assert "systemd-run" in out
-    assert "rt-nightly-pipeline" in out
     argv = out.split()
+    assert argv[argv.index("--repo-parent") + 1] == str(repo)
+    # Nothing in the launcher reads these any more (issue 123).
+    assert not {
+        "--agent-name",
+        "--agent-kind",
+        "--model",
+        "--prompt-file",
+        "--wait-timeout-ms",
+    } & set(argv)
     assert "--wait" not in argv  # tick must never block on the orchestrator
 
 
@@ -246,6 +257,82 @@ def test_cmd_run_pipeline_resume_uses_distinct_unit_name(
     out = capsys.readouterr().out
     assert "--unit=herdr-pipeline-20260904T020000Z-r" in out
     assert "--run-id 20260904T020000Z" in out
+
+
+def _git(*args: str) -> None:
+    subprocess.run(["git", *args], capture_output=True, text=True, check=True)
+
+
+def test_cmd_run_pipeline_with_a_run_id_launches_origins_launcher(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The launcher runs from the clone, and one older than this runner can refuse the
+    flags it is given. `systemd-run` has returned 0 by then, so nobody would be told."""
+    origin, work, clone = tmp_path / "origin.git", tmp_path / "work", tmp_path / "clone"
+    _git("init", "--bare", "-b", "main", str(origin))
+    _git("clone", str(origin), str(work))
+    _git("-C", str(work), "checkout", "-B", "main")
+    _git("-C", str(work), "config", "user.email", "test@example.com")
+    _git("-C", str(work), "config", "user.name", "Test")
+    script = Path("scripts") / "pipeline-launch.sh"
+    (work / "scripts").mkdir()
+    for version in ("old", "new"):
+        (work / script).write_text(f"# {version}\n")
+        _git("-C", str(work), "add", str(script))
+        _git("-C", str(work), "commit", "-m", version)
+        _git("-C", str(work), "push", "origin", "main")
+        if version == "old":
+            _git("clone", str(origin), str(clone))
+    config_path = _write_pipeline_job_config(tmp_path, clone)
+    monkeypatch.setattr(cli, "default_config_path", lambda: config_path)
+    launched: list[str] = []
+
+    def fake_launch(argv: list[str]) -> tuple[int, str, str]:
+        launched.append(Path(argv[argv.index("/bin/bash") + 1]).read_text())
+        return 0, "", ""
+
+    monkeypatch.setattr(cli, "launch_pipeline", fake_launch)
+
+    assert cli.main(["run", "nightly-pipeline", "--run-id", "20260904T020000Z"]) == 0
+
+    assert launched == ["# new\n"]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        RuntimeError("git fetch failed"),
+        OSError("disk is gone"),
+        CheckoutBusy("checkout is locked by another dispatch"),
+    ],
+    ids=["sync_failed", "os_error", "checkout_busy"],
+)
+def test_cmd_run_pipeline_launches_nothing_when_the_clone_cannot_be_synced(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    error: Exception,
+) -> None:
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    config_path = _write_pipeline_job_config(tmp_path, repo)
+    monkeypatch.setattr(cli, "default_config_path", lambda: config_path)
+    launched: list[list[str]] = []
+
+    def fake_launch(argv: list[str]) -> tuple[int, str, str]:
+        launched.append(argv)
+        return 0, "", ""
+
+    def fail_sync(job: Job) -> Path:
+        raise error
+
+    monkeypatch.setattr(cli, "launch_pipeline", fake_launch)
+    monkeypatch.setattr(cli, "ensure_repo", fail_sync)
+
+    assert cli.main(["run", "nightly-pipeline", "--run-id", "20260904T020000Z"]) == 1
+
+    assert launched == []
+    assert str(error) in caplog.text
 
 
 def test_cmd_run_pipeline_never_calls_execute_run(
