@@ -4,7 +4,6 @@ for a failing one and verify that worker's result.
 Split out of `tick.py` (issue 060).
 """
 
-import subprocess
 from datetime import datetime
 from functools import partial
 from pathlib import Path
@@ -33,15 +32,14 @@ from herdr_routines.config import (
 from herdr_routines.dispatch_common import (
     Occurrence,
     _fallback_note,
-    _find_existing_worktree,
     _pr_worker_is_live,
+    _prepare_worktree,
     _quota_verdict,
     _run_fix_worker,
     _VerifyWorker,
     _WorkerFailed,
     _WorkerResult,
     _WorkerSettled,
-    _worktree_reuse_check,
     quota_note,
 )
 from herdr_routines.endings import (
@@ -476,10 +474,9 @@ def _dispatch_fix_worker(
     thread_bodies: str,
     verify_worker: _VerifyWorker | None = None,
 ) -> _WorkerResult:
-    """Dispatch a single fix worker for a PR. Uses git worktree add to checkout
-    the PR head branch directly (review finding B), not build_branch_name which
-    creates a new auto/* branch that the agent would push to instead of the PR
-    branch."""
+    """Dispatch a single fix worker for a PR, in a worktree on the PR head branch itself
+    (review finding B), not on build_branch_name's: that creates a new auto/* branch,
+    which the agent would push to instead of the PR branch."""
     from herdr_routines.runner import (
         substitute_prompt,
     )
@@ -488,26 +485,11 @@ def _dispatch_fix_worker(
     pr_run_id = f"{run_id}-pr{pr.number}"
     report_path = default_reports_dir() / f"auto-fix-{run_id}-pr{pr.number}.md"
 
-    # Ensure repo checkout before any worktree creation
-    try:
-        ensure_repo(job)
-    except CheckoutBusy:
-        # Contention, not a failed run (issue 079): let the dispatch turn it into a
-        # `skipped`/`checkout_busy` record under the occurrence's trigger.
-        raise
-    except (RuntimeError, OSError) as e:
-        return _WorkerFailed(
-            reason=(
-                "clone_failed"
-                if not (job.repo / ".git").exists()
-                else "repo_sync_failed"
-            ),
-            error=str(e),
-        )
+    wt_path = _prepare_worktree(job, branch=pr.head_ref, name=f"autofix-pr{pr.number}")
+    if isinstance(wt_path, _WorkerFailed):
+        return wt_path
 
-    # Create report dir
     try:
-        report_path.parent.mkdir(parents=True, exist_ok=True)
         # A run served again has the same run_id: a report here is an earlier pass's. The
         # last one is kept for a person to read, until `prune` deletes it by age.
         if report_path.exists():
@@ -527,59 +509,6 @@ def _dispatch_fix_worker(
     prompt_text = substitute_prompt(
         prompt_text, report_path=report_path, job_name=job.name, run_id=pr_run_id
     )
-
-    # Reuse an existing checkout of the PR's head branch instead of forcing a second
-    # `worktree add` on it (issue 036), which git refuses whenever the orchestrator's
-    # retained worktree (or a prior autofix attempt's) already holds that branch.
-    existing_wt = _find_existing_worktree(job.repo, pr.head_ref)
-    if existing_wt is not None:
-        ok, detail = _worktree_reuse_check(existing_wt)
-        if not ok:
-            return _WorkerFailed(
-                reason="worktree_reuse_not_clean",
-                error=f"existing worktree {existing_wt} for {pr.head_ref}: {detail}",
-                worktree_path=str(existing_wt),
-            )
-        wt_path = existing_wt
-    else:
-        # Create worktree pinned to PR head branch (review finding B)
-        wt_path = Path(job.repo) / ".worktrees" / f"autofix-pr{pr.number}"
-        try:
-            # Remove stale worktree if it exists from a prior attempt
-            subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    str(job.repo),
-                    "worktree",
-                    "remove",
-                    "--force",
-                    str(wt_path),
-                ],
-                capture_output=True,
-                text=True,
-                timeout=15,
-                check=False,
-            )
-            proc = subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    str(job.repo),
-                    "worktree",
-                    "add",
-                    str(wt_path),
-                    pr.head_ref,
-                ],
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=False,
-            )
-            if proc.returncode != 0:
-                raise RuntimeError(f"git worktree add failed: {proc.stderr.strip()}")
-        except Exception as e:  # noqa: BLE001  # noqa: BLE001 — any worktree failure marks the PR failed
-            return _WorkerFailed(reason="worktree_creation_failed", error=str(e))
 
     # Start agent in the worktree (review finding B)
     return _run_fix_worker(
