@@ -357,6 +357,33 @@ considered met). One-liner index; full detail in the issue file.
 - **Launcher flags nobody passes** — kept for one deploy after 123, because the launcher can be a day
   newer than the tick. →
   [`127`](docs/process/issues/127-launcher-still-accepts-unread-flags.md)
+- **A PR or review worker that gets the tick killed** — it uses up no attempt, so its target is
+  started again without end. →
+  [`128`](docs/process/issues/128-killed-tick-costs-a-pr-or-review-no-attempt.md)
+- **A base gate that keeps showing a quota marker** — it gets a worker about once an hour for good. →
+  [`129`](docs/process/issues/129-base-gate-quota-wall-loop.md)
+- **Attempts of a re-pointed event job** — they are counted by an id without the repository. →
+  [`130`](docs/process/issues/130-event-attempts-do-not-name-the-repository.md)
+- **The tree and report of an event worker** — two jobs can share a tree, and a second pass can be
+  credited with the first one's report. →
+  [`131`](docs/process/issues/131-event-workers-share-a-tree-or-a-report.md)
+- **A busy checkout and an event job** — every poll writes a row. →
+  [`132`](docs/process/issues/132-busy-checkout-row-on-every-event-poll.md)
+- **The run limit and an agent's waits** — it leaves some out, so a slow run can be called stale. →
+  [`133`](docs/process/issues/133-run-limit-misses-waits-of-an-agent-run.md)
+- **A fallback that was not started** — a gated or audit row does not say why. →
+  [`134`](docs/process/issues/134-row-does-not-say-why-no-fallback-ran.md)
+- **A cron that never fires** — `validate` accepts it, then `status` fails for every job. →
+  [`135`](docs/process/issues/135-cron-that-never-fires-breaks-status.md)
+- **`match.author` in the wrong letter case** — it never matches, and nothing says so. →
+  [`136`](docs/process/issues/136-match-author-in-the-wrong-case-never-matches.md)
+- **`run <pipeline> --run-id`** — it says it resumes the run, but starts again. →
+  [`137`](docs/process/issues/137-manual-pipeline-run-id-does-not-resume.md)
+- **The weekly cleanup and `HERDR_PLUGIN_STATE_DIR`** — the script ignores the variable. →
+  [`138`](docs/process/issues/138-weekly-gc-ignores-the-state-variable.md)
+- **The daily wait after quota walls** — walls of separate outages add up, and a nightly job can skip
+  a night. →
+  [`139`](docs/process/issues/139-daily-quota-wait-starts-too-easily.md)
 
 ## Later
 

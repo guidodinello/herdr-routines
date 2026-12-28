@@ -1133,7 +1133,7 @@ def test_run_watchdog_resumes_a_stalled_run_once(
     assert _argv_value(argv, "--state-json") == str(fx.state_path)
     assert "--resume" in argv
     assert _argv_value(argv, "--deadline-epoch") == str(fx.new_deadline)
-    # Nothing in the launcher reads these any more (issue 123).
+    # Left from the orchestrator agent: no caller passes these (issue 123).
     assert not {
         "--agent-name",
         "--agent-kind",
