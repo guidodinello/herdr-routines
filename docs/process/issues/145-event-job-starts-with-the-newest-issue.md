@@ -10,8 +10,8 @@ gate: "A person opens it: found while building or reviewing issue 121, not sched
 ## Description
 
 A job with `query: issues:opened` gets the open issues newest first (`open_issues` in `github.py`), and
-the event flow keeps that order. A poll starts at most `max_workers_per_tick` workers, 1 by default in
-an event job. While new issues keep arriving faster than workers are started, an older one is never
+the event flow keeps that order. A poll starts at most `max_workers_per_tick` workers (3 by default, 1
+in the example event job). While new issues keep arriving faster than workers are started, an older one is never
 reached.
 
 ## Design
