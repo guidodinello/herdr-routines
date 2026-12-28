@@ -1412,6 +1412,7 @@ def test_tick_runs_a_cron_on_its_last_date(
 @pytest.mark.parametrize(
     "cron",
     [
+        pytest.param("0 0 1 1 * 0 1970", id="the-first-date-a-year-can-name"),
         pytest.param("0 0 1 1 * 0 2020", id="its-year-has-passed"),
         pytest.param("0 0 29 2 *", id="leap-day"),
         pytest.param("0 0 29 2 1#5", id="leap-day-on-a-monday"),

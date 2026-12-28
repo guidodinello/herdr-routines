@@ -57,9 +57,10 @@ GATE_SLOP_MS = 60_000
 # for the leap day only ("0 0 29 2 *") can be years away, and some have no fire left at all.
 NEXT_FIRE_HORIZON = timedelta(days=366)
 
-# Where `ever_fires` looks: croniter's year field runs from 1970 to 2099. Both are fixed, so
-# that the answer for a cron never changes with the day it is asked.
-_YEAR_FIELD_START = datetime(1970, 1, 1, tzinfo=UTC)
+# Where `ever_fires` looks: croniter's year field runs from 1970 to 2099, and it searches
+# strictly after its start. Both are fixed, so that the answer for a cron never changes with
+# the day it is asked.
+_YEAR_FIELD_START = datetime(1969, 12, 31, tzinfo=UTC)
 _YEAR_FIELD_SPAN = 130
 
 
@@ -122,8 +123,9 @@ def _occurrences_after(cron: str, tz_name: str, after: datetime) -> Iterator[dat
     at a set time runs at the first of the two only, and one whose minute or hour field starts
     with `*` runs at both. The rule looks at the occurrence alone, not at what else was asked
     for in the same call: a tick asks again every few minutes (issue 116). croniter itself
-    leaves out the second pass for a wildcard cron tied to that one date: in Europe/Madrid
-    `*/5 2 25 10 *` gives 12 runs in 2026, and `*/5 2 * * *` gives 24 that day."""
+    leaves out the second pass for some wildcard crons limited to certain dates: in
+    Europe/Madrid `*/5 2 25 10 *` gives 12 runs in 2026, and `*/5 2 * * *` gives 24 that
+    day."""
     it = croniter(cron, after.astimezone(ZoneInfo(tz_name)))
     # The fields as written, with `@hourly` and the like spelled out.
     minute, hour = it.expressions[:2]
