@@ -40,9 +40,14 @@ from herdr_routines.history import (
     HistoryExtra,
     HistoryRecord,
     append,
+    default_reports_dir,
     read_job,
 )
 from herdr_routines.reasons import Reason, ReasonText
+from herdr_routines.repos import (
+    CheckoutBusy,
+    ensure_repo,
+)
 
 log = get_logger(__name__)
 
@@ -222,9 +227,11 @@ def quota_wait_summary(job_name: str, until: datetime) -> str:
     return f"{job_name}: skipped ({QUOTA_WAIT_REASON} until {until.isoformat()})"
 
 
-def _add_worktree(repo: Path, wt_path: Path, base: str) -> None:
-    """Force-remove then add a detached worktree at `base`. Raises RuntimeError when
-    `git worktree add` fails."""
+def _add_worktree(
+    repo: Path, wt_path: Path, base: str, *, branch: str | None = None
+) -> None:
+    """Force-remove then add a worktree on `branch`, or a detached one at `base` without
+    a branch. Raises RuntimeError when `git worktree add` fails."""
     subprocess.run(
         ["git", "-C", str(repo), "worktree", "remove", "--force", str(wt_path)],
         capture_output=True,
@@ -232,8 +239,13 @@ def _add_worktree(repo: Path, wt_path: Path, base: str) -> None:
         timeout=15,
         check=False,
     )
+    target = (
+        ["--detach", "--", str(wt_path), base]
+        if branch is None
+        else ["--", str(wt_path), branch]
+    )
     proc = subprocess.run(
-        ["git", "-C", str(repo), "worktree", "add", "--detach", str(wt_path), base],
+        ["git", "-C", str(repo), "worktree", "add", *target],
         capture_output=True,
         text=True,
         timeout=30,
@@ -305,6 +317,60 @@ def _worktree_reuse_check(wt_path: Path) -> tuple[bool, str]:
     it has no uncommitted changes — an in-progress edit there (e.g. a still-running
     orchestrator) must not be clobbered by a fix worker starting concurrently."""
     return verify.worktree_status(wt_path)
+
+
+def _prepare_worktree(
+    job: Job, *, branch: str | None, name: str
+) -> Path | _WorkerFailed:
+    """The worktree a PR or event fix worker starts in, or why there is none. `name` is
+    the directory of a new tree under `.worktrees`.
+
+    A worktree that already has `branch` is reused, because git refuses a second one
+    (issue 036), and refused when it has uncommitted changes (issue 070). Without a branch
+    the tree is a detached checkout of the base, made again on every attempt whatever the
+    last worker left there: no person works in it, and a refusal would block the event
+    until one cleans up (issue 119). `name` does not say which job, so two jobs on one
+    clone that take the same event share the tree."""
+    try:
+        ensure_repo(job)
+    except CheckoutBusy:
+        # Contention, not a failed run (issue 079): let the dispatch turn it into a
+        # `skipped`/`checkout_busy` record under the occurrence's trigger.
+        raise
+    except (RuntimeError, OSError) as e:
+        return _WorkerFailed(
+            reason=(
+                "clone_failed"
+                if not (job.repo / ".git").exists()
+                else "repo_sync_failed"
+            ),
+            error=str(e),
+        )
+
+    try:
+        default_reports_dir().mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        return _WorkerFailed(reason="report_dir_creation_failed", error=str(e))
+
+    # `is not None`: an empty branch name must fail, never become a checkout of the base.
+    if branch is not None:
+        existing = _find_existing_worktree(job.repo, branch)
+        if existing is not None:
+            ok, detail = _worktree_reuse_check(existing)
+            if ok:
+                return existing
+            return _WorkerFailed(
+                reason="worktree_reuse_not_clean",
+                error=f"existing worktree {existing} for {branch}: {detail}",
+                worktree_path=str(existing),
+            )
+
+    wt_path = job.repo / ".worktrees" / name
+    try:
+        _add_worktree(job.repo, wt_path, job.base, branch=branch)
+    except Exception as e:  # noqa: BLE001 — any worktree failure fails the worker
+        return _WorkerFailed(reason="worktree_creation_failed", error=str(e))
+    return wt_path
 
 
 def _cleanup_worktree(repo: Path, wt_path: Path) -> None:

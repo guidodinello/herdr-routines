@@ -1904,6 +1904,41 @@ def test_event_worker_dirty_worktree_reported(
     assert len(client.tab_creates) == 1
 
 
+class _LeftoverSeeingClient(_DirtyWorktreeClient):
+    """Records whether each worker starts among the edits an earlier one left."""
+
+    def __init__(self, repo: Path, worktree: Path) -> None:
+        super().__init__(repo, fails=True)
+        self.worktree = worktree
+        self.found_leftovers: list[bool] = []
+
+    def agent_prompt_wait_with_watchdog(self, **kwargs: Any) -> str:
+        assert self.worktree.is_dir()
+        self.found_leftovers.append((self.worktree / "leftover.txt").exists())
+        return super().agent_prompt_wait_with_watchdog(**kwargs)
+
+
+def test_an_event_without_a_branch_gets_a_new_worktree_on_every_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issue 119: the edits a failed worker left in it do not block the event."""
+    repo = _init_repo(tmp_path)
+    job = _issue_job(repo)
+    gh = ScriptedIssueGh([])
+    client = _LeftoverSeeingClient(repo, repo / ".worktrees" / "event-evt-issue-9")
+    history_path, tick = _gated_ticks(job, tmp_path, monkeypatch, gh, client)
+    tick(1)  # adopts the open issues as the baseline
+    gh.issues = _issues(9)
+
+    tick(2)
+    tick(3)
+
+    assert client.found_leftovers == [False, False]
+    attempts = _gate_attempt_records(history_path, job.name)
+    assert [_extra(r)["attempt"] for r in attempts] == [0, 1]
+    assert _refusals(history_path, job) == []
+
+
 def test_verify_event_worker_rejects_unmapped_query(tmp_path: Path) -> None:
     """Issue 078 review: an unmapped query is a programming error, never a silent
     fallback to the PR gates (which would fail an issue-shaped event on a missing
