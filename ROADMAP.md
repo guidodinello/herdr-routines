@@ -381,6 +381,9 @@ considered met). One-liner index; full detail in the issue file.
   [`137`](docs/process/issues/137-manual-pipeline-run-id-does-not-resume.md)
 - **The weekly cleanup and `HERDR_PLUGIN_STATE_DIR`** — the script ignores the variable. →
   [`138`](docs/process/issues/138-weekly-gc-ignores-the-state-variable.md)
+- **The daily wait after quota walls** — walls of separate outages add up, and a nightly job can skip
+  a night. →
+  [`139`](docs/process/issues/139-daily-quota-wait-starts-too-easily.md)
 
 ## Later
 
