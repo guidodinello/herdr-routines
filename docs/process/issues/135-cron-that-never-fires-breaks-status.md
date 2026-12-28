@@ -1,10 +1,9 @@
 ---
 id: "135"
 title: "A cron that never fires passes `validate` and breaks `status` for every job"
-status: blocked
+status: done
 priority: medium
 area: config
-gate: "A person opens it: found while building or reviewing issues 116 to 125, not scheduled yet"
 ---
 
 ## Description
@@ -19,15 +18,31 @@ No job is like that, so it only needs a line next to the rule.
 
 ## Design
 
-The loader refuses a cron with no occurrence, and names the job and the cron. `next_fire` returns None if
-one still gets there.
+`validate` reports a cron with no occurrence as an error that names the job and the cron, for `cron:` and
+for `trigger.cron`. The loader does not refuse it, because one refused file stops the whole tick.
+
+`schedule._occurrences_after` ends when no date is left, where croniter raises. So such a job is never
+due, `next_fire` returns None for it, and the other jobs go on.
+
+`schedule.ever_fires` searches the years of croniter's year field, 1970 to 2099, from a fixed start. The
+answer for a cron does not change with the day it is asked.
+
+A deploy onto a machine with such a job file is rolled back: self-update runs the new `validate`, which
+fails, returns to the old commit, and sends the output in a notification.
 
 ## Acceptance
 
-- `validate` reports the job, and the other jobs of the folder still load.
-- `status` and `scheduled` list the other jobs.
+- `validate` exits 1 with one line that names the job and the cron, for `cron:`, `trigger.cron`, a
+  disabled job and a gated event job.
+- `status` and `scheduled` list every job: this one as "not due" and as "never (within 1y)".
+- The tick runs the other jobs, and writes no row and sends no notification for this one.
+- A cron on its last date still runs on that date.
+- A cron whose year has passed is still accepted, and `status` and `scheduled` show it.
 - `0 0 29 2 *` is still accepted.
 
 ## Log
 
 - **2026-12-28**: found by the coder of issue 116. Reproduced with `validate`, `scheduled` and `status` on two scratch job files.
+- **2026-12-28**: done. `validate` reports the cron instead of the loader refusing it: the tick runs no job
+  when any job file has a load error, a recorded decision (`docs/pipeline/runs/20260831T012350Z/spec.md`),
+  so a refusal would have stopped every job of the machine. The tick no longer notifies about such a job.

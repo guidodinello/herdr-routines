@@ -21,7 +21,7 @@ from herdr_routines import cli, tick
 from herdr_routines.cli import default_log_path
 from herdr_routines.config import Job
 from herdr_routines.github import GitHubError
-from herdr_routines.history import HistoryRecord, append, rolled_path
+from herdr_routines.history import HistoryRecord, append, read_job, rolled_path
 from herdr_routines.repos import CheckoutBusy
 from herdr_routines.runner import (
     RunOutcome,
@@ -1236,3 +1236,199 @@ def test_review_scan_shows_a_target_that_waits_a_day_after_eight_quota_walls(
     out = capsys.readouterr().out
     assert "acme/alpha#1  select_mode=author  disposition=quota_wait" in out
     assert "acme/alpha#2  select_mode=author  disposition=would_dispatch" in out
+
+
+# -- a cron that never fires (issue 135) --------------------------------------------------
+
+NEVER = "0 0 30 2 *"
+
+
+class _RecordingClient(_NoLiveAgentsClient):
+    def __init__(self) -> None:
+        self.notifications: list[tuple[str, str | None]] = []
+
+    def notification_show(self, title, *, body=None, sound="none"):
+        self.notifications.append((title, body))
+
+
+def _cron_jobs_d(tmp_path: Path, jobs: dict[str, str]) -> Path:
+    """A jobs.d/ with one valid routine per name, given the YAML that holds its cron."""
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    files = {
+        f"{name}.yaml": (
+            f"name: {name}\n"
+            f"repo: {repo}\n"
+            "timezone: UTC\n"
+            "prompt: Write findings to $ROUTINE_REPORT.\n"
+            f"{schedule}\n"
+        )
+        for name, schedule in jobs.items()
+    }
+    # A real tick would clean the real /tmp.
+    files["defaults.yaml"] = "tmp_hygiene: {enabled: false}\n"
+    return _make_jobs_d(tmp_path, files)
+
+
+def _tick_at(
+    now: datetime, config_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[int, _RecordingClient]:
+    """The exit code of `tick` at `now`, and the client that got its notifications. Every
+    agent run ends as done."""
+
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    client = _RecordingClient()
+    monkeypatch.setattr(cli, "datetime", _Clock)
+    monkeypatch.setattr(cli, "HerdrClient", lambda: client)
+    patch_dispatch(monkeypatch, "ensure_repo", lambda job: job.repo)
+    patch_dispatch(
+        monkeypatch,
+        "execute_run",
+        lambda job, client, *, run_id, **_: RunOutcome(state="done", run_id=run_id),
+    )
+    return cli.main(["--config", str(config_path), "tick"]), client
+
+
+@pytest.mark.parametrize(
+    ("cron", "schedule"),
+    [
+        pytest.param(NEVER, f"cron: '{NEVER}'", id="cron"),
+        pytest.param(NEVER, f"trigger: {{cron: '{NEVER}'}}", id="trigger-cron"),
+        # The first Monday of a month is never its 15th.
+        pytest.param("0 0 15 * 1#1", "cron: '0 0 15 * 1#1'", id="day-and-nth-weekday"),
+        pytest.param(NEVER, f"cron: '{NEVER}'\nenabled: false", id="disabled"),
+        pytest.param(
+            NEVER,
+            f"cron: '{NEVER}'\n"
+            "kind: gated\n"
+            "checks:\n"
+            "  - github_event:\n"
+            "      query: prs:labels\n"
+            "      repo: owner/repo\n"
+            "      match: {label: ready-for-agent}",
+            id="gated-event-job",
+        ),
+    ],
+)
+def test_validate_reports_a_cron_that_never_fires(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], cron: str, schedule: str
+) -> None:
+    jobs_dir = _cron_jobs_d(tmp_path, {"good": "cron: '0 3 * * *'", "never": schedule})
+
+    assert cli.main(_validate_argv(jobs_dir, tmp_path)) == 1
+
+    err = capsys.readouterr().err
+    about_the_cron = [line for line in err.splitlines() if cron in line]
+    assert about_the_cron == [
+        f"error: never: cron '{cron}' never fires: no date matches it"
+    ]
+    assert "good" not in err
+
+
+@pytest.mark.parametrize("cron", [NEVER, "0 0 1 1 * 0 2020"])
+def test_status_and_scheduled_list_every_job_next_to_a_cron_with_no_date_left(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], cron: str
+) -> None:
+    config = str(
+        _cron_jobs_d(
+            tmp_path, {"good": "cron: '0 3 * * *'", "never": f"cron: '{cron}'"}
+        )
+    )
+
+    assert cli.main(["--config", config, "status"]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "good: last=never run; not due",
+        "never: last=never run; not due",
+    ]
+
+    assert cli.main(["--config", config, "scheduled"]) == 0
+    good, never = capsys.readouterr().out.splitlines()[-2:]
+    assert "0 3 * * *" in good
+    assert "never (within 1y)" not in good
+    assert cron in never
+    assert "never (within 1y)" in never
+
+    assert cli.main(["--config", config, "scheduled", "--json"]) == 0
+    fires = {
+        row["name"]: row["next_fire"] for row in json.loads(capsys.readouterr().out)
+    }
+    assert fires.keys() == {"good", "never"}
+    assert fires["good"] is not None
+    assert fires["never"] is None
+
+
+def test_tick_runs_the_other_jobs_next_to_a_cron_that_never_fires(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = datetime(2026, 10, 20, 3, 1, tzinfo=UTC)
+    config = _cron_jobs_d(
+        tmp_path, {"good": "cron: '0 3 * * *'", "never": f"cron: '{NEVER}'"}
+    )
+    history = tmp_path / "state" / "history.jsonl"
+    for job in ("good", "never"):
+        append(
+            history,
+            HistoryRecord(ts=now - timedelta(hours=1), job=job, state="registered"),
+        )
+
+    code, client = _tick_at(now, config, monkeypatch)
+
+    assert [r.state for r in read_job(history, "good")] == [
+        "registered",
+        "running",
+        "done",
+    ]
+    assert [r.state for r in read_job(history, "never")] == ["registered"]
+    assert [n for n in client.notifications if "never" in f"{n[0]} {n[1]}"] == []
+    assert code == 0
+
+
+def test_tick_runs_a_cron_on_its_last_date(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The tick looks one occurrence past the one that is due, and here there is none."""
+    now = datetime(2027, 1, 1, 0, 1, tzinfo=UTC)
+    config = _cron_jobs_d(tmp_path, {"last": "cron: '0 0 1 1 * 0 2027'"})
+    history = tmp_path / "state" / "history.jsonl"
+    append(
+        history,
+        HistoryRecord(ts=now - timedelta(days=1), job="last", state="registered"),
+    )
+
+    code, _ = _tick_at(now, config, monkeypatch)
+
+    assert [r.state for r in read_job(history, "last")] == [
+        "registered",
+        "running",
+        "done",
+    ]
+    assert code == 0
+
+
+@pytest.mark.parametrize(
+    "cron",
+    [
+        pytest.param("0 0 1 1 * 0 2020", id="its-year-has-passed"),
+        pytest.param("0 0 29 2 *", id="leap-day"),
+        pytest.param("0 0 29 2 1#5", id="leap-day-on-a-monday"),
+        # croniter reads two day fields as "or": this one fires on Mondays in February.
+        pytest.param("0 0 30 2 1", id="no-such-date-or-a-monday"),
+        pytest.param("0 0 1 1 * 0 2090", id="further-than-croniter-looks"),
+    ],
+)
+def test_a_cron_that_fires_in_some_year_is_accepted(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], cron: str
+) -> None:
+    """No date is asserted: whether the next one is within a year depends on today."""
+    config = _cron_jobs_d(tmp_path, {"rare": f"cron: '{cron}'"})
+
+    assert cli.main(_validate_argv(config, tmp_path)) == 0
+    assert "ok: 1 job(s) valid" in capsys.readouterr().out
+    assert cli.main(["--config", str(config), "status"]) == 0
+    assert capsys.readouterr().out == "rare: last=never run; not due\n"
+    assert cli.main(["--config", str(config), "scheduled"]) == 0
+    assert cron in capsys.readouterr().out

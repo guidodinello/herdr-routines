@@ -230,9 +230,9 @@ Notes on the schema:
   feature is one-tap approval from the phone. A run that blocks at 03:00 is answerable from bed
   without granting a scheduled agent blanket permissions. That is the v2 direction for `blocked`,
   not `--dangerously-skip-permissions`.
-- `validate` subcommand checks the whole file: unknown keys rejected, cron parseable, `repo` is
-  a git repository (for `workspace: worktree` jobs — `herdr worktree create --cwd <repo>`
-  creates a *new* linked worktree elsewhere from it, so `repo` itself does not need to already
+- `validate` subcommand checks the whole file: unknown keys rejected, cron parseable and able
+  to fire, `repo` is a git repository (for `workspace: worktree` jobs — `herdr worktree create
+  --cwd <repo>` creates a *new* linked worktree elsewhere from it, so `repo` itself does not need to already
   be one; a plain clone works exactly like an already-linked worktree here), `agent_kind` is in
   the kind list, names unique. It also emits soft warnings (exit code unchanged) when an
   *enabled* job's prompt never mentions `$ROUTINE_REPORT` — empty prompts get a distinct
