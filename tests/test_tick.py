@@ -3082,6 +3082,7 @@ def test_dispatch_reuses_existing_worktree(
         client=client,  # type: ignore[arg-type]
         failing_checks="",
         thread_bodies="",
+        starting=lambda _tree: None,
     )
 
     assert isinstance(outcome, _WorkerSettled)
@@ -3731,6 +3732,7 @@ def test_pipeline_workers_capture_tail_before_close(
         client=client,  # type: ignore[arg-type]
         failing_checks="",
         thread_bodies="",
+        starting=lambda _tree: None,
     )
 
     assert isinstance(outcome, _WorkerSettled)

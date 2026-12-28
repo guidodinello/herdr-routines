@@ -32,7 +32,7 @@ from herdr_routines.github import (
     PullRequest,
     TrustedAuthors,
 )
-from herdr_routines.history import read_job
+from herdr_routines.history import HistoryRecord, read_job
 from herdr_routines.reasons import (
     failed_to_launch,
     uses_fix_attempt,
@@ -284,7 +284,7 @@ def launch_queue[T](
     has a limit of its own. After one the target waits `LAUNCH_WAIT`. After `LAUNCH_LIMIT`
     in a row it is stopped. The count begins again with a row that says an agent started on
     the target, or may have, and with a gap of more than `LAUNCH_MEMORY` before the limit.
-    A PR's worker that is killed with the tick writes no such row (issue 128).
+    The `running` row of a worker that was killed with the tick is such a row.
 
     A run a person asked for (`on_demand`) holds nothing back, and the stopped targets are
     its `first`: only such a run tries them, and it is how a repair is tested."""
@@ -343,8 +343,7 @@ def quota_queue[T](
     since: for a wall, any turn that did not end on one; for a failed launch, one that was no
     failed launch either, or targets that never start would take turns at the front. A later
     row of the target itself clears its failed launch at once, but not its wall: its
-    `running` row, or its result. The PR flow writes no `running` row for a PR (issue 128),
-    so a PR's worker that is killed with the tick clears nothing.
+    `running` row, or its result.
 
     A wall is a text match on the agent's screen and costs no attempt (issue 105), so one
     more rule bounds a target that keeps matching. With `QUOTA_WALLS_IN_A_ROW` walls in a
@@ -403,21 +402,64 @@ def quota_queue[T](
     return ready, waiting
 
 
+def _attempt_rows(
+    history_path: Path,
+    job_name: str,
+    *,
+    field: Literal["pr_number", "event_id", "target_key"],
+    target: object,
+) -> list[HistoryRecord]:
+    """The rows that are the attempts of one PR, event or review target: `target` is what
+    the history field `field` holds for it.
+
+    A worker's `running` row counts until the worker's result, a row of the same run, takes
+    its place. One that never got a result was killed or raised, and stays counted:
+    otherwise a target whose worker kills the tick is started without end (issues 125,
+    128)."""
+    uses_attempt = uses_review_attempt if field == "target_key" else uses_fix_attempt
+    rows: list[HistoryRecord] = []
+    for r in read_job(history_path, job_name):
+        extra = r.extra or {}
+        if extra.get(field) != target:
+            continue
+        if r.state == "running":
+            rows.append(r)
+            continue
+        # Asked before the state: a review's own `interrupted_unknown` is a result, while
+        # the one that ends a killed event run only copies the event.
+        spent = uses_attempt(r.state, extra.get("reason"))
+        if not spent and r.state not in ("done", "failed"):
+            continue
+        if rows and rows[-1].state == "running" and rows[-1].run_id == r.run_id:
+            rows.pop()
+        if spent:
+            rows.append(r)
+    return rows
+
+
+def reported_spent(
+    history_path: Path, job_name: str, *, field: Literal["pr_number", "target_key"]
+) -> set[object]:
+    """The targets already reported as out of attempts. Rows without a run_id predate that
+    report (issue 105) and were never announced. A worker since makes the next one news:
+    launches that no longer count (issue 121) had spent the PR."""
+    reported: set[object] = set()
+    for r in read_job(history_path, job_name):
+        extra = r.extra or {}
+        if extra.get("reason") == "max_attempts_exceeded" and r.run_id is not None:
+            reported.add(extra.get(field))
+        elif r.state in ("done", "failed", "running"):
+            reported.discard(extra.get(field))
+    return reported
+
+
 def attempt_count_for_pr(history_path: Path, job_name: str, pr_number: int) -> int:
-    """Count prior fix-attempt records for this job+pr_number that were real
-    attempts (done or failed — not skipped). Skipped/max_attempts_exceeded
-    records the tick itself appends must not count toward the budget, or a
-    fixed-then-broken PR is permanently abandoned (review finding F)."""
-    records = read_job(history_path, job_name)
-    count = 0
-    for r in records:
-        if (
-            r.extra
-            and r.extra.get("pr_number") == pr_number
-            and uses_fix_attempt(r.state, r.extra.get("reason"))
-        ):
-            count += 1
-    return count
+    """How many of its fix attempts this PR has used up. The skipped and
+    max_attempts_exceeded records the tick itself appends must not count toward the budget,
+    or a fixed-then-broken PR is permanently abandoned (review finding F)."""
+    return len(
+        _attempt_rows(history_path, job_name, field="pr_number", target=pr_number)
+    )
 
 
 def build_fix_prompt(
@@ -542,21 +584,28 @@ def build_review_agent_name(job_name: str, target_key: str, run_id: str) -> str:
     return f"{prefix}-{tail}"
 
 
+def _review_attempts(
+    history_path: Path, job_name: str, target_key: str
+) -> list[HistoryRecord]:
+    return _attempt_rows(history_path, job_name, field="target_key", target=target_key)
+
+
 def attempt_count_for_target(history_path: Path, job_name: str, target_key: str) -> int:
-    """Count prior review attempts for this job+target_key: ``done`` records, plus failed
-    ones whose agent actually ran (`reasons.uses_review_attempt`) and runs that ended
-    ``interrupted_unknown``. Sibling of ``attempt_count_for_pr``, keyed on the full
-    ``owner/repo#N`` so ``#7`` in one repo is independent of ``#7`` in another. Skips and
-    pre-agent infra failures must not consume budget — with the default budget of 1, a
-    transient failure would otherwise exclude the PR forever."""
-    records = read_job(history_path, job_name)
-    count = 0
-    for r in records:
-        if not r.extra or r.extra.get("target_key") != target_key:
-            continue
-        if uses_review_attempt(r.state, r.extra.get("reason")):
-            count += 1
-    return count
+    """How many of its attempts this review target has used up: ``done`` records, failed
+    ones whose agent actually ran (`reasons.uses_review_attempt`), runs that ended
+    ``interrupted_unknown``, and workers that never got a result. Sibling of
+    ``attempt_count_for_pr``, keyed on the full ``owner/repo#N`` so ``#7`` in one repo is
+    independent of ``#7`` in another. Skips and pre-agent infra failures must not consume
+    budget — with the default budget of 1, a transient failure would otherwise exclude the
+    PR forever."""
+    return len(_review_attempts(history_path, job_name, target_key))
+
+
+def last_review_was_killed(history_path: Path, job_name: str, target_key: str) -> bool:
+    """Whether the target's last attempt never got a result, so that no message named it:
+    its run was killed, or raised."""
+    attempts = _review_attempts(history_path, job_name, target_key)
+    return bool(attempts) and attempts[-1].state == "running"
 
 
 # ---------------------------------------------------------------------------
@@ -1118,31 +1167,10 @@ def event_title(
 
 
 def attempt_count_for_event(history_path: Path, job_name: str, event_id: str) -> int:
-    """Prior real fix-attempt count for one `event_id` (issue 014 retry budget keyed
-    per event, mirroring the pr-number key of pr-target mode). A skip does not count, same
-    rule as attempt_count_for_pr.
-
-    A worker's `running` row counts until the worker's result, a `done` or `failed` row of
-    the same run, takes its place. One that never got a result was killed or raised, and
-    stays counted: otherwise an event whose worker kills the tick is started without end
-    (issue 125)."""
-    count = 0
-    # The run of the event's last started worker, while it has no result.
-    started: str | None = None
-    for r in read_job(history_path, job_name):
-        extra = r.extra or {}
-        if extra.get("event_id") != event_id:
-            continue
-        if r.state == "running":
-            count += 1
-            started = r.run_id
-        elif r.state in ("done", "failed"):
-            if started is not None and r.run_id == started:
-                count -= 1
-                started = None
-            if uses_fix_attempt(r.state, extra.get("reason")):
-                count += 1
-    return count
+    """How many of its fix attempts one `event_id` has used up (issue 014 retry budget
+    keyed per event, mirroring the pr-number key of pr-target mode). A skip does not count,
+    same rule as attempt_count_for_pr."""
+    return len(_attempt_rows(history_path, job_name, field="event_id", target=event_id))
 
 
 def build_event_fix_prompt(

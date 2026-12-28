@@ -14,7 +14,9 @@ from herdr_routines.auto_fix import (
     attempt_count_for_target,
     build_review_agent_name,
     build_review_agent_prefix,
+    last_review_was_killed,
     quota_queue,
+    reported_spent,
     review_target_hash,
 )
 from herdr_routines.config import Job, default_repos_dir
@@ -149,6 +151,11 @@ def _run_routine_targets(
             facts=_occurrence_extra(occ),
         )
     _append_running(job, history_path, occ, now=now)
+    # Before the workers: one of them may kill this run too.
+    _tell_of_killed_reviews(
+        run,
+        [cand for cand, why in selected.rows if why == "max_attempts_exceeded"],
+    )
 
     # Pre-dispatch rows come from the selector; post-dispatch dispositions are appended below.
     rows: list[tuple[Candidate, str]] = list(selected.rows)
@@ -258,6 +265,33 @@ def _run_routine_targets(
         notice=notice,
         summary=summary,
     )
+
+
+def _tell_of_killed_reviews(run: Run, spent: list[Candidate]) -> None:
+    """Report, once, each target out of attempts whose last worker never got a result
+    (issue 128). No other one is news: a reviewed PR is out of attempts too, and the run of
+    a review that failed told of it."""
+    job, history_path = run.job, run.history_path
+    reported = reported_spent(history_path, job.name, field="target_key")
+    for cand in spent:
+        if cand.target_key in reported or not last_review_was_killed(
+            history_path, job.name, cand.target_key
+        ):
+            continue
+        attempt = attempt_count_for_target(history_path, job.name, cand.target_key)
+        run.progress(
+            PrRef(cand.number, repo=cand.repo, target_key=cand.target_key),
+            "skipped",
+            "max_attempts_exceeded",
+            facts=HistoryExtra(attempt=attempt, target="pr"),
+            notice=Notice(
+                headline=f"review of {cand.target_key} given up",
+                body=f"the run died while its worker was on this PR (attempt {attempt} of "
+                f"{job.max_attempts_per_target}). Look at the PR first: the review may "
+                "already be posted. To have it reviewed again, raise "
+                "max_attempts_per_target in the job file",
+            ),
+        )
 
 
 def _live_review_agent_exists(

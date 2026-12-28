@@ -11,6 +11,7 @@ reusing the fakes of `test_review_scan` and `test_audit_dispatch`.
 
 import json
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -1954,4 +1955,210 @@ def test_two_reviews_that_never_start_do_not_starve_a_healthy_one(
         ("failed", "acme/widgets#1"),
         ("failed", "acme/widgets#2"),
         ("done", "acme/widgets#3"),
+    ]
+
+
+# -- issue 128: a review that is killed with the tick uses up an attempt ----------------
+
+
+class _TickKilled(BaseException):
+    """The tick's process dies: no `except Exception` runs, and its locks are released."""
+
+
+def _killing_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    kills: set[int],
+    fails: frozenset[int] = frozenset(),
+    numbers: tuple[int, ...] = (1,),
+    **job_over: Any,
+) -> ReviewEnv:
+    """The worker of a PR in `kills` gets the tick killed, one of a PR in `fails` writes
+    nothing, and any other posts its review."""
+    # The fake client lists no agents to reap after a reboot.
+    patch_dispatch(monkeypatch, "system_boot_epoch", lambda: None)
+
+    def on_prompt(text: str) -> None:
+        if any(f"acme/widgets#{n}" in text for n in kills):
+            raise _TickKilled
+        if not any(f"acme/widgets#{n}" in text for n in fails):
+            _mark_posted(env.gh)(text)
+
+    env = _review_env(
+        tmp_path,
+        monkeypatch,
+        prs=tuple(_pr(n, created_at=f"2026-10-0{n}T00:00:00Z") for n in numbers),
+        client=lambda _gh: ReviewHerdrClient(on_prompt=on_prompt),
+        **{"cron": "0 * * * *", "notify_policy": "on-failure", **job_over},
+    )
+    return env
+
+
+def _survive(env: ReviewEnv, *hours: int) -> None:
+    """The timer goes on after a killed tick. The next one only closes the stale run."""
+    for hour in hours:
+        with suppress(_TickKilled):
+            _tick_reviews(env, minutes=60 * hour)
+
+
+def _given_up(env: ReviewEnv) -> list[str]:
+    """The targets of the rows that say so."""
+    return [
+        str(r.extra["target_key"])
+        for r in env.target_records()
+        if r.extra and r.extra.get("reason") == "max_attempts_exceeded"
+    ]
+
+
+def _given_up_titles(env: ReviewEnv) -> list[str]:
+    return [t for t, _, _ in env.client.notifications if t.endswith("given up")]
+
+
+def _results(env: ReviewEnv) -> list[tuple[object, str, object]]:
+    return [
+        (r.extra["target_key"], r.state, r.extra["attempt"])
+        for r in env.target_records()
+        if r.extra
+    ]
+
+
+@pytest.mark.parametrize("budget", [1, 2])
+def test_a_review_that_kills_every_tick_is_given_up_and_told_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, budget: int
+) -> None:
+    env = _killing_env(tmp_path, monkeypatch, kills={1}, max_attempts_per_target=budget)
+    _survive(env, *range(2 * budget + 1))
+    told = list(env.client.notifications)
+
+    _survive(env, *range(2 * budget + 1, 2 * budget + 5))
+
+    assert len(env.client.started) == budget
+    assert _results(env) == [("acme/widgets#1", "skipped", budget)]
+    assert _given_up(env) == ["acme/widgets#1"]
+    (body,) = (b or "" for t, b, _ in told if t.endswith("given up"))
+    assert _given_up_titles(env) == [
+        "herdr-routines: review-my-prs review of acme/widgets#1 given up"
+    ]
+    assert f"attempt {budget} of {budget}" in body
+    assert "may already be posted" in body
+    assert "raise max_attempts_per_target" in body
+    assert env.client.notifications == told
+
+
+def test_a_kill_costs_only_the_review_whose_worker_was_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kills = {2}
+    env = _killing_env(
+        tmp_path, monkeypatch, kills=kills, numbers=(1, 2), max_attempts_per_target=2
+    )
+    _survive(env, 0)
+    assert len(env.client.started) == 2
+    kills.clear()
+
+    _survive(env, 1, 2, 3)
+
+    assert _results(env) == [
+        ("acme/widgets#1", "done", 0),
+        ("acme/widgets#2", "done", 1),
+    ]
+    assert _given_up_titles(env) == []
+
+
+def test_a_killed_review_is_told_although_another_one_kills_that_run_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = _killing_env(tmp_path, monkeypatch, kills={1, 2}, numbers=(1, 2))
+    _survive(env, 0, 1, 2)
+    assert len(env.client.started) == 2
+    assert _given_up(env) == ["acme/widgets#1"]
+    assert len(_given_up_titles(env)) == 1
+
+    _survive(env, 3, 4, 5)
+
+    assert len(env.client.started) == 2
+    assert _given_up(env) == ["acme/widgets#1", "acme/widgets#2"]
+    assert len(_given_up_titles(env)) == 2
+
+
+def test_a_review_killed_before_kills_counted_is_told_and_not_started(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The rows on disk from the version before: a killed run, then a failed launch."""
+    env = _killing_env(tmp_path, monkeypatch, kills=set())
+    target = HistoryExtra(
+        target_key="acme/widgets#1", repo="acme/widgets", pr_number=1, target="pr"
+    )
+
+    def old(state: Any, run_id: str, hours_ago: int, **extra: Any) -> None:
+        append(
+            env.history,
+            HistoryRecord(
+                ts=NOW - timedelta(hours=hours_ago),
+                job=env.job.name,
+                state=state,
+                run_id=run_id,
+                extra=extra,
+            ),
+        )
+
+    old("running", "killed", 5, trigger="cron")
+    old("running", "killed", 5, trigger="cron", **target)
+    old(
+        "interrupted_unknown",
+        "killed",
+        4,
+        trigger="cron",
+        reason="stale_running_record",
+    )
+    old("running", "unlaunched", 3, trigger="cron")
+    old("running", "unlaunched", 3, trigger="cron", **target)
+    old("failed", "unlaunched", 3, reason="agent_start_failed", attempt=0, **target)
+    old("failed", "unlaunched", 3, trigger="cron")
+
+    _survive(env, 0, 1, 2)
+
+    assert env.client.started == []
+    assert _given_up(env) == ["acme/widgets#1"]
+    assert len(_given_up_titles(env)) == 1
+
+
+def test_a_review_that_ended_by_itself_is_not_told_as_given_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both are out of attempts. One is posted, and its own run told of the other."""
+    env = _killing_env(
+        tmp_path, monkeypatch, kills=set(), fails=frozenset({2}), numbers=(1, 2)
+    )
+
+    _survive(env, 0, 1, 2)
+
+    assert _results(env) == [
+        ("acme/widgets#1", "done", 0),
+        ("acme/widgets#2", "failed", 0),
+    ]
+    assert _given_up_titles(env) == []
+
+
+def test_no_second_review_starts_beside_one_that_outlived_the_tick(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kills = {1}
+    env = _killing_env(tmp_path, monkeypatch, kills=kills, max_attempts_per_target=2)
+    _survive(env, 0)
+    env.client.statuses = {env.client.started[0]: "working"}
+
+    _survive(env, 1, 2, 3)
+    assert len(env.client.started) == 1
+
+    env.client.statuses = {}
+    kills.clear()
+    _survive(env, 4)
+
+    assert len(env.client.started) == 2
+    assert _results(env) == [
+        ("acme/widgets#1", "skipped", 1),
+        ("acme/widgets#1", "skipped", 1),
+        ("acme/widgets#1", "done", 1),
     ]

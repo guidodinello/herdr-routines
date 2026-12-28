@@ -205,8 +205,7 @@ attempt, `agent_not_interactive` included, and so does a row that cannot tell. `
   launches it: one `launch_limit_reached` row and one message. A night without a working binary
   stays well under that.
 - A row that says an agent started on the target, or may have, begins the count again: its result
-  or, where the flow writes one for each target, its `running` row. The PR flow writes none (issue
-  128), so a PR's worker that is killed with the tick clears nothing. A gap of more than
+  or its `running` row, which is all that a worker killed with the tick leaves. A gap of more than
   `auto_fix.LAUNCH_MEMORY` (8 days) between two failed launches before the limit begins it again too.
 - A run a person asked for ignores the wait and the stop, and has the stopped targets first. It is
   the way back: once an agent starts, the tick launches the target again too.
