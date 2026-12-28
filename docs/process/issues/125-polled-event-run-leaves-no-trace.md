@@ -23,9 +23,13 @@ Write the `running` row just before the run's first worker starts, not at the po
 polled on every tick, and a quiet poll writes nothing (issue
 [115](115-event-gated-job-runs-and-polls.md)).
 
+One run can start several workers, one after the other (`max_workers_per_tick`). So before each
+worker starts, history also has to say which event it is for. The `running` row alone cannot: it is
+written once, before the first.
+
 After a kill the open run then holds back the job's polls until it is stale, as it does for the
-other gated jobs, and its ending tells somebody. That run uses up an attempt of the event whose
-worker was running. Without it the loop above only gets slower.
+other gated jobs, and its ending tells somebody. The killed run uses up an attempt of the event
+whose worker was running, and of no other event. Without it the loop above only gets slower.
 
 The docstring of `schedule.open_run` states today's behaviour and changes with this.
 
@@ -35,6 +39,8 @@ The docstring of `schedule.open_run` states today's behaviour and changes with t
 - A tick is killed during that worker: a later tick ends the run as `stale_running_record` and
   somebody is told once.
 - An event whose worker gets the tick killed every time stops being started.
+- A run has two new events and the tick is killed during the second worker: the second event has used
+  up an attempt, and the first keeps the result its worker had.
 - A quiet poll still writes no row.
 
 ## Log
@@ -42,4 +48,5 @@ The docstring of `schedule.open_run` states today's behaviour and changes with t
 - **2026-12-24**: issue [112](112-due-and-run-limits-module.md) left this as it was. Filed while
   doing issue [113](113-run-endings-module.md).
 - **2026-12-28**: opened. The design left open whether a killed run uses up an attempt of its event.
-  It does: the third acceptance line needs it.
+  It does: the third acceptance line needs it. Added that history names the event before each worker,
+  since a run can start several.
