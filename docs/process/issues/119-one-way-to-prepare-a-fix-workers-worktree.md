@@ -1,10 +1,9 @@
 ---
 id: "119"
 title: "PR and event workers prepare their worktree in two copies of the same code"
-status: blocked
+status: open
 priority: low
 area: runner
-gate: "Issues 109 and 113 have merged: both change the functions around this code"
 ---
 
 ## Description
@@ -31,3 +30,4 @@ One function that takes a branch (or none) and returns a worktree or the reason 
 ## Log
 
 - **2026-12-24**: found by the planner of issue [109](109-agent-run-module.md).
+- **2026-12-28**: opened, both gates are in `main`.
