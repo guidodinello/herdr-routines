@@ -291,8 +291,9 @@ def open_run(records: Sequence[HistoryRecord]) -> HistoryRecord | None:
     served again under the same run_id.
 
     A row about one PR, target or event reports progress and does not end the run: it has a
-    `pr_number`, or an `event_id` and no `trigger`. A polled event run of a gated job writes
-    no `running` record, so it is never open here; one started by `run` or `/job` is."""
+    `pr_number`, or an `event_id` and no `trigger`. A `running` row that names an event or a
+    target belongs to its run like any other, and the first one of a gated job's polled
+    event run opens that run."""
     ended: set[str] = set()
     for record in reversed(records):
         if record.state == "running":
