@@ -22,8 +22,6 @@ kind: pipeline
 repo: /home/guido/.local/state/herdr-routines/repos/herdr-routines # the PARENT clone,
     # used as-is — the orchestrator creates its own auto/pipeline-<run_id> worktree
     # from it. Must be a plain git clone (not a herdr-managed worktree).
-prompt_file: docs/pipeline/orchestrator-prompt.md # required, and `validate` checks that it
-    # exists relative to `repo`, but nothing reads its content (issue 123).
 deadline_ms: 25200000 # 7h orchestrator wall budget. Feeds the generated systemd
     # unit's RuntimeMaxSec (deadline_ms + a fixed margin, so the unit outlives the
     # orchestrator's own deadline check and lets it write a partial report first).

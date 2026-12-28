@@ -24,6 +24,7 @@ from herdr_routines.config import (
     Retention,
     RoutinesConfig,
 )
+from herdr_routines.config_file import load_config_dir
 from herdr_routines.dispatch_common import (
     Occurrence,
     _is_job_agent,
@@ -1953,6 +1954,48 @@ def test_tick_dispatches_pipeline_launch_before_record(
     unit = running[0].extra["unit"]
     assert isinstance(unit, str)
     assert unit.startswith("herdr-pipeline-")
+
+
+def test_a_pipeline_job_file_without_a_prompt_file_is_launched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No agent runs the pipeline as a whole, so its job file names no prompt, and the
+    launcher is told nothing about one (issue 123)."""
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    jobs_dir = tmp_path / "jobs.d"
+    jobs_dir.mkdir()
+    (jobs_dir / "nightly-pipeline.yaml").write_text(
+        f"cron: '* * * * *'\nkind: pipeline\nrepo: {repo}\n"
+        "model: opencode/big-pickle\nagent_kind: opencode\ndeadline_ms: 25200000\n"
+    )
+    config = load_config_dir(jobs_dir)
+    assert config.errors == ()
+    history_path = tmp_path / "state" / "history.jsonl"
+    calls: list[list[str]] = []
+
+    def fake_launch(argv, *, timeout_s=30.0):
+        calls.append(argv)
+        return 0, "", ""
+
+    patch_dispatch(monkeypatch, "launch_pipeline", fake_launch)
+
+    t0 = datetime.now(UTC).replace(microsecond=0)
+    run_tick(config, history_path, client=FakePipelineClient(), now=t0)  # type: ignore[arg-type]
+    t1 = t0 + timedelta(minutes=1)
+    run_tick(config, history_path, client=FakePipelineClient(), now=t1)  # type: ignore[arg-type]
+
+    assert [r.state for r in read_job(history_path, "nightly-pipeline")][-1] == (
+        "running"
+    )
+    (argv,) = calls
+    assert not {
+        "--agent-name",
+        "--agent-kind",
+        "--model",
+        "--prompt-file",
+        "--wait-timeout-ms",
+    } & set(argv)
 
 
 def test_pipeline_deadline_is_computed_by_tick_and_recorded(
