@@ -64,7 +64,7 @@ jobs:
         if: env.APP_ID != ''
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
-          app-id: ${{ env.APP_ID }}
+          client-id: ${{ env.APP_ID }}
           private-key: ${{ secrets.AUTOMERGE_APP_PRIVATE_KEY }}
           # Only what `gh pr merge --auto --squash` needs; without these the token
           # inherits every permission of the installation.
@@ -103,8 +103,14 @@ jobs:
       # Not configured is a legitimate state, so the job stays green — bumps wait for a
       # manual merge, which does deploy. Written to the step summary as well as an
       # annotation, because annotations are easy to miss on a green run.
+      #
+      # Only on a run Dependabot triggered: one triggered by anyone else (e.g. an App
+      # pushing a follow-up commit to the PR) gets Actions secrets, not Dependabot
+      # secrets, so APP_ID is empty there even when the App is configured. Dependabot's
+      # own run on the PR is the one that mints the token and merges.
       - name: Report that auto-merge is not configured
-        if: steps.app-token.outcome == 'skipped'
+        # A spoofed actor only hides or shows this notice; the check grants nothing.
+        if: steps.app-token.outcome == 'skipped' && github.actor == 'dependabot[bot]' # zizmor: ignore[bot-conditions]
         run: |
           echo "::notice title=Dependabot auto-merge not configured::AUTOMERGE_APP_ID is unset, so this PR will not auto-merge. Merge it by hand — that does trigger a deploy."
           {
