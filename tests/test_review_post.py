@@ -14,7 +14,12 @@ from typing import Any, cast
 
 import pytest
 
-from herdr_routines.github import GhClient, GitHubError, ReviewRejectedError
+from herdr_routines.github import (
+    GhClient,
+    GitHubError,
+    RealGhClient,
+    ReviewRejectedError,
+)
 from tests.fake_github import FakeGitHub, pr
 
 # The publisher is imported lazily inside `_publish` (issue 102 is tests-first): until the
@@ -53,11 +58,11 @@ def FakeGh(
 
     scripted: dict[str, Callable[..., object]] = {"pr_review_create": post}
     if view_error is not None:
-        scripted["pull_request"] = view_fails
+        scripted["pull_request_without_checks"] = view_fails
     return FakeGitHub(prs=[pr(7, head_sha=head_sha, labels=tuple(labels))], on=scripted)
 
 
-def _publish(gh: FakeGitHub, review_file: Path, **kwargs: Any) -> Any:
+def _publish(gh: GhClient | FakeGitHub, review_file: Path, **kwargs: Any) -> Any:
     # Imported here, not at module scope: issue 102 lands tests first, so a missing
     # `review_post` must fail each test on its own rather than break collection for the
     # whole suite. The cast keeps the pre-implementation typecheck green; the publisher's
@@ -107,6 +112,45 @@ def test_publish_review_posts_clean_review_and_adds_label_after_success(
     assert gh.labels_added == [(7, "reviewed")]
     # Order, not just presence: a label before the post is the 12-11 false-reviewed shape.
     assert gh.events == ["post", "label:reviewed"]
+
+
+def test_publish_review_posts_with_a_token_that_cannot_read_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A fine-grained token may read and review a private PR but not its CI checks: `gh`
+    then fails the whole view when `statusCheckRollup` is among the fields. Posting needs
+    only the head commit and the labels, so it must not ask for the checks."""
+    review_file = tmp_path / "clean.review.json"
+    review_file.write_text(json.dumps({"body": SUMMARY, "comments": []}))
+    view = {
+        "number": 7,
+        "headRefOid": HEAD_SHA,
+        "labels": [{"name": "pending-review"}],
+    }
+    posts: list[str] = []
+
+    def run(
+        self: RealGhClient, argv: list[str], *, stdin: str | None = None
+    ) -> tuple[int, str, str]:
+        if argv[:3] == ["gh", "pr", "view"]:
+            if "statusCheckRollup" in argv[argv.index("--json") + 1]:
+                return (
+                    1,
+                    "",
+                    "GraphQL: Resource not accessible by personal access token",
+                )
+            return 0, json.dumps(view), ""
+        if any(arg.endswith("/pulls/7/reviews") for arg in argv):
+            posts.append(stdin or "")
+        return 0, "{}", ""
+
+    monkeypatch.setattr(RealGhClient, "_run", run)
+
+    result = _publish(RealGhClient(), review_file, clear_label="pending-review")
+
+    assert [json.loads(post)["commit_id"] for post in posts] == [HEAD_SHA]
+    assert result.label_added is True
+    assert result.notes == ()
 
 
 def test_publish_review_invalid_or_missing_file_fails_without_side_effects(

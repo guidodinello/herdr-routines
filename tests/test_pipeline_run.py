@@ -503,6 +503,7 @@ class FakeGh:
             on={
                 "api_user": self._api_user,
                 "pull_request": self._pull_request,
+                "pull_request_without_checks": self._pull_request,
                 "comments": self._comments,
                 "inline_comments": self._inline_comments,
                 "review_feedback": self._review_feedback,

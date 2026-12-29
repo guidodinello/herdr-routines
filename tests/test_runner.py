@@ -1582,7 +1582,9 @@ def ReviewPostGh(
         return pr(number, head_sha=_REVIEW_HEAD_SHA, labels=("pending-review",))
 
     return FakeGitHub(
-        login=poster, posted=defaultdict(tuple), on={"pull_request": pull_request}
+        login=poster,
+        posted=defaultdict(tuple),
+        on={"pull_request_without_checks": pull_request},
     )
 
 

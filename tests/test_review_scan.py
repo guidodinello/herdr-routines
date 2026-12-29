@@ -208,7 +208,7 @@ def ReviewGh(
         created_pr=1,
         fail=({"search_prs"} if search_fail else set())
         | ({"comments"} if bodies_fail else set()),
-        on={"repo_info": repo_info, "pull_request": pull_request},
+        on={"repo_info": repo_info, "pull_request_without_checks": pull_request},
     )
 
 
