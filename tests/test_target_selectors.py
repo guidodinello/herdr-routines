@@ -135,7 +135,11 @@ def FakeSelectorGh(
         posted = comment("me", review["body"], at=datetime.now(UTC))
         later_reads.setdefault(review["number"], []).append(posted)
 
-    gh.on |= {"comments": comments, "pull_request": head, "pr_review_create": post}
+    gh.on |= {
+        "comments": comments,
+        "pull_request_without_checks": head,
+        "pr_review_create": post,
+    }
     return gh
 
 

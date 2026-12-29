@@ -283,6 +283,13 @@ class GhClient(Protocol):
         self, *, owner: str, repo: str, number: int
     ) -> PullRequestDetail: ...
 
+    def pull_request_without_checks(
+        self, *, owner: str, repo: str, number: int
+    ) -> PullRequest:
+        """The PR for a caller that needs no CI checks. A token may be allowed to read a
+        private PR but not its checks, and `pull_request` fails for it."""
+        ...
+
     def commit_checks(self, *, owner: str, repo: str, sha: str) -> tuple[Check, ...]:
         """Every check run of one commit (commit statuses are not check runs)."""
         ...
@@ -612,7 +619,10 @@ class RealGhClient:
         )
         return tuple(_issue(node) for _, nodes in pages for node in nodes)
 
-    def pull_request(self, *, owner: str, repo: str, number: int) -> PullRequestDetail:
+    def _pr_view(
+        self, *, owner: str, repo: str, number: int, fields: str
+    ) -> tuple[PullRequest, Mapping[str, object]]:
+        """The PR, and the reply it was read from."""
         what = f"gh pr view {number}"
         view = _object(
             self._json(
@@ -624,7 +634,7 @@ class RealGhClient:
                     "--repo",
                     f"{owner}/{repo}",
                     "--json",
-                    f"{_PR_FIELDS},state,statusCheckRollup",
+                    fields,
                 ],
                 what=what,
             ),
@@ -633,6 +643,22 @@ class RealGhClient:
         pr = _pull_request(view)
         if pr is None:
             raise GitHubError(f"{what} returned no PR")
+        return pr, view
+
+    def pull_request_without_checks(
+        self, *, owner: str, repo: str, number: int
+    ) -> PullRequest:
+        pr, _ = self._pr_view(owner=owner, repo=repo, number=number, fields=_PR_FIELDS)
+        return pr
+
+    def pull_request(self, *, owner: str, repo: str, number: int) -> PullRequestDetail:
+        what = f"gh pr view {number}"
+        pr, view = self._pr_view(
+            owner=owner,
+            repo=repo,
+            number=number,
+            fields=f"{_PR_FIELDS},state,statusCheckRollup",
+        )
         checks = _list(view.get("statusCheckRollup"), f"{what}: statusCheckRollup")
         return PullRequestDetail(
             number=pr.number,

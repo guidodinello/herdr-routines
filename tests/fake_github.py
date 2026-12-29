@@ -136,7 +136,7 @@ _MISSING = object()
 @dataclass(slots=True)
 class FakeGitHub:
     login: str = VIEWER
-    # Serves `open_prs`, `pull_request` and `prs_with_failed_ci`.
+    # Serves `open_prs`, both `pull_request` reads and `prs_with_failed_ci`.
     prs: Sequence[PullRequestDetail] | None = None
     issues: Sequence[Issue] | None = None
     threads: PerPr[ReviewFeedback] | None = None
@@ -224,6 +224,16 @@ class FakeGitHub:
         prs = self._need(self.prs, "pull_request")
         found = next((p for p in prs if p.number == number), None)
         return self._need(found, f"pull_request of #{number}")
+
+    def pull_request_without_checks(
+        self, *, owner: str, repo: str, number: int
+    ) -> PullRequest:
+        answer = self._call("pull_request_without_checks", number, number=number)
+        if answer is not _MISSING:
+            return _typed(answer, PullRequest)
+        prs = self._need(self.prs, "pull_request_without_checks")
+        found = next((p for p in prs if p.number == number), None)
+        return self._need(found, f"pull_request_without_checks of #{number}")
 
     def commit_checks(self, *, owner: str, repo: str, sha: str) -> tuple[Check, ...]:
         answer = self._call("commit_checks", sha, sha=sha)

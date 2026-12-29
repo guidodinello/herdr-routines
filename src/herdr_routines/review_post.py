@@ -195,7 +195,7 @@ def publish_review(
     review = with_marker(read_review_file(review_file), ensure_marker)
 
     try:
-        pr = gh.pull_request(owner=owner, repo=repo, number=number)
+        pr = gh.pull_request_without_checks(owner=owner, repo=repo, number=number)
     except (RuntimeError, OSError) as e:
         raise ReviewPublishError("review_post_failed", str(e)) from e
     head = pr.head_sha
