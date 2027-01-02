@@ -1,7 +1,7 @@
 ---
 id: "103"
 title: "Move the Pi's review job prompts to the review-file contract"
-status: blocked
+status: done
 priority: high
 area: deploy
 gate: "Host-config edit on the Pi, not a code change in this repo"
@@ -30,3 +30,22 @@ In `~/.config/herdr-routines/jobs.d/` on the Pi:
 ## Log
 
 - **2026-12-22**: filed after merging #331 and #332.
+- **2026-12-27**: `fitted-pr-review-5.yaml` migrated by hand on the Pi (15:11): the prompt from
+  `deploy/jobs.d/fitted-pr-review.yaml` plus `pick_skip_labels: [release]`. The five failed runs
+  before it (12-23 to 12-27, fitted#1534 to #1538) each had the agent post its own review under
+  the old prompt. The reviews are on the PRs, but no review file was written, so code failed
+  them as `review_file_invalid`, as described above.
+- **2026-12-29**: the first run on the new prompt wrote a valid review file (fitted#1562), but
+  failed `review_post_not_attempted`. This was a second, separate cause: code read the PR's head
+  with `gh pr view` including `statusCheckRollup`, and the Pi's fine-grained token cannot read
+  checks on the private `fitted` repo (`Resource not accessible by personal access token`).
+  Fixed by #380 the same day. fitted#1562 was merged without a review.
+- **2027-01-01**: run `fitted-pr-review-5-20270101T011500Z` ended `done`, and code posted the
+  review on fitted#1579 (`Found 0 blocking issue(s) and 1 non-blocking note(s).`, labels
+  `reviewed` and `ready-to-merge`). The disabled `fitted-pr-review.yaml`, `-2` and `-4` still
+  told the agent to post its own review, so they were migrated on the Pi too: the same prompt as
+  `-5` and `pick_skip_labels: [release]`, with each file's old version kept as
+  `.bak-2027-01-01`. They stay disabled. `herdr-routines validate` passes on the Pi (12 jobs).
+  `better-yt-pr-review.yaml` and `herdr-pr-review.yaml` still have posting prompts, but they
+  are disabled and do not list `review_posted`, so code does not post for them and they are not
+  affected.
